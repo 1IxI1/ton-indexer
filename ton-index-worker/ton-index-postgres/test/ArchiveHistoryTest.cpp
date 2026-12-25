@@ -1,6 +1,7 @@
 #include "HistoryWriter.h"
 #include "LeaderLease.h"
 #include "ClassifyCore.h"
+#include "TracePayloadBuffer.h"
 #include "CreatePqKeys.h"
 #include "convert-utils.h"
 #include "td/utils/base64.h"
@@ -189,6 +190,69 @@ class Test : public td::actor::Actor {
  private:
   std::string mode_;
 
+  td::actor::Task<td::Unit> capped_test() {
+    using namespace td::actor;
+    auto writer = create_actor<HistoryWriter>("Writer", "", false, false, true);
+    auto write = [&](InsertTaskStruct task) -> Task<td::Unit> {
+      std::vector<InsertTaskStruct> batch;
+      batch.push_back(std::move(task));
+      co_await ask(writer.get(), &HistoryWriter::write, std::move(batch));
+      co_return td::Unit{};
+    };
+    for (bool restored : {false, true}) {
+      const auto start = restored ? 30u : 20u;
+      const auto end = restored ? 32u : 21u;
+      mch::TracePayloadBuffer buffer(mch::ClassifyPolicy{.trace_cap = 1});
+      schema::Trace trace{};
+      trace.trace_id = hash(start * 10);
+      trace.root_account = block::StdAddress::parse(wallet).move_as_ok();
+      trace.mc_seqno_start = start;
+      trace.start_lt = start * 10;
+      auto add = [&](InsertTaskStruct& task, char account, bool aborted) {
+        auto& txs = task.parsed_block_->blocks_.front().transactions;
+        auto& tx = txs.emplace_back();
+        tx.lt = task.mc_seqno_ * 10 + txs.size() - 1;
+        tx.mc_seqno = task.mc_seqno_;
+        tx.hash = hash(tx.lt);
+        tx.trace_id = trace.trace_id;
+        tx.account = block::StdAddress::parse("0:" + std::string(64, account)).move_as_ok();
+        tx.orig_status = tx.end_status = schema::AccountStatus::nonexist;
+        tx.account_state_hash_before = tx.account_state_hash_after =
+            vm::CellBuilder{}.store_long(0, 1).finalize()->get_hash().bits();
+        tx.total_fees.grams = coins;
+        tx.description = schema::TransactionDescr_ord{.compute_ph = vm_phase(0, 0), .aborted = aborted};
+        trace.end_lt = tx.lt;
+        trace.mc_seqno_end = tx.mc_seqno;
+        ++trace.nodes_;
+      };
+      if (restored) {
+        // A snapshot knows that two transactions already exceeded the cap.
+        auto prefix = fixture(start);
+        add(prefix, '0', false);
+        add(prefix, '2', false);
+        co_await write(std::move(prefix));
+        buffer.seed(trace.trace_id, mch::TraceOutcome::skipped_capped);
+      }
+      auto delayed = fixture(end - 1);
+      add(delayed, restored ? '1' : '0', true);
+      CHECK(buffer.add_block(end - 1, *delayed.parsed_block_).empty());
+      auto last = fixture(end);
+      add(last, '2', false);
+      auto& block = *last.parsed_block_;
+      block.traces_.push_back(trace);
+      auto inputs = buffer.add_block(end, block);
+      CHECK(inputs.size() == 1 && inputs.front().skipped == mch::TraceOutcome::skipped_capped);
+      auto& result = block.classification_->traces.emplace_back();
+      result.trace = trace;
+      result.outcome = *inputs.front().skipped;
+      result.capped_summary = std::move(inputs.front().capped_summary);
+      // The terminal write must succeed before the aborted transaction is visible.
+      co_await write(std::move(last));
+      co_await write(std::move(delayed));
+    }
+    co_return td::Unit{};
+  }
+
   td::actor::Task<td::Unit> handoff_test() {
     using namespace td::actor;
     auto first = create_actor<LeaderLease>("First", "", "first");
@@ -301,6 +365,11 @@ class Test : public td::actor::Actor {
   }
 
   td::actor::Task<td::Unit> run() {
+    if (mode_ == "capped") {
+      (co_await capped_test().wrap()).ensure();
+      td::actor::SchedulerContext::get().stop();
+      co_return td::Unit{};
+    }
     if (mode_ == "metrics" || mode_ == "mixed-metrics" || mode_ == "conflict") {
       auto existing = std::make_shared<ExistingBlocks>();
       const auto old = mode_ == "metrics" ? 5u : 9u;
@@ -324,7 +393,7 @@ class Test : public td::actor::Actor {
     }
     const bool replay = mode_ == "replay" || mode_ == "replay-raw";
     if (mode_ == "incomplete" || mode_ == "missing" || mode_ == "omitted" || mode_ == "no-rescue" ||
-        mode_ == "rejected" || replay) {
+        mode_ == "rejected" || mode_ == "missing-prefix" || replay) {
       auto writer = td::actor::create_actor<HistoryWriter>("FaultWriter", "", replay, false, mode_ != "replay-raw");
       std::vector<InsertTaskStruct> batch;
       batch.push_back(fixture(5));
@@ -333,6 +402,14 @@ class Test : public td::actor::Actor {
       if (mode_ == "incomplete") bc->traces.front().outcome = mch::TraceOutcome::skipped_incomplete;
       if (mode_ == "missing") bc.reset();
       if (mode_ == "omitted") bc->traces.pop_back();
+      if (mode_ == "missing-prefix") {
+        auto& t = bc->traces.front();
+        t.trace.mc_seqno_start = 8;
+        t.trace.nodes_ = 3;
+        batch.back().parsed_block_->traces_.front() = t.trace;
+        t.outcome = mch::TraceOutcome::skipped_capped;
+        t.capped_summary = mch::CappedTraceSummary{1, true, {wallet}, 8};
+      }
       if (mode_ == "no-rescue") {
         bc->traces.front().rows.clear();
         bc->traces.front().rescue = {};

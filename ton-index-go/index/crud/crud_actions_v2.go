@@ -183,6 +183,15 @@ func actionOrderKey(orderByNow bool) func(*actionRow) *uint64 {
 const actionAccountKey = `AA.trace_id = A.trace_id AND AA.action_id = A.action_id
 	AND AA.trace_mc_seqno_end = A.trace_mc_seqno_end`
 
+// Only the capped unknown represents the entire trace without listing its
+// hashes. Look up the start height for that case using the full trace key.
+func actionContainsTx(hash, height string) string {
+	return height + ` <= A.trace_mc_seqno_end AND (` + hash + ` = ANY(A.tx_hashes) OR (
+		A.type = 'unknown' AND A.action_id = A.trace_id AND cardinality(A.tx_hashes) = 0
+		AND ` + height + ` >= (SELECT E.mc_seqno_start FROM traces E
+			WHERE E.trace_id = A.trace_id AND E.mc_seqno_end = A.trace_mc_seqno_end)))`
+}
+
 // The cursor and ORDER BY must use the same four columns on the driving table.
 type actionsQueryParts struct {
 	fromQuery  string
@@ -263,14 +272,12 @@ func actionsQueryPartsV2(req models.ActionRequest, sortOrder string) actionsQuer
 	// Several matching transactions or both sides of one message can refer to the same action.
 	if v := req.TransactionHash; len(v) != 0 {
 		p.distinct = true
-		p.fromQuery += ` JOIN transactions T ON T.trace_id = A.trace_id AND T.mc_block_seqno <= A.trace_mc_seqno_end
-			AND T.hash = ANY(A.tx_hashes)`
+		p.fromQuery += ` JOIN transactions T ON T.trace_id = A.trace_id AND ` + actionContainsTx("T.hash", "T.mc_block_seqno")
 		filters = append(filters, filterByArray("T.hash", v))
 	}
 	if v := req.MessageHash; len(v) != 0 {
 		p.distinct = true
-		p.fromQuery += ` JOIN messages M ON M.trace_id = A.trace_id AND M.mc_seqno <= A.trace_mc_seqno_end
-			AND M.tx_hash = ANY(A.tx_hashes)`
+		p.fromQuery += ` JOIN messages M ON M.trace_id = A.trace_id AND ` + actionContainsTx("M.tx_hash", "M.mc_seqno")
 		filters = append(filters, "("+filterByArray("M.msg_hash", v)+" OR "+filterByArray("M.msg_hash_norm", v)+")")
 	}
 	p.filterList = filters

@@ -17,6 +17,7 @@ def exercise(binary, env, psql):
     # must leave the entire sparse batch absent, including the empty block.
     sql("ALTER TABLE action_accounts ADD CONSTRAINT reject_all CHECK (false)")
     for mode, message in [("incomplete", "skipped_incomplete"), ("missing", "Missing block classification"),
+                          ("missing-prefix", "incomplete_capped_transactions"),
                           ("omitted", "Missing trace classification"), ("no-rescue", "No actions or unknown"),
                           ("rejected", "Cannot persist actions")]:
         proc = subprocess.run([binary, mode], env=env, text=True, cwd=env["PGHOST"],
@@ -70,6 +71,7 @@ def exercise(binary, env, psql):
     assert sql("SELECT count(*) FROM actions WHERE type='unknown' AND tx_hashes='{}' AND ancestor_type='{}' "
                "AND amount IS NULL AND value IS NULL AND opcode IS NULL AND parent_action_id IS NULL") == "4"
     assert sql("SELECT success,encode(payload,'hex') FROM actions WHERE trace_mc_seqno_end=10") == "f|0180"
+    assert sql("SELECT success,encode(payload,'hex') FROM actions WHERE trace_mc_seqno_end=11") == "t|0180"
     assert sql("SELECT type FROM actions WHERE end_lt=92") == "unknown"
     assert sql("SELECT f.error FROM _classifier_failed_traces f JOIN actions a USING (trace_id) "
                "WHERE a.end_lt=92") == "x" * 196 + "€"
@@ -195,6 +197,15 @@ def exercise(binary, env, psql):
         assert sql(f"SELECT array_agg(mc_seqno ORDER BY mc_seqno) FROM {table}") == "{5,9,13}"
     assert sql("SELECT count(DISTINCT xmin::text) FROM (SELECT xmin FROM blocks WHERE seqno=13 UNION ALL "
                "SELECT xmin FROM gramstat.account_deltas WHERE mc_seqno IN (9,13)) AS writes") == "1"
+    subprocess.run([binary, "capped"], env=env, check=True, timeout=20)
+    for end, count, digits in ((21, 2, "02"), (32, 4, "012")):
+        accounts = ",".join("0:" + d * 64 for d in digits)
+        assert sql(f"""SELECT t.tx_count, a.type, a.success, a.action_id=a.trace_id,
+                             cardinality(a.tx_hashes), array_to_string(a.accounts, ',')
+                      FROM actions a JOIN traces t ON t.trace_id=a.trace_id AND t.mc_seqno_end=a.trace_mc_seqno_end
+                      WHERE a.trace_mc_seqno_end={end}""") == f"{count}|unknown|f|t|0|{accounts}"
+        assert sql(f"""SELECT count(*), count(*) FILTER (WHERE is_trace_initiator)
+                       FROM action_accounts WHERE trace_mc_seqno_end={end}""") == f"{len(digits)}|1"
     print("archive transaction recovery, metrics, snapshots, events and PQ OK")
 
 

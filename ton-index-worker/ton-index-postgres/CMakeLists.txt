@@ -42,7 +42,7 @@ target_include_directories(archive-history PUBLIC src PRIVATE ${CMAKE_CURRENT_BI
 target_link_libraries(archive-history PUBLIC tondb-scanner pqxx pg-connection-actor mch-classify)
 
 add_executable(test-archive-history EXCLUDE_FROM_ALL test/ArchiveHistoryTest.cpp)
-target_link_libraries(test-archive-history PRIVATE archive-history)
+target_link_libraries(test-archive-history PRIVATE archive-history index-engine-core)
 
 add_library(live-writer STATIC
     src/FailoverWatchdog.cpp

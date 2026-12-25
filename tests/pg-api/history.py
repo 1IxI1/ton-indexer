@@ -405,6 +405,9 @@ def check_traces_and_actions(get):
     trace, = get("traces", mc_seqno=104, include_actions=True)["traces"]
     assert trace["actions"] == [] and trace["trace_info"]["messages"] == 3
     assert trace["trace_info"]["transactions"] == 1
+    assert trace["trace_info"]["classification_state"] == "unclassified"
+    trace, = get("traces", trace_id=key(101))["traces"]
+    assert trace["trace_info"]["classification_state"] == "ok"
     assert get("actions", mc_seqno=104)["actions"] == []
     assert get("actions", mc_seqno=101)["actions"] == []
     assert [t["mc_seqno_end"] for t in get("traces", limit=4)["traces"]] == ["104", "103", "102", "100"]
@@ -413,7 +416,7 @@ def check_traces_and_actions(get):
         trace, = page["traces"]
         assert ACCOUNT in page["address_book"]
         assert trace["trace_info"] == dict(trace_state="complete", messages=3, transactions=2,
-                                            pending_messages=0, classification_state="unclassified")
+                                            pending_messages=0, classification_state="ok")
         assert trace["transactions_order"] == [key(101), key(103)] and not trace["is_incomplete"]
         assert trace["trace"]["children"][0]["tx_hash"] == key(103)
         check_comment(trace["transactions"][key(103)]["in_msg"])
@@ -513,6 +516,71 @@ def check_action_filters(db, get):
     assert action["accounts"] == expected, action["accounts"]
 
 
+def replace_with_capped_action(db):
+    with db.transaction():
+        for table in ("actions", "action_accounts"):
+            db.execute(f"DELETE FROM {table} WHERE action_id=%s", (key(901),))
+            db.execute(f"UPDATE {table} SET type='unknown', action_id=trace_id WHERE action_id=%s", (key(902),))
+        db.execute("""UPDATE actions SET tx_hashes='{}', payload=decode('0180','hex'), source=NULL
+                      WHERE trace_id=%s""", (key(101),))
+        db.execute("UPDATE messages SET msg_hash_norm=%s WHERE msg_hash=%s", (key(1900), key(900)))
+
+
+def check_capped_action(get):
+    trace, = get("traces", trace_id=key(101), include_actions=True, supported_action_types="v1")["traces"]
+    assert trace["trace_info"]["classification_state"] == "ok" and not trace["actions"]
+    compact, = get("actions", msg_hash=key(900))["actions"]
+    assert compact["action_id"] == key(101) and not compact["transactions"] and "transactions_full" not in compact
+    for filters in (dict(trace_id=key(101)), dict(tx_hash=key(101)), dict(tx_hash=key(103)),
+                    dict(msg_hash=key(900)), dict(msg_hash=key(1900)),
+                    dict(account=ACCOUNT, tx_hash=[key(101), key(103)], msg_hash=key(900))):
+        action, = get("actions", include_transactions=True, **filters)["actions"]
+        assert action["action_id"] == action["trace_id"] == key(101) and action["type"] == "unknown"
+        assert action["transactions"] == [key(101), key(103)]
+        assert [t["hash"] for t in action["transactions_full"]] == action["transactions"]
+        check_comment(action["transactions_full"][1]["in_msg"])
+
+
+def check_replacement(db, get, dsn):
+    replace_with_capped_action(db)
+    params = dict(trace_id=key(101), include_actions=True)
+    original, = get("traces", **params)["traces"]
+    assert original["trace_info"]["classification_state"] == "ok"
+    assert [a["type"] for a in original["actions"]] == ["unknown"]
+    with db.transaction(force_rollback=True):
+        db.execute("DELETE FROM action_accounts WHERE trace_id=%s", (key(101),))
+        db.execute("DELETE FROM actions WHERE trace_id=%s", (key(101),))
+        assert get("traces", **params)["traces"] == [original]
+    assert get("traces", **params)["traces"] == [original]
+
+    # An action at a different end height cannot classify this trace.
+    for height, state in ((102, "unclassified"), (103, "ok")):
+        with db.transaction():
+            for table in ("actions", "action_accounts"):
+                db.execute(f"UPDATE {table} SET trace_mc_seqno_end=%s WHERE trace_id=%s", (height, key(101)))
+        trace, = get("traces", **params)["traces"]
+        assert trace["trace_info"]["classification_state"] == state
+        assert trace["actions"] == (original["actions"] if height == 103 else [])
+
+    # Rows with the same trace ID outside the trace bounds must not match.
+    db.execute("UPDATE transactions SET trace_id=%s WHERE mc_block_seqno IN (100,104)", (key(101),))
+    db.execute("UPDATE messages SET trace_id=%s WHERE mc_seqno IN (100,104)", (key(101),))
+    check_capped_action(get)
+    for n in (100, 104):
+        assert not get("actions", trace_id=key(101), tx_hash=key(n))["actions"]
+        assert not get("actions", trace_id=key(101), msg_hash=key(1000 + n))["actions"]
+    with api(dsn, max_trace_txs=1) as limited:
+        action, = limited("actions", tx_hash=key(101), include_transactions=True)["actions"]
+        assert not action["transactions"] and "transactions_full" not in action
+
+    # All three parts of the marker must match.
+    for kind, action_id, hashes in (("unknown", 101, [key(103)]), ("unknown", 902, []), ("ton_transfer", 101, [])):
+        db.execute("UPDATE actions SET type=%s, action_id=%s, tx_hashes=%s::text[]::tonhash[] WHERE trace_id=%s",
+                   (kind, key(action_id), hashes, key(101)))
+        assert not get("actions", tx_hash=key(101))["actions"]
+        assert not get("actions", msg_hash=key(1101))["actions"]
+
+
 def check_rotated_initiator(get):
     # Hot retained both actions in 103 but dropped their root transaction in 101.
     both = [key(902), key(901)]
@@ -610,6 +678,7 @@ def exercise(role, db, dsn, state):
             expected = get("blocks", mc_seqno=104, sort="desc")["blocks"]
             pages = [get("masterchainBlockShards", seqno=104, limit=1, offset=i)["blocks"][0] for i in range(3)]
             assert pages == expected
+            check_replacement(db, get, dsn)
         if hot:
             db.execute("ALTER TABLE unpublished RENAME TO _ton_hot_cold_split")
             db.execute("INSERT INTO _ton_hot_cold_split VALUES (1,102,102,%s)", (2**31 + 102,))
@@ -709,6 +778,14 @@ def main():
             assert empty["actions"] == []
             tail = get("actions", cursor=empty["next_cursor"], **ids, **params)
             assert [a["action_id"] for a in tail["actions"]] == [key(200)]
+            # The hot copy only has the second transaction. Fetch the complete
+            # capped action from cold using cold's own finalized frontier.
+            for db in (hot, cold):
+                replace_with_capped_action(db)
+            cold.execute("UPDATE _ton_indexer_progress SET finalized_mc_seqno=101")
+            assert not get("actions", tx_hash=key(103), include_transactions=True)["actions"]
+            track(cold, 104)
+            check_capped_action(get)
         print("hot + cold + state OK")
         for args in [
             ["-pg", state_dsn],

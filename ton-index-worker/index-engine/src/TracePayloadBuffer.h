@@ -37,7 +37,7 @@ class TracePayloadBuffer {
   const Counters &counters() const { return counters_; }
 
   // Insert or overwrite a terminal marker for a trace whose payload is gone
-  // (snapshot cap seed, eviction). A sticky entry buffers nothing.
+  // (snapshot cap seed, eviction). Capped entries retain only aggregates.
   void seed(const td::Bits256 &trace_id, TraceOutcome outcome);
   std::size_t retain_pending(const std::vector<td::Bits256> &sorted_ids);
 

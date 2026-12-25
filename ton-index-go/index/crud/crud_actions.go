@@ -85,9 +85,68 @@ func queryRawActionsImpl(query string, conn *pgxpool.Conn, settings models.Reque
 	return actions, rows.Err()
 }
 
+// Expand capped unknowns only for include_transactions. Use trace order and
+// the same size limit as /traces. A rotated prefix requires an archive retry;
+// never present the surviving suffix as the complete action.
+func expandCappedActionHashes(conn *pgxpool.Conn, actions []models.Action, idxs []int,
+	settings models.RequestSettings) (bool, error) {
+	var ids []models.HashType
+	var heights []int32
+	var capped []int
+	for _, i := range idxs {
+		a := &actions[i]
+		if a.Type == "unknown" && a.TraceId != nil && a.ActionId == *a.TraceId && len(a.TxHashes) == 0 {
+			ids = append(ids, *a.TraceId)
+			heights = append(heights, a.TraceMcSeqnoEnd)
+			capped = append(capped, i)
+		}
+	}
+	if len(capped) == 0 {
+		return false, nil
+	}
+
+	const query = `SELECT p.ord, E.tx_count,
+			CASE WHEN $3::bigint <= 0 OR E.tx_count <= $3 THEN ARRAY(
+				SELECT T.hash FROM transactions T WHERE T.trace_id = E.trace_id
+					AND T.mc_block_seqno BETWEEN E.mc_seqno_start AND E.mc_seqno_end
+				ORDER BY T.lt, T.account) END
+		FROM unnest($1::tonhash[], $2::integer[]) WITH ORDINALITY AS p(trace_id, height, ord)
+		JOIN traces E ON E.trace_id = p.trace_id AND E.mc_seqno_end = p.height
+		WHERE p.height <= ` + rowdata.FinalizedMC
+	ctx, cancel := requestContext(settings)
+	defer cancel()
+	rows, err := conn.Query(ctx, query, ids, heights, settings.MaxTraceTransactions)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	missing := len(capped)
+	for rows.Next() {
+		var ord int
+		var count int64
+		var hashes []models.HashType
+		if err := rows.Scan(&ord, &count, &hashes); err != nil {
+			return false, err
+		}
+		if settings.MaxTraceTransactions > 0 && count > int64(settings.MaxTraceTransactions) {
+			missing--
+			continue
+		}
+		if int64(len(hashes)) == count {
+			actions[capped[ord-1]].TxHashes = hashes
+			missing--
+		}
+	}
+	return missing != 0, rows.Err()
+}
+
 // Multiple actions may refer to the same transaction.
 func attachActionTransactions(fc *fedConns, conn *pgxpool.Conn, actions []models.Action, idxs []int,
 	settings models.RequestSettings, msgs *messageBatch) (bool, error) {
+	missing, err := expandCappedActionHashes(conn, actions, idxs, settings)
+	if err != nil || (missing && conn == fc.hotConn) {
+		return missing, err
+	}
 	byHash := make(map[models.HashType]*models.Transaction)
 	for _, i := range idxs {
 		for _, hash := range actions[i].TxHashes {
@@ -95,13 +154,13 @@ func attachActionTransactions(fc *fedConns, conn *pgxpool.Conn, actions []models
 		}
 	}
 	if len(byHash) == 0 {
-		return false, nil
+		return missing, nil
 	}
 	hashes := make([]models.HashType, 0, len(byHash))
 	for hash := range byHash {
 		hashes = append(hashes, hash)
 	}
-	txs, err := fc.transactions(conn, settings, visibleTransactions+" and "+filterByArray("T.hash", hashes))
+	txs, err := fc.transactions(conn, settings, visibleTransactions+" AND T.hash = ANY($1::tonhash[])", hashes)
 	if err != nil {
 		return false, err
 	}
@@ -109,7 +168,6 @@ func attachActionTransactions(fc *fedConns, conn *pgxpool.Conn, actions []models
 		byHash[txs[i].Hash] = &txs[i]
 		msgs.addTransaction(&txs[i])
 	}
-	missing := false
 	for _, i := range idxs {
 		a := &actions[i]
 		for _, hash := range a.TxHashes {

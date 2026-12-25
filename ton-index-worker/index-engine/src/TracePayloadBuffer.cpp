@@ -50,6 +50,11 @@ std::vector<ClassifyInput> TracePayloadBuffer::add_block(std::uint32_t mc_seqno,
       counters_.entries = entries_.size();
       counters_.peak_entries = std::max(counters_.peak_entries, counters_.entries);
       if (entry.sticky) {
+        // The snapshot only identified the capped trace. Summarize every
+        // subsequent transaction, including blocks still waiting to commit.
+        if (*entry.sticky == TraceOutcome::skipped_capped && !entry.capped_summary) {
+          entry.capped_summary.emplace().history_end = mc_seqno - 1;
+        }
         if (entry.capped_summary) {
           record_capped_tx(*entry.capped_summary, entry.capped_accounts, tx);
         }

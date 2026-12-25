@@ -109,6 +109,9 @@ struct CappedTraceSummary {
   std::size_t tx_count{0};
   bool success{true};
   std::vector<std::string> accounts;
+  // After snapshot restore the summary covers only the suffix. Earlier
+  // transactions through this MC height must be read from history.
+  std::optional<std::uint32_t> history_end{};
 };
 
 struct TraceClassificationResult {

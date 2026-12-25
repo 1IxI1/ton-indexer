@@ -40,13 +40,17 @@ std::string array(const std::vector<T>& values) {
   return pqxx::to_string(values);
 }
 
+struct RestoredTrace {
+  schema::Trace trace;
+  CappedTraceSummary tail;
+};
+
 struct TraceRows {
   std::uint32_t seqno;
   std::string id;
   ActionRows primary, rescue;
   std::optional<std::string> failure;
-  // Only needed for a capped trace restored without its in-memory summary.
-  std::unique_ptr<schema::Trace> from_history;
+  std::unique_ptr<RestoredTrace> from_history;
 };
 
 }  // namespace
@@ -72,11 +76,13 @@ std::shared_ptr<const PreparedBlock> prepare_actions(std::uint32_t seqno, const 
     TraceRows row{seqno, td::base64_encode(t.trace.trace_id.as_slice())};
     if (is_failure_outcome(t.outcome) || !t.failure_reason.empty()) row.failure = bounded_reason(t.failure_reason);
     if (capped) {
-      if (t.capped_summary && !t.capped_summary->accounts.empty() &&
+      if (t.capped_summary && !t.capped_summary->history_end && !t.capped_summary->accounts.empty() &&
           (t.trace.nodes_ <= 0 || t.capped_summary->tx_count == static_cast<std::size_t>(t.trace.nodes_))) {
         row.primary = encode_capped(t.trace, *t.capped_summary, oids);
       } else {
-        row.from_history = std::make_unique<schema::Trace>(t.trace);
+        row.from_history = std::make_unique<RestoredTrace>();
+        row.from_history->trace = t.trace;
+        if (t.capped_summary && t.capped_summary->history_end) row.from_history->tail = *t.capped_summary;
       }
     } else {
       if (!t.rescue.action_id.empty()) row.rescue = encode_actions(t.trace, {&t.rescue, 1}, oids);
@@ -129,26 +135,31 @@ Task<td::Unit> insert_rows(const Tx& tx, std::span<const TraceRows* const> trace
 }
 
 Task<td::Unit> insert_capped(const Tx& tx, const TraceRows& row) {
-  const auto& t = *row.from_history;
+  const auto& [t, tail] = *row.from_history;
   const auto hash = [](const std::optional<td::Bits256>& h) -> std::optional<std::string> {
     if (!h) return {};
     return td::base64_encode(h->as_slice());
   };
-  const auto bounds = Params{row.id, std::to_string(t.mc_seqno_start), std::to_string(row.seqno)};
-  auto visible = co_await tx.exec(
-      "SELECT count(*), bool_and(NOT coalesce(aborted, false)) FROM transactions WHERE trace_id=$1 "
-      "AND mc_block_seqno BETWEEN $2 AND $3", bounds);
-  const auto count = std::atoll(PQgetvalue(visible.get(), 0, 0));
-  if (!count || (t.nodes_ > 0 && count != t.nodes_)) co_return td::Status::Error("incomplete_capped_transactions");
-  co_await tx.exec(R"SQL(
-      WITH inserted AS (
+  // Only the pre-restore prefix is guaranteed to have committed. Validate
+  // its size and merge it with the in-memory suffix in one snapshot.
+  std::optional<std::string> expected;
+  if (t.nodes_ > 0) expected = std::to_string(t.nodes_ - static_cast<std::int64_t>(tail.tx_count));
+  auto inserted = co_await tx.exec(R"SQL(
+      WITH prefix AS MATERIALIZED (
+        SELECT account, count(*) AS n, bool_and(NOT coalesce(aborted, false)) AS success
+        FROM transactions WHERE trace_id=$1 AND mc_block_seqno BETWEEN $10 AND $12
+        GROUP BY account
+      ), inserted AS (
         INSERT INTO actions (trace_id, action_id, type, start_lt, end_lt, start_utime, end_utime, mc_seqno_end,
             trace_end_lt, trace_end_utime, trace_mc_seqno_end, trace_external_hash, trace_external_hash_norm,
             tx_hashes, ancestor_type, success, payload, accounts)
-        VALUES ($1, $1, 'unknown', $2, $3, $4, $5, $6, $3, $5, $6, $7, $8, '{}', '{}', $9, decode('0180','hex'),
-            ARRAY(SELECT account FROM transactions
-                  WHERE trace_id=$1 AND mc_block_seqno BETWEEN $10 AND $6
-                  GROUP BY account ORDER BY account::text COLLATE "C"))
+        SELECT $1, $1, 'unknown', $2, $3, $4, $5, $6, $3, $5, $6, $7, $8, '{}', '{}',
+               bool_and(success) AND $9::boolean, decode('0180','hex'),
+               ARRAY(SELECT account FROM (
+                   SELECT account FROM prefix UNION SELECT unnest($13::tonaddr[])
+               ) AS combined ORDER BY account::text COLLATE "C")
+        FROM prefix
+        HAVING count(*) > 0 AND ($14::bigint IS NULL OR sum(n) = $14::bigint)
         RETURNING action_id, trace_id, accounts, trace_end_lt, trace_end_utime, trace_mc_seqno_end, type
       )
       INSERT INTO action_accounts (action_id, trace_id, account, trace_end_lt, action_end_lt,
@@ -158,8 +169,12 @@ Task<td::Unit> insert_capped(const Tx& tx, const TraceRows& row) {
       FROM inserted CROSS JOIN unnest(accounts) AS u(account)
     )SQL",
       {row.id, std::to_string(t.start_lt), std::to_string(t.end_lt), std::to_string(t.start_utime),
-       std::to_string(t.end_utime), bounds[2], hash(t.external_hash), hash(t.external_hash_norm),
-       PQgetvalue(visible.get(), 0, 1), bounds[1], convert::to_raw_address(t.root_account)});
+       std::to_string(t.end_utime), std::to_string(row.seqno), hash(t.external_hash), hash(t.external_hash_norm),
+       tail.success ? "true" : "false", std::to_string(t.mc_seqno_start), convert::to_raw_address(t.root_account),
+       std::to_string(tail.history_end.value_or(row.seqno)), array(tail.accounts), expected});
+  if (std::strtoull(PQcmdTuples(inserted.get()), nullptr, 10) == 0) {
+    co_return td::Status::Error("incomplete_capped_transactions");
+  }
   co_return td::Unit{};
 }
 

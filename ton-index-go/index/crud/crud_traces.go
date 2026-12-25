@@ -98,7 +98,13 @@ func buildTracesOffsetQuery(req models.TracesRequest, sortOrder string, offset, 
 		orderby_query = fmt.Sprintf(" order by E.end_utime %s, E.trace_id %s", sortOrder, sortOrder)
 	}
 	limit_query := fmt.Sprintf(" limit %d offset %d", max(1, limit), max(0, offset))
-	return `select ` + tracesColumns + ` from traces as E` + filter_query + orderby_query + limit_query
+	// Both writers publish actions atomically. Check only the selected page, in
+	// the same snapshot as enrichment and independently of action type filters.
+	page := `select ` + tracesColumns + ` from traces as E` + filter_query + orderby_query + limit_query
+	return `select E.*, case when exists (
+		select 1 from actions A where A.trace_id = E.trace_id
+			and A.trace_mc_seqno_end = E.mc_seqno_end offset 0
+	) then 'ok' else 'unclassified' end from (` + page + `) E` + orderby_query
 }
 
 func queryTraces(query string, conn *pgxpool.Conn, settings models.RequestSettings) ([]models.Trace, error) {
