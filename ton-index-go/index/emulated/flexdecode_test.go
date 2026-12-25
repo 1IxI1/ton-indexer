@@ -373,10 +373,11 @@ func TestEmulatedAmounts(t *testing.T) {
 	if tx.TotalFees != "18446744073709551615" || *tx.Descr.CreditPh.Credit != maxGrams || *tx.Descr.ComputePh.GasFees != "0" {
 		t.Fatalf("unexpected transaction amounts: %+v", tx)
 	}
-	msg, err := node.Transaction.InMsg.toMessage("", "in", 0, "")
+	msgs, err := node.ToMessages()
 	if err != nil {
 		t.Fatal(err)
 	}
+	msg := msgs[0]
 	if *msg.Value != maxGrams || *msg.FwdFee != "9223372036854775808" || *msg.ImportFee != "18446744073709551616" || msg.IhrFee != nil {
 		t.Fatalf("unexpected message amounts: %+v", msg)
 	}

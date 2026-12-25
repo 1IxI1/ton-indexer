@@ -801,8 +801,30 @@ func (n *TraceNode) ToTransaction() (*models.Transaction, error) {
 	return t, nil
 }
 
-func (m *trMessage) toMessage(traceId string, direction string, txLt uint64, txHash string) (*models.Message, error) {
-	bodyHash, err := calcHash(m.BodyBoc)
+// MessageConverter shares only immutable BoC hashes across nodes of one snapshot.
+// The incoming and outgoing copies still have distinct transaction and content fields.
+type MessageConverter struct {
+	hashes  map[string]string
+	hashBOC func(string) (string, error)
+}
+
+func NewMessageConverter() *MessageConverter {
+	return &MessageConverter{hashes: make(map[string]string), hashBOC: calcHash}
+}
+
+func (c *MessageConverter) hash(boc string) (string, error) {
+	if h, ok := c.hashes[boc]; ok {
+		return h, nil
+	}
+	h, err := c.hashBOC(boc)
+	if err == nil {
+		c.hashes[boc] = h
+	}
+	return h, err
+}
+
+func (c *MessageConverter) toMessage(m *trMessage, traceId string, direction string, txLt uint64, txHash string) (*models.Message, error) {
+	bodyHash, err := c.hash(m.BodyBoc)
 	if err != nil {
 		return nil, err
 	}
@@ -810,7 +832,7 @@ func (m *trMessage) toMessage(traceId string, direction string, txLt uint64, txH
 	var initStateHash *models.HashType
 	var initStateBoc *string
 	if m.InitStateBoc != nil {
-		h, err := calcHash(*m.InitStateBoc)
+		h, err := c.hash(*m.InitStateBoc)
 		if err != nil {
 			return nil, err
 		}
@@ -861,11 +883,15 @@ func (m *trMessage) toMessage(traceId string, direction string, txLt uint64, txH
 }
 
 func (n *TraceNode) ToMessages() ([]*models.Message, error) {
+	return NewMessageConverter().ToMessages(n)
+}
+
+func (c *MessageConverter) ToMessages(n *TraceNode) ([]*models.Message, error) {
 	msgs := make([]*models.Message, 0, len(n.Transaction.OutMsgs)+1)
 	txHash := base64.StdEncoding.EncodeToString(n.Transaction.Hash[:])
 
-	for _, outMsg := range n.Transaction.OutMsgs {
-		msg, err := outMsg.toMessage(n.Key, "out", n.Transaction.Lt, txHash)
+	for i := range n.Transaction.OutMsgs {
+		msg, err := c.toMessage(&n.Transaction.OutMsgs[i], n.Key, "out", n.Transaction.Lt, txHash)
 		if err != nil {
 			return nil, err
 		}
@@ -873,7 +899,7 @@ func (n *TraceNode) ToMessages() ([]*models.Message, error) {
 	}
 
 	if n.Transaction.InMsg != nil {
-		inMsg, err := n.Transaction.InMsg.toMessage(n.Key, "in", n.Transaction.Lt, txHash)
+		inMsg, err := c.toMessage(n.Transaction.InMsg, n.Key, "in", n.Transaction.Lt, txHash)
 		if err != nil {
 			return nil, err
 		}

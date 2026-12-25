@@ -177,16 +177,48 @@ func (c *EmulatedTracesContext) FillFromRawData(rawData map[string]map[string]st
 		c.emulatedTransactionsRaw[k] = v
 	}
 	for traceKey := range rawData {
-		var message_count int64 = 0
-		var transaction_count int64 = 0
-		var pending_messages int64 = 0
 		trace, err := emulated.ConvertHSet(c.emulatedTransactionsRaw[traceKey], traceKey)
 		if err != nil {
 			log.Printf("error while converting hset: %s", err.Error())
 			continue
 		}
-		c.traceKeys = append(c.traceKeys, traceKey)
+		if err := c.addTrace(traceKey, &trace, true); err != nil {
+			return err
+		}
+	}
+	sort.Slice(c.traceKeys, func(i, j int) bool {
+		trace1, trace1Exists := c.emulatedTraces[c.traceKeys[i]]
+		trace2, trace2Exists := c.emulatedTraces[c.traceKeys[j]]
+		if trace1Exists && trace2Exists {
+			var lt1, lt2 uint64
+			if trace1.EndLt != nil {
+				lt1 = *trace1.EndLt
+			}
+			if trace2.EndLt != nil {
+				lt2 = *trace2.EndLt
+			}
+			return lt1 > lt2
+		} else {
+			return true
+		}
+	})
+	return nil
+}
 
+// NewTraceContext converts an already decoded snapshot. Actions-only consumers
+// can skip the transaction models, message bodies and state init cells.
+func NewTraceContext(traceKey string, trace *emulated.Trace, withTransactions bool) (*EmulatedTracesContext, error) {
+	c := NewEmptyContext(false)
+	if err := c.addTrace(traceKey, trace, withTransactions); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *EmulatedTracesContext) addTrace(traceKey string, trace *emulated.Trace, withTransactions bool) error {
+	c.traceKeys = append(c.traceKeys, traceKey)
+	if withTransactions {
+		var message_count, transaction_count, pending_messages int64
 		externalHash := models.HashType(trace.ExternalHash)
 		traceModel := &models.Trace{
 			TraceId:      (*models.HashType)(trace.TraceId),
@@ -208,7 +240,9 @@ func (c *EmulatedTracesContext) FillFromRawData(rawData map[string]map[string]st
 		var maxUtime uint32 = 0
 		var maxMcSeqno uint32 = 0
 
-		for _, node := range trace.Nodes {
+		converter := emulated.NewMessageConverter()
+		for i := range trace.Nodes {
+			node := &trace.Nodes[i]
 			var should_save = true
 			if c.emulatedOnly && !node.Emulated {
 				should_save = false
@@ -235,7 +269,7 @@ func (c *EmulatedTracesContext) FillFromRawData(rawData map[string]map[string]st
 				c.emulatedTransactions[traceKey] = append(c.emulatedTransactions[traceKey], tx)
 				c.txHashTraceExternalHash[string(tx.Hash)] = trace.ExternalHash
 			}
-			msgs, err := node.ToMessages()
+			msgs, err := converter.ToMessages(node)
 			if err != nil {
 				return err
 			}
@@ -264,37 +298,21 @@ func (c *EmulatedTracesContext) FillFromRawData(rawData map[string]map[string]st
 		traceModel.TraceMeta.Messages = message_count
 		traceModel.TraceMeta.PendingMessages = pending_messages
 		c.emulatedTraces[traceKey] = traceModel
-		for _, a := range trace.Actions {
-			raw, err := a.ToRawAction()
-			if err != nil {
-				// One undecodable payload must not fail the whole pending response: drop
-				// that action and log it, the way the stored-action readers do. Any other
-				// conversion error still fails the request.
-				if !errors.Is(err, parse.ErrPayloadDecode) {
-					return err
-				}
-				log.Printf("failed to decode pending action trace_id=%v action_id=%v: %v", traceKey, a.ActionId, err)
-				continue
-			}
-			c.emulatedActions[traceKey] = append(c.emulatedActions[traceKey], raw)
-		}
 	}
-	sort.Slice(c.traceKeys, func(i, j int) bool {
-		trace1, trace1Exists := c.emulatedTraces[c.traceKeys[i]]
-		trace2, trace2Exists := c.emulatedTraces[c.traceKeys[j]]
-		if trace1Exists && trace2Exists {
-			var lt1, lt2 uint64
-			if trace1.EndLt != nil {
-				lt1 = *trace1.EndLt
+	for _, a := range trace.Actions {
+		raw, err := a.ToRawAction()
+		if err != nil {
+			// One undecodable payload must not fail the whole pending response: drop
+			// that action and log it, the way the stored-action readers do. Any other
+			// conversion error still fails the request.
+			if !errors.Is(err, parse.ErrPayloadDecode) {
+				return err
 			}
-			if trace2.EndLt != nil {
-				lt2 = *trace2.EndLt
-			}
-			return lt1 > lt2
-		} else {
-			return true
+			log.Printf("failed to decode pending action trace_id=%v action_id=%v: %v", traceKey, a.ActionId, err)
+			continue
 		}
-	})
+		c.emulatedActions[traceKey] = append(c.emulatedActions[traceKey], raw)
+	}
 	return nil
 }
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/crud"
+	"github.com/toncenter/ton-indexer/ton-index-go/index/emulated"
 	indexModels "github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/parse"
 	"github.com/toncenter/ton-indexer/ton-streaming-go/observability"
@@ -91,49 +92,52 @@ func ProcessActionHint(ctx context.Context, rdb *redis.Client, hint actionsHint,
 	}
 	stage := NewTraceProcessingStage(startedAt, actionHintSpanName, rawTrace, hint.TraceKey.String(), channel)
 	stage.Span.AddAttr("ton.trace.external_message_hash", rawTrace["root_node"])
-	traceContext, err := decodeTraceSnapshot(rawTrace, hint.TraceKey)
+	snapshot, err := emulated.ConvertHSet(rawTrace, hint.TraceKey.String())
 	if err != nil {
 		stage.EmitOtelError("streaming_api.fill_context_error", err.Error())
 		return
 	}
-	actions, addresses := buildActionNotification(traceContext, hint, stage)
+	finality := snapshotFinality(&snapshot, stage)
+	traceTargets := manager.subscribersForTrace(hint.TraceKey, finality.trace)
+	traceContext, err := crud.NewTraceContext(hint.TraceKey.String(), &snapshot, len(traceTargets) != 0)
+	if err != nil {
+		stage.EmitOtelError("streaming_api.fill_context_error", err.Error())
+		return
+	}
+	actions := buildActionNotification(traceContext, hint, finality.actions, stage)
 	if hint.ActionsUpdated && len(actions.Actions) > 0 {
-		targets := manager.subscribersForAddresses(EventActions, addresses, actions.Finality)
-		book, metadata := manager.enrichmentNeeds(targets)
-		enrichTraceNotification(ctx, actions, addresses, book, metadata)
+		targets := manager.subscribersForAddresses(EventActions, flattenActionAddresses(actions.ActionAddresses), actions.Finality)
+		manager.enrichForSubscribers(ctx, actions, targets)
 		manager.sendNotification(actions, targets)
 	}
-	targets := manager.subscribersForTrace(hint.TraceKey, actions.Finality)
-	if len(targets) > 0 {
-		notification, addresses, err := buildTraceNotification(traceContext, actions)
+	if len(traceTargets) > 0 {
+		notification, err := buildTraceNotification(traceContext, actions, finality.trace)
 		if err != nil {
 			stage.EmitOtelError("streaming_api.build_trace_error", err.Error())
 			return
 		}
-		book, metadata := manager.enrichmentNeeds(targets)
-		enrichTraceNotification(ctx, notification, addresses, book, metadata)
-		manager.sendNotification(notification, targets)
+		manager.enrichForSubscribers(ctx, notification, traceTargets)
+		manager.sendNotification(notification, traceTargets)
 	}
 	stage.Emit()
 }
 
 func buildActionNotification(traceContext *crud.EmulatedTracesContext, hint actionsHint,
-	stage *TraceProcessingStage) (*ActionsNotification, []indexModels.AccountAddress) {
-	finality := actionTraceFinality(traceContext, stage)
-	actions, addresses := actionsFromContext(traceContext)
+	finality indexModels.FinalityState, stage *TraceProcessingStage) *ActionsNotification {
+	actions, addresses := actionsFromContext(traceContext, finality)
 	stage.Span.AddAttr("ton.actions.count", len(actions))
 	stage.Span.AddAttr("ton.actions.has_actions", len(actions) > 0)
 	stage.Span.AddAttr("ton.actions.updated", hint.ActionsUpdated)
-	stage.Span.AddAttr("ton.trace.finality", finality.String())
+	stage.Span.AddAttr("ton.actions.finality", finality.String())
 	return &ActionsNotification{version: deliveryVersion{seq: hint.UpdateSeq}, traceIncomplete: stage.traceIncomplete,
 		Type: EventActions, Finality: finality, TraceExternalHashNorm: hint.TraceKey, Actions: actions, ActionAddresses: addresses,
-	}, flattenActionAddresses(addresses)
+	}
 }
 
-func buildTraceNotification(traceContext *crud.EmulatedTracesContext, actions *ActionsNotification) (*TraceNotification, []indexModels.AccountAddress, error) {
+func buildTraceNotification(traceContext *crud.EmulatedTracesContext, actions *ActionsNotification, finality indexModels.FinalityState) (*TraceNotification, error) {
 	txs, err := crud.QueryPendingTransactionsImpl(traceContext, nil, indexModels.RequestSettings{}, false)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	order := make([]indexModels.HashType, 0, len(txs))
 	for _, tx := range txs {
@@ -141,61 +145,59 @@ func buildTraceNotification(traceContext *crud.EmulatedTracesContext, actions *A
 	}
 	root, txMap, err := buildTraceFromTransactions(order, txs)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if root == nil {
-		return nil, nil, fmt.Errorf("trace root is nil")
+		return nil, fmt.Errorf("trace root is nil")
+	}
+	// The actions event can already be in delivery. Never change its rows when
+	// a terminal notification lowers the finality of the full trace.
+	rows := actions.Actions
+	if actions.Finality != finality {
+		rows = make([]*indexModels.Action, len(actions.Actions))
+		for i, action := range actions.Actions {
+			row := *action
+			row.Finality = finality
+			rows[i] = &row
+		}
 	}
 	// Keep an explicit empty actions array when classification failed or found nothing.
-	return &TraceNotification{version: actions.version, traceIncomplete: actions.traceIncomplete, Type: EventTrace, Finality: actions.Finality,
-		TraceExternalHashNorm: actions.TraceExternalHashNorm, Trace: *root, Transactions: txMap, Actions: &actions.Actions,
-	}, traceNotificationAddresses(txs, actions.ActionAddresses), nil
+	return &TraceNotification{version: actions.version, traceIncomplete: actions.traceIncomplete, Type: EventTrace, Finality: finality,
+		TraceExternalHashNorm: actions.TraceExternalHashNorm, Trace: *root, Transactions: txMap, Actions: &rows,
+		actionAddresses: actions.ActionAddresses,
+	}, nil
 }
 
-func actionTraceFinality(emulatedContext *crud.EmulatedTracesContext, stage *TraceProcessingStage) indexModels.FinalityState {
-	finality := indexModels.FinalityStateFinalized
-	txs := emulatedContext.GetTransactions()
-	txFinality := make(map[string]indexModels.FinalityState, len(txs))
-	txHashes := make([]string, 0, len(txs))
-	for _, tx := range txs {
-		txHash := string(tx.Hash)
-		txHashes = append(txHashes, txHash)
-		txFinality[txHash] = tx.Finality
-		if stage.RootTxHash == "-" && tx.TraceId != nil {
-			stage.SetRootTxHash(*tx.TraceId)
-		}
-	}
+type finalityLevels struct {
+	trace, actions indexModels.FinalityState
+	allPending     bool
+}
 
-	inOpcodes := make(map[string]string, len(txFinality))
-	outMessageCounts := make(map[string]int, len(txFinality))
-	if len(txHashes) != 0 {
-		for _, message := range emulatedContext.GetMessages(txHashes) {
-			txHash := string(message.TxHash)
-			if message.Direction == "in" {
-				if message.Opcode != nil {
-					inOpcodes[txHash] = (*message.Opcode).String()
-				}
-			} else {
-				outMessageCounts[txHash]++
-			}
-		}
+// Only the actions event ignores leaf notifications. A trace includes every
+// transaction, including any still-emulated continuation of a committed root.
+func snapshotFinality(snapshot *emulated.Trace, stage *TraceProcessingStage) finalityLevels {
+	levels := finalityLevels{trace: indexModels.FinalityStateFinalized, actions: indexModels.FinalityStateFinalized, allPending: true}
+	if snapshot.TraceId != nil {
+		stage.SetRootTxHash(indexModels.HashType(*snapshot.TraceId))
 	}
-
-	for txHash, txFinality := range txFinality {
-		if outMessageCounts[txHash] == 0 {
-			opcode := inOpcodes[txHash]
-			if opcode == jettonTransferNotificationOpcode || opcode == nftOwnershipAssignedNotificationOpcode || opcode == excessesOpcode {
+	for i := range snapshot.Nodes {
+		node := &snapshot.Nodes[i]
+		levels.trace = min(levels.trace, node.FinalityState)
+		levels.allPending = levels.allPending && node.FinalityState == indexModels.FinalityStatePending
+		if in := node.Transaction.InMsg; len(node.Transaction.OutMsgs) == 0 && in != nil && in.Opcode != nil {
+			// Redis stores the 32 opcode bits as a signed integer.
+			switch uint32(*in.Opcode) {
+			case jettonTransferNotificationOpcode, nftOwnershipAssignedNotificationOpcode, excessesOpcode:
 				continue
 			}
 		}
-		if txFinality < finality {
-			finality = txFinality
-		}
+		levels.actions = min(levels.actions, node.FinalityState)
 	}
-	return finality
+	stage.Span.AddAttr("ton.trace.finality", levels.trace.String())
+	return levels
 }
 
-func actionsFromContext(emulatedContext *crud.EmulatedTracesContext) ([]*indexModels.Action, [][]indexModels.AccountAddress) {
+func actionsFromContext(emulatedContext *crud.EmulatedTracesContext, finality indexModels.FinalityState) ([]*indexModels.Action, [][]indexModels.AccountAddress) {
 	actions := make([]*indexModels.Action, 0)
 	actionAddresses := make([][]indexModels.AccountAddress, 0)
 	for _, rawAction := range emulatedContext.GetAllActions() {
@@ -207,6 +209,7 @@ func actionsFromContext(emulatedContext *crud.EmulatedTracesContext) ([]*indexMo
 			log.Printf("[v2] Error parsing raw action: %v", err)
 			continue
 		}
+		action.Finality = finality
 		// Subscriptions are matched against Action.Accounts. Keep the routing
 		// addresses and the final delivery target based on the same account set.
 		for _, account := range action.Accounts {
@@ -226,24 +229,6 @@ func flattenActionAddresses(actionAddresses [][]indexModels.AccountAddress) []in
 	var result []indexModels.AccountAddress
 	for _, addresses := range actionAddresses {
 		result = append(result, addresses...)
-	}
-	return result
-}
-
-func traceNotificationAddresses(txs []indexModels.Transaction, actionAddresses [][]indexModels.AccountAddress) []indexModels.AccountAddress {
-	addressSet := map[indexModels.AccountAddress]bool{}
-	for index := range txs {
-		collectAddressesFromTransaction(addressSet, &txs[index])
-	}
-	for _, addresses := range actionAddresses {
-		for _, address := range addresses {
-			addressSet[address] = true
-		}
-	}
-
-	result := make([]indexModels.AccountAddress, 0, len(addressSet))
-	for address := range addressSet {
-		result = append(result, address)
 	}
 	return result
 }

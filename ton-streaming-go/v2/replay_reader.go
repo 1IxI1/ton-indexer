@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/toncenter/ton-indexer/ton-index-go/index/crud"
+	"github.com/toncenter/ton-indexer/ton-index-go/index/emulated"
 	indexModels "github.com/toncenter/ton-indexer/ton-index-go/index/models"
 )
 
@@ -68,63 +70,52 @@ func (s *replaySession) load() error {
 		if raw["streaming_actions_updated"] != "1" {
 			delete(raw, "actions")
 		}
-		traceContext, err := decodeTraceSnapshot(raw, indexModels.HashType(key))
+		snapshot, err := emulated.ConvertHSet(raw, key)
 		if err != nil {
 			return err
 		}
 		stage := NewTraceProcessingStage(started, rawTraceSpanName, raw, key, "replay")
-		finality := indexModels.FinalityStateFinalized
-		allPending := true
-		for _, tx := range traceContext.GetTransactions() {
-			allPending = allPending && tx.Finality == indexModels.FinalityStatePending
-			if tx.Finality < finality {
-				finality = tx.Finality
-			}
-		}
+		finality := snapshotFinality(&snapshot, stage)
 		s.client.mu.Lock()
 		_, transactions := s.client.Subscription.EventTypes[EventTransactions]
 		_, actions := s.client.Subscription.EventTypes[EventActions]
 		trace := s.client.Subscription.InterestedInTrace(EventTrace, indexModels.HashType(key))
-		minimum := s.client.Subscription.MinFinality
-		book, metadata := s.client.Subscription.IncludeAddressBook, s.client.Subscription.IncludeMetadata
 		s.client.mu.Unlock()
+		traceContext, err := crud.NewTraceContext(key, &snapshot, transactions || trace)
+		if err != nil {
+			return err
+		}
 		if transactions {
-			hint := transactionHint{TraceKey: indexModels.HashType(key), UpdateSeq: seq, UpdateFinality: indexModels.FinalityStateFinalized, TraceFinality: finality}
-			if allPending {
+			hint := transactionHint{TraceKey: indexModels.HashType(key), UpdateSeq: seq, UpdateFinality: indexModels.FinalityStateFinalized, TraceFinality: finality.trace}
+			if finality.allPending {
 				hint.UpdateFinality = indexModels.FinalityStatePending
 			}
-			n, addresses, err := buildTransactionNotification(traceContext, hint, stage)
+			n, err := buildTransactionNotification(traceContext, hint, stage)
 			if err != nil {
 				return err
 			}
 			if n != nil {
-				if n.Finality >= minimum {
-					enrichTraceNotification(s.ctx, n, addresses, book, metadata)
-				}
+				s.enrichSnapshot(n)
 				if err := s.send(n, true); err != nil {
 					return err
 				}
 			}
 		}
 		if actions || trace {
-			hint := actionsHint{TraceKey: indexModels.HashType(key), UpdateSeq: seq, TraceFinality: finality, ActionsUpdated: raw["streaming_actions_updated"] == "1"}
-			n, addresses := buildActionNotification(traceContext, hint, stage)
+			hint := actionsHint{TraceKey: indexModels.HashType(key), UpdateSeq: seq, TraceFinality: finality.trace, ActionsUpdated: raw["streaming_actions_updated"] == "1"}
+			n := buildActionNotification(traceContext, hint, finality.actions, stage)
 			if actions {
-				if n.Finality >= minimum {
-					enrichTraceNotification(s.ctx, n, addresses, book, metadata)
-				}
+				s.enrichSnapshot(n)
 				if err := s.send(n, true); err != nil {
 					return err
 				}
 			}
 			if trace {
-				notification, addresses, err := buildTraceNotification(traceContext, n)
+				notification, err := buildTraceNotification(traceContext, n, finality.trace)
 				if err != nil {
 					return err
 				}
-				if notification.Finality >= minimum {
-					enrichTraceNotification(s.ctx, notification, addresses, book, metadata)
-				}
+				s.enrichSnapshot(notification)
 				if err := s.send(notification, true); err != nil {
 					return err
 				}

@@ -78,7 +78,7 @@ func ProcessTransactionHint(ctx context.Context, rdb *redis.Client, hint transac
 		stage.EmitOtelError("streaming_api.fill_context_error", err.Error())
 		return
 	}
-	notification, addresses, err := buildTransactionNotification(traceContext, hint, stage)
+	notification, err := buildTransactionNotification(traceContext, hint, stage)
 	if err != nil {
 		stage.EmitOtelError("streaming_api.finality_mismatch", err.Error())
 		return
@@ -89,8 +89,7 @@ func ProcessTransactionHint(ctx context.Context, rdb *redis.Client, hint transac
 			accounts = append(accounts, tx.Account)
 		}
 		targets := manager.subscribersForAddresses(EventTransactions, accounts, notification.Finality)
-		book, metadata := manager.enrichmentNeeds(targets)
-		enrichTraceNotification(ctx, notification, addresses, book, metadata)
+		manager.enrichForSubscribers(ctx, notification, targets)
 		manager.sendNotification(notification, targets)
 	}
 	stage.Emit()
@@ -98,15 +97,15 @@ func ProcessTransactionHint(ctx context.Context, rdb *redis.Client, hint transac
 
 // Building a snapshot does not route it or mutate any client state.
 func buildTransactionNotification(traceContext *crud.EmulatedTracesContext, hint transactionHint,
-	stage *TraceProcessingStage) (*TransactionsNotification, []indexModels.AccountAddress, error) {
+	stage *TraceProcessingStage) (*TransactionsNotification, error) {
 	txs, txIndexes, finality := transactionsForHint(traceContext, hint, stage)
 	if len(txs) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 	if finality != hint.TraceFinality {
-		return nil, nil, fmt.Errorf("hint trace_finality is %s, Redis snapshot finality is %s", hint.TraceFinality, finality)
+		return nil, fmt.Errorf("hint trace_finality is %s, Redis snapshot finality is %s", hint.TraceFinality, finality)
 	}
-	addresses := attachTransactionMessages(traceContext, hint, txs, txIndexes)
+	attachTransactionMessages(traceContext, hint, txs, txIndexes)
 	sortTransactions(txs)
 	stage.Span.AddAttr("ton.trace.finality", finality.String())
 	stage.Span.AddAttr("ton.transactions.count", len(txs))
@@ -114,7 +113,7 @@ func buildTransactionNotification(traceContext *crud.EmulatedTracesContext, hint
 		version:         deliveryVersion{seq: hint.UpdateSeq, partial: hint.UpdateFinality == indexModels.FinalityStatePending},
 		traceIncomplete: stage.traceIncomplete,
 		Type:            EventTransactions, Finality: finality, TraceExternalHashNorm: hint.TraceKey, Transactions: txs,
-	}, addresses, nil
+	}, nil
 }
 
 func transactionsForHint(
@@ -147,12 +146,10 @@ func transactionsForHint(
 }
 
 func attachTransactionMessages(emulatedContext *crud.EmulatedTracesContext, hint transactionHint, txs []indexModels.Transaction,
-	txIndexes map[indexModels.HashType]int) []indexModels.AccountAddress {
+	txIndexes map[indexModels.HashType]int) {
 	hashes := make([]string, 0, len(txs))
-	addresses := make([]indexModels.AccountAddress, 0, len(txs)*3)
 	for _, tx := range txs {
 		hashes = append(hashes, string(tx.Hash))
-		addresses = append(addresses, tx.Account)
 	}
 
 	messages := emulatedContext.GetMessages(hashes)
@@ -166,14 +163,8 @@ func attachTransactionMessages(emulatedContext *crud.EmulatedTracesContext, hint
 		messagePointers = append(messagePointers, msg)
 		if msg.Direction == "in" {
 			txs[txIndex].InMsg = msg
-			if msg.Source != nil {
-				addresses = append(addresses, *msg.Source)
-			}
 		} else {
 			txs[txIndex].OutMsgs = append(txs[txIndex].OutMsgs, msg)
-			if msg.Destination != nil {
-				addresses = append(addresses, *msg.Destination)
-			}
 		}
 	}
 
@@ -182,7 +173,6 @@ func attachTransactionMessages(emulatedContext *crud.EmulatedTracesContext, hint
 			log.Printf("[v2] Error marking pending messages for %s: %v", hint.TraceKey, err)
 		}
 	}
-	return addresses
 }
 
 func sortTransactions(txs []indexModels.Transaction) {

@@ -115,21 +115,6 @@ func decodeTraceSnapshot(raw map[string]string, key indexModels.HashType) (*crud
 	return traceContext, nil
 }
 
-func enrichTraceNotification(ctx context.Context, n Notification, addresses []indexModels.AccountAddress, book, metadata bool) {
-	if !book && !metadata {
-		return
-	}
-	addressBook, meta := fetchAddressBookAndMetadata(ctx, addresses, addresses, book, metadata)
-	switch n := n.(type) {
-	case *TransactionsNotification:
-		n.AddressBook, n.Metadata = addressBook, meta
-	case *ActionsNotification:
-		n.AddressBook, n.Metadata = addressBook, meta
-	case *TraceNotification:
-		n.AddressBook, n.Metadata = addressBook, meta
-	}
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 // Finality & Event types
 ////////////////////////////////////////////////////////////////////////////////
@@ -159,9 +144,9 @@ var validEventTypes = map[EventType]struct{}{
 }
 
 const (
-	jettonTransferNotificationOpcode       string = "0x7362d09c"
-	nftOwnershipAssignedNotificationOpcode string = "0x05138d91"
-	excessesOpcode                         string = "0xd53276db"
+	jettonTransferNotificationOpcode       uint32 = 0x7362d09c
+	nftOwnershipAssignedNotificationOpcode uint32 = 0x05138d91
+	excessesOpcode                         uint32 = 0xd53276db
 )
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -361,6 +346,36 @@ type notificationDelivery struct {
 	targets      clientSet // nil means all connected clients
 }
 
+// One encoder belongs to one live delivery. The sender queues only read the
+// resulting bytes. Replay buffering and AdjustForClient always run first.
+func (d notificationDelivery) encoder(marshal func(any) ([]byte, error)) func(any) ([]byte, error) {
+	switch d.notification.(type) {
+	case *AccountStateNotification, *JettonsNotification:
+	default:
+		return marshal
+	}
+	var variants [4][]byte
+	return func(event any) ([]byte, error) {
+		key := 0
+		if jettons, ok := event.(*JettonsNotification); ok {
+			if jettons.AddressBook != nil {
+				key |= 1
+			}
+			if jettons.Metadata != nil {
+				key |= 2
+			}
+		}
+		if variants[key] == nil {
+			data, err := marshal(event)
+			if err != nil {
+				return nil, err
+			}
+			variants[key] = data
+		}
+		return variants[key], nil
+	}
+}
+
 var errSlowConsumer = errors.New("slow consumer")
 
 const (
@@ -445,6 +460,10 @@ func (c *Client) startSender(manager *ClientManager) {
 // Live delivery never waits in the shared manager loop. A full client queue
 // closes that connection; replay uses its own bounded buffer and blocking sender.
 func (c *Client) acceptNotificationLocked(n Notification) error {
+	return c.acceptEncodedNotificationLocked(n, json.Marshal)
+}
+
+func (c *Client) acceptEncodedNotificationLocked(n Notification, encode func(any) ([]byte, error)) error {
 	if s := c.replay; s != nil {
 		if s.active {
 			return s.buffer(n)
@@ -457,7 +476,7 @@ func (c *Client) acceptNotificationLocked(n Notification) error {
 	if event == nil {
 		return nil
 	}
-	data, err := json.Marshal(event)
+	data, err := encode(event)
 	if err != nil {
 		log.Printf("[v2] Error marshalling event: %v", err)
 		return nil
@@ -582,11 +601,12 @@ func (manager *ClientManager) Run() {
 			}
 			manager.mu.RUnlock()
 
+			encode := delivery.encoder(json.Marshal)
 			for _, client := range clients {
 				client.mu.Lock()
 				var err error
 				if client.Connected {
-					err = client.acceptNotificationLocked(delivery.notification)
+					err = client.acceptEncodedNotificationLocked(delivery.notification, encode)
 				}
 				client.mu.Unlock()
 				if err != nil {
@@ -665,12 +685,29 @@ type ActionsNotification struct {
 
 var _ Notification = (*ActionsNotification)(nil)
 
-func (n *ActionsNotification) AdjustForClient(client *Client) any {
-	// Finality filter
-	if n.Finality < client.Subscription.MinFinality || n.traceIncomplete && client.Subscription.MinFinality == indexModels.FinalityStateFinalized {
-		return nil
-	}
+func (s *Subscription) acceptsFinality(finality indexModels.FinalityState, incomplete bool) bool {
+	return finality >= s.MinFinality && !(incomplete && s.MinFinality == indexModels.FinalityStateFinalized)
+}
 
+func supportsAction(supported mapset.Set[string], action *indexModels.Action) bool {
+	return supported.ContainsAny(action.Type) && !supported.ContainsAny(action.AncestorType...)
+}
+
+func (n *ActionsNotification) forEachMatch(s *Subscription, visit func(int)) {
+	if !s.acceptsFinality(n.Finality, n.traceIncomplete) {
+		return
+	}
+	supported := mapset.NewSet(s.SupportedActionTypes...)
+	requested := mapset.NewSet(s.ActionTypes...)
+	for i, action := range n.Actions {
+		if s.InterestedIn(EventActions, action.Accounts) &&
+			(requested.IsEmpty() || requested.ContainsAny(action.Type)) && supportsAction(supported, action) {
+			visit(i)
+		}
+	}
+}
+
+func (n *ActionsNotification) AdjustForClient(client *Client) any {
 	var adjustedActions []*indexModels.Action
 	var adjustedActionAddresses [][]indexModels.AccountAddress
 	var adjustedAddressBook *indexModels.AddressBook
@@ -681,44 +718,22 @@ func (n *ActionsNotification) AdjustForClient(client *Client) any {
 	if client.Subscription.IncludeMetadata && n.Metadata != nil {
 		adjustedMetadata = &indexModels.Metadata{}
 	}
-	allAddresses := map[indexModels.AccountAddress]bool{}
-
-	supportedActionsSet := mapset.NewSet(client.Subscription.SupportedActionTypes...)
-	filterActionsSet := mapset.NewSet(client.Subscription.ActionTypes...)
-
-	for idx, action := range n.Actions {
-		if client.Subscription.InterestedIn(EventActions, action.Accounts) {
-			// Filter by requested action types (if any)
-			if !filterActionsSet.IsEmpty() && !filterActionsSet.ContainsAny(action.Type) {
-				continue
-			}
-
-			// Filter by "supported" action types/versions
-			if supportedActionsSet.ContainsAny(action.AncestorType...) {
-				continue
-			}
-			if !supportedActionsSet.ContainsAny(action.Type) {
-				continue
-			}
-
-			adjustedActions = append(adjustedActions, action)
-			adjustedActionAddresses = append(adjustedActionAddresses, n.ActionAddresses[idx])
-
-			for _, addr := range n.ActionAddresses[idx] {
-				allAddresses[addr] = true
-				if adjustedAddressBook != nil {
-					if addrBookEntry, ok := (*n.AddressBook)[addr]; ok {
-						(*adjustedAddressBook)[addr] = addrBookEntry
-					}
+	n.forEachMatch(&client.Subscription, func(idx int) {
+		adjustedActions = append(adjustedActions, n.Actions[idx])
+		adjustedActionAddresses = append(adjustedActionAddresses, n.ActionAddresses[idx])
+		for _, addr := range n.ActionAddresses[idx] {
+			if adjustedAddressBook != nil {
+				if addrBookEntry, ok := (*n.AddressBook)[addr]; ok {
+					(*adjustedAddressBook)[addr] = addrBookEntry
 				}
-				if adjustedMetadata != nil {
-					if metaEntry, ok := (*n.Metadata)[addr]; ok {
-						(*adjustedMetadata)[addr] = metaEntry
-					}
+			}
+			if adjustedMetadata != nil {
+				if metaEntry, ok := (*n.Metadata)[addr]; ok {
+					(*adjustedMetadata)[addr] = metaEntry
 				}
 			}
 		}
-	}
+	})
 
 	if len(adjustedActions) == 0 {
 		return nil
@@ -755,12 +770,23 @@ type TransactionsNotification struct {
 
 var _ Notification = (*TransactionsNotification)(nil)
 
-func (n *TransactionsNotification) AdjustForClient(client *Client) any {
-	// Finality filter
-	if n.Finality < client.Subscription.MinFinality || n.traceIncomplete && client.Subscription.MinFinality == indexModels.FinalityStateFinalized {
-		return nil
+func (n *TransactionsNotification) forEachMatch(s *Subscription, visit func(int)) {
+	if !s.acceptsFinality(n.Finality, n.traceIncomplete) {
+		return
 	}
+	for i := range n.Transactions {
+		tx := &n.Transactions[i]
+		if !s.InterestedIn(EventTransactions, []indexModels.AccountAddress{tx.Account}) {
+			continue
+		}
+		if wanted := s.MsgBodyHash; wanted != nil && (tx.InMsg == nil || tx.InMsg.BodyHash == nil || *tx.InMsg.BodyHash != *wanted) {
+			continue
+		}
+		visit(i)
+	}
+}
 
+func (n *TransactionsNotification) AdjustForClient(client *Client) any {
 	var adjustedTransactions []indexModels.Transaction
 	var adjustedAddressBook *indexModels.AddressBook
 	var adjustedMetadata *indexModels.Metadata
@@ -772,28 +798,14 @@ func (n *TransactionsNotification) AdjustForClient(client *Client) any {
 	}
 
 	allAddresses := map[indexModels.AccountAddress]bool{}
-	for _, tx := range n.Transactions {
-		account := tx.Account
-
-		if client.Subscription.InterestedIn(EventTransactions, []indexModels.AccountAddress{account}) {
-			if wanted := client.Subscription.MsgBodyHash; wanted != nil {
-				if tx.InMsg == nil || tx.InMsg.BodyHash == nil || *tx.InMsg.BodyHash != *wanted {
-					continue
-				}
-			}
-			adjustedTransactions = append(adjustedTransactions, tx)
-			allAddresses[account] = true
-
-			if tx.InMsg != nil && tx.InMsg.Source != nil {
-				allAddresses[*tx.InMsg.Source] = true
-			}
-			for _, outMsg := range tx.OutMsgs {
-				if outMsg.Destination != nil {
-					allAddresses[*outMsg.Destination] = true
-				}
-			}
+	n.forEachMatch(&client.Subscription, func(i int) {
+		adjustedTransactions = append(adjustedTransactions, n.Transactions[i])
+		if adjustedAddressBook != nil || adjustedMetadata != nil {
+			visitTransactionAddresses(&n.Transactions[i], func(addr indexModels.AccountAddress) {
+				allAddresses[addr] = true
+			})
 		}
-	}
+	})
 
 	if len(adjustedTransactions) == 0 {
 		return nil
@@ -831,6 +843,7 @@ func (n *TransactionsNotification) AdjustForClient(client *Client) any {
 type TraceNotification struct {
 	version               deliveryVersion
 	traceIncomplete       bool
+	actionAddresses       [][]indexModels.AccountAddress
 	Type                  EventType                                         `json:"type"` // always "trace"
 	Finality              indexModels.FinalityState                         `json:"finality"`
 	TraceExternalHashNorm indexModels.HashType                              `json:"trace_external_hash_norm"`
@@ -843,30 +856,24 @@ type TraceNotification struct {
 
 var _ Notification = (*TraceNotification)(nil)
 
+func (n *TraceNotification) matches(s *Subscription) bool {
+	return s.acceptsFinality(n.Finality, n.traceIncomplete) && s.InterestedInTrace(EventTrace, n.TraceExternalHashNorm)
+}
+
 func (n *TraceNotification) AdjustForClient(client *Client) any {
-	if n.Finality < client.Subscription.MinFinality || n.traceIncomplete && client.Subscription.MinFinality == indexModels.FinalityStateFinalized {
-		return nil
-	}
-	if !client.Subscription.InterestedInTrace(EventTrace, n.TraceExternalHashNorm) {
+	if !n.matches(&client.Subscription) {
 		return nil
 	}
 
 	var adjustedActions *[]*indexModels.Action
 	if n.Actions != nil {
 		supportedActionsSet := mapset.NewSet(client.Subscription.SupportedActionTypes...)
-		filterActionsSet := mapset.NewSet(client.Subscription.ActionTypes...)
 		filteredActions := make([]*indexModels.Action, 0, len(*n.Actions))
 		for _, action := range *n.Actions {
-			if !filterActionsSet.IsEmpty() && !filterActionsSet.ContainsAny(action.Type) {
-				continue
+			// action_types only filters the separate, address-based actions event.
+			if supportsAction(supportedActionsSet, action) {
+				filteredActions = append(filteredActions, action)
 			}
-			if supportedActionsSet.ContainsAny(action.AncestorType...) {
-				continue
-			}
-			if !supportedActionsSet.ContainsAny(action.Type) {
-				continue
-			}
-			filteredActions = append(filteredActions, action)
 		}
 		adjustedActions = &filteredActions
 	}
@@ -1087,14 +1094,14 @@ func hasNonTraceEventTypes(types []EventType) bool {
 	return false
 }
 
-func collectAddressesFromTransaction(addrSet map[indexModels.AccountAddress]bool, tx *indexModels.Transaction) {
-	addrSet[tx.Account] = true
+func visitTransactionAddresses(tx *indexModels.Transaction, visit func(indexModels.AccountAddress)) {
+	visit(tx.Account)
 	if tx.InMsg != nil && tx.InMsg.Source != nil {
-		addrSet[*tx.InMsg.Source] = true
+		visit(*tx.InMsg.Source)
 	}
 	for _, outMsg := range tx.OutMsgs {
 		if outMsg.Destination != nil {
-			addrSet[*outMsg.Destination] = true
+			visit(*outMsg.Destination)
 		}
 	}
 }
