@@ -138,11 +138,17 @@ func hotThenCold[T any, K comparable](fc *fedConns, expect int,
 	if hotErr == nil {
 		rows, hotErr = fetch(hotConn)
 	}
-	if hotErr == nil && (!fc.federated || (expect >= 0 && len(rows) >= expect)) {
-		return rows, nil
+	if hotErr != nil {
+		rows = nil
 	}
 	if !fc.federated {
-		return nil, hotErr // single pool: nothing else to try
+		return rows, hotErr
+	}
+	if hotErr == nil && expect >= 0 && len(rows) >= expect {
+		rows = dedupeFirst(rows, keyOf)
+		if len(rows) >= expect {
+			return rows, nil
+		}
 	}
 	coldConn, err := fc.cold()
 	if err != nil {
@@ -152,37 +158,18 @@ func hotThenCold[T any, K comparable](fc *fedConns, expect int,
 	if err != nil {
 		return nil, err
 	}
-	if hotErr != nil {
-		return coldRows, nil
-	}
 	if mergeDesc != nil {
+		if hotErr != nil {
+			return coldRows, nil
+		}
 		return concatPartitions(rows, coldRows, keyOf, *mergeDesc), nil
 	}
-	seen := make(map[K]bool, len(rows))
-	for i := range rows {
-		seen[keyOf(&rows[i])] = true
-	}
-	for i := range coldRows {
-		if !seen[keyOf(&coldRows[i])] {
-			rows = append(rows, coldRows[i])
-		}
-	}
-	return rows, nil
+	return dedupeFirst(append(rows, coldRows...), keyOf), nil
 }
 
-// idSingleLeg reports whether an id lookup's window proves a single pool can  serve it completely
+// idSingleLeg reports whether the request window belongs to a single pool.
 func idSingleLeg(w routeWindow, s hotColdSplit, utimeMarginSec uint64) (routeDecision, bool) {
-	var start, end *uint64
-	var coldFloor, hotFloor uint64
-	if w.orderByNow {
-		start, end = w.startUtime, w.endUtime
-		coldFloor = s.Utime
-		hotFloor = s.Utime + utimeMarginSec
-	} else {
-		start, end = w.startLt, w.endLt
-		coldFloor = s.Lt
-		hotFloor = s.Lt
-	}
+	start, end, coldFloor, hotFloor := w.bounds(s, utimeMarginSec)
 	if start != nil && *start >= hotFloor {
 		return routeHot, true
 	}
@@ -219,6 +206,9 @@ func concatPartitions[T any, K comparable](hotRows, coldRows []T,
 
 // dedupeFirst removes repeated keys without changing row order.
 func dedupeFirst[T any, K comparable](rows []T, keyOf func(*T) K) []T {
+	if len(rows) <= 1 {
+		return rows
+	}
 	seen := make(map[K]bool, len(rows))
 	out := make([]T, 0, len(rows))
 	for i := range rows {

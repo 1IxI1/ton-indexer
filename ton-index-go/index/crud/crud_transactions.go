@@ -2,6 +2,7 @@ package crud
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"log"
@@ -48,22 +49,44 @@ func messageFilterExists(req models.TransactionsRequest, args *[]any) string {
 const visibleTransactions = `select ` + rowdata.TransactionsColumns +
 	` from transactions T where T.mc_block_seqno <= ` + rowdata.FinalizedMC
 
-func (fc *fedConns) transactions(conn *pgxpool.Conn, settings models.RequestSettings, query string, args ...any) ([]models.Transaction, error) {
-	ctx, cancel := requestContext(settings)
-	defer cancel()
+func queryTransactionRows(ctx context.Context, conn *pgxpool.Conn, settings models.RequestSettings, query string, args ...any) ([]models.Transaction, error) {
 	if settings.DebugRequest {
 		log.Println("Debug query:", query)
 	}
-	txs, err := rowdata.ScanTransactions(ctx, conn, query, args...)
-	if err != nil || len(txs) == 0 {
+	return rowdata.ScanTransactions(ctx, conn, query, args...)
+}
+
+func (fc *fedConns) transactions(conn *pgxpool.Conn, settings models.RequestSettings, query string, args ...any) ([]models.Transaction, error) {
+	ctx, cancel := requestContext(settings)
+	defer cancel()
+	txs, err := queryTransactionRows(ctx, conn, settings, query, args...)
+	if err != nil {
 		return txs, err
 	}
+	if err := fc.attachTransactionMessages(ctx, conn, txs, nil); err != nil {
+		return nil, err
+	}
+	return txs, nil
+}
 
-	owners := make(map[txKey]*models.Transaction, len(txs))
-	hashes := make([]string, len(txs))
-	seqnos := make([]int32, 0, len(txs))
-	for i := range txs {
-		tx := &txs[i]
+// A nil index list means the entire page came from this connection.
+func (fc *fedConns) attachTransactionMessages(ctx context.Context, conn *pgxpool.Conn, txs []models.Transaction, indices []int) error {
+	n := len(txs)
+	if indices != nil {
+		n = len(indices)
+	}
+	if n == 0 {
+		return nil
+	}
+	owners := make(map[txKey]*models.Transaction, n)
+	hashes := make([]string, n)
+	seqnos := make([]int32, 0, n)
+	for i := range n {
+		idx := i
+		if indices != nil {
+			idx = indices[i]
+		}
+		tx := &txs[idx]
 		owners[txMergeKey(tx)] = tx
 		hashes[i] = string(tx.Hash)
 		seqnos = append(seqnos, tx.McSeqno)
@@ -74,7 +97,7 @@ func (fc *fedConns) transactions(conn *pgxpool.Conn, settings models.RequestSett
 		` WHERE M.tx_hash = ANY($1::tonhash[]) AND M.mc_seqno = ANY($2::int[]) ORDER BY M.created_lt NULLS FIRST, M.msg_hash`
 	msgs, err := rowdata.QueryMessages(ctx, conn, msgSQL, hashes, seqnos)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for i := range msgs {
 		m := &msgs[i]
@@ -88,7 +111,7 @@ func (fc *fedConns) transactions(conn *pgxpool.Conn, settings models.RequestSett
 			tx.OutMsgs = append(tx.OutMsgs, m)
 		}
 	}
-	return txs, nil
+	return nil
 }
 
 func markTransactionMessages(txs []models.Transaction) {
@@ -231,8 +254,13 @@ func txMergeKey(t *models.Transaction) txKey {
 	return txKey{t.Hash, int64(t.Lt)}
 }
 
+type txPageRow struct {
+	*models.Transaction
+	conn *pgxpool.Conn
+}
+
 // Match PostgreSQL's byte order for tonhash when merging two pages.
-func sortTransactionsByHash(txs []models.Transaction, desc bool) error {
+func sortTransactionsByHash(txs []txPageRow, desc bool) error {
 	if len(txs) < 2 {
 		return nil
 	}
@@ -254,6 +282,20 @@ func sortTransactionsByHash(txs []models.Transaction, desc bool) error {
 	return nil
 }
 
+// Transaction accounts are standard addresses. pgton compares their signed
+// workchains first, then the address bytes (canonical hex within a workchain).
+func sortTransactionsByTime(txs []txPageRow, byNow, desc bool) {
+	slices.SortFunc(txs, func(a, b txPageRow) int {
+		if desc {
+			a, b = b, a
+		}
+		if byNow && a.Now != b.Now {
+			return cmp.Compare(a.Now, b.Now)
+		}
+		return cmp.Or(cmp.Compare(a.Lt, b.Lt), cmp.Compare(a.Workchain, b.Workchain), cmp.Compare(a.Account, b.Account))
+	})
+}
+
 // txOrderKey returns the row's non-null router sort key.
 func txOrderKey(orderByNow bool) func(*models.Transaction) *uint64 {
 	if orderByNow {
@@ -268,7 +310,48 @@ func txOrderKey(orderByNow bool) func(*models.Transaction) *uint64 {
 	}
 }
 
-// queryTransactionsRouted returns one router-served page plus the side it came from.
+// Each database has its own finalized height. OFFSET only has a meaning
+// after the ordered prefixes have been combined and duplicates removed.
+func queryTransactionPrefixes(fc *fedConns, parts txQueryParts, desc bool, hashCount, offset, limit int,
+	fetch func(query string, conn *pgxpool.Conn) ([]models.Transaction, error),
+) ([]models.Transaction, pageSources, error) {
+	prefix, expect := offset+limit, -1
+	if hashCount > 0 {
+		// A full prefix is insufficient: a missing hash may sort before it.
+		prefix, expect = min(prefix, hashCount), hashCount
+	}
+	query := buildTransactionsOffsetQuery(parts, 0, prefix)
+	rows, err := hotThenCold(fc, expect, func(conn *pgxpool.Conn) ([]txPageRow, error) {
+		txs, err := fetch(query, conn)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]txPageRow, len(txs))
+		for i := range txs {
+			items[i] = txPageRow{&txs[i], conn}
+		}
+		return items, nil
+	}, func(row *txPageRow) txKey { return txMergeKey(row.Transaction) }, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if hashCount > 0 {
+		if err := sortTransactionsByHash(rows, desc); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		sortTransactionsByTime(rows, parts.orderByNow, desc)
+	}
+	rows = slicePage(rows, offset, limit)
+	page := make([]models.Transaction, len(rows))
+	sources := pageSources{}
+	for i, row := range rows {
+		page[i] = *row.Transaction
+		sources[row.conn] = append(sources[row.conn], i)
+	}
+	return page, sources, nil
+}
+
 func queryTransactionsRouted(
 	fc *fedConns,
 	req models.TransactionsRequest,
@@ -276,13 +359,14 @@ func queryTransactionsRouted(
 	sortOrder string,
 	offset, limit int,
 	fetch func(query string, conn *pgxpool.Conn) ([]models.Transaction, error),
-) ([]models.Transaction, bool, error) {
-	query := buildTransactionsOffsetQuery(parts, offset, limit)
-
+) ([]models.Transaction, pageSources, error) {
 	// Standalone (single pool): read cold directly, one query, no classification.
 	dec := routeCold
 	var floor uint64
 	if fc.federated {
+		if len(req.Hash) > 0 {
+			return queryTransactionPrefixes(fc, parts, sortOrder == "desc", len(req.Hash), offset, limit, fetch)
+		}
 		w := routeWindow{
 			startLt:    req.StartLt,
 			endLt:      req.EndLt,
@@ -291,18 +375,67 @@ func queryTransactionsRouted(
 			orderByNow: parts.orderByNow,
 			sortDesc:   sortOrder == "desc",
 		}
-		dec = classifyRoute(w, fc.split, fc.utimeMargin)
-
-		// Verify against the same floor classifyRoute used.
-		floor = fc.split.Lt
-		if parts.orderByNow {
-			floor = fc.split.Utime + fc.utimeMargin
+		if !w.orderByNow && req.Lt != nil {
+			w.startLt, w.endLt = req.Lt, req.Lt
 		}
+		if (len(req.Account) > 0 || len(req.MessageHash) > 0) && offset <= idMergeMaxRows-limit {
+			side, single := idSingleLeg(w, fc.split, fc.utimeMargin)
+			if !single {
+				return queryTransactionPrefixes(fc, parts, w.sortDesc, 0, offset, limit, fetch)
+			}
+			dec = side
+		} else {
+			dec = classifyRoute(w, fc.split, fc.utimeMargin)
+		}
+
+		_, _, _, floor = w.bounds(fc.split, fc.utimeMargin)
 	}
 
-	return routedPage(fc, dec,
+	query := buildTransactionsOffsetQuery(parts, offset, limit)
+	rows, cold, err := routedPage(fc, dec,
 		func(conn *pgxpool.Conn) ([]models.Transaction, error) { return fetch(query, conn) },
 		txOrderKey(parts.orderByNow), limit, floor)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn := fc.hotConn
+	if cold {
+		conn = fc.coldConn
+	}
+	return rows, pageSources{conn: nil}, nil
+}
+
+func (fc *fedConns) transactionPage(req models.TransactionsRequest, settings models.RequestSettings,
+	parts txQueryParts, sortOrder string, offset, limit int,
+) ([]models.Transaction, error) {
+	fetch := func(query string, conn *pgxpool.Conn) ([]models.Transaction, error) {
+		ctx, cancel := requestContext(settings)
+		defer cancel()
+		return queryTransactionRows(ctx, conn, settings, query, parts.args...)
+	}
+	txs, sources, err := queryTransactionsRouted(fc, req, parts, sortOrder, offset, limit, fetch)
+	if err != nil {
+		return nil, err
+	}
+	// Read bodies for the final page only, in the snapshot that supplied each row.
+	for conn, indices := range sources {
+		ctx, cancel := requestContext(settings)
+		err := fc.attachTransactionMessages(ctx, conn, txs, indices)
+		cancel()
+		if err == nil {
+			continue
+		}
+		if conn != fc.hotConn {
+			return nil, err
+		}
+		// Preserve the archive fallback on a failed hot read.
+		cold, err := fc.cold()
+		if err != nil {
+			return nil, err
+		}
+		return fc.transactions(cold, settings, buildTransactionsOffsetQuery(parts, offset, limit), parts.args...)
+	}
+	return txs, nil
 }
 
 func (db *DbClient) transactionBook(txs []models.Transaction, settings models.RequestSettings) (models.AddressBook, error) {
@@ -352,13 +485,9 @@ func (db *DbClient) QueryTransactions(
 		offset = int(max(0, *lim_req.Offset))
 	}
 	parts := transactionsQueryParts(req, sortOrder)
-	fetch := func(query string, conn *pgxpool.Conn) ([]models.Transaction, error) {
-		return fc.transactions(conn, settings, query, parts.args...)
-	}
 
 	var txs []models.Transaction
-	switch {
-	case req.McSeqno != nil:
+	if req.McSeqno != nil {
 		conn, cerr := fc.connForSeqno(uint64(*req.McSeqno))
 		if cerr != nil {
 			return nil, nil, models.IndexError{Code: 500, Message: cerr.Error()}
@@ -370,36 +499,9 @@ func (db *DbClient) QueryTransactions(
 		if !exists {
 			return nil, nil, models.IndexError{Code: 404, Message: fmt.Sprintf("masterchain block %d not found", *req.McSeqno)}
 		}
-		txs, err = fetch(buildTransactionsOffsetQuery(parts, offset, int(limit)), conn)
-	case fc.federated && len(req.Hash) > 0:
-		query := buildTransactionsOffsetQuery(parts, 0, len(req.Hash))
-		txs, err = hotThenCold(fc, len(req.Hash),
-			func(conn *pgxpool.Conn) ([]models.Transaction, error) { return fetch(query, conn) },
-			txMergeKey, nil)
-		if err == nil {
-			err = sortTransactionsByHash(txs, sortOrder == "desc")
-			txs = slicePage(txs, offset, int(limit))
-		}
-	case fc.federated && len(req.MessageHash) > 0 && offset+int(limit) <= idMergeMaxRows:
-		w := routeWindow{
-			startLt: req.StartLt, endLt: req.EndLt,
-			startUtime: (*uint64)(req.StartUtime), endUtime: (*uint64)(req.EndUtime),
-			orderByNow: parts.orderByNow, sortDesc: sortOrder == "desc",
-		}
-		if dec, ok := idSingleLeg(w, fc.split, fc.utimeMargin); ok {
-			query := buildTransactionsOffsetQuery(parts, offset, int(limit))
-			txs, _, err = routedPage(fc, dec,
-				func(conn *pgxpool.Conn) ([]models.Transaction, error) { return fetch(query, conn) },
-				txOrderKey(parts.orderByNow), int(limit), 0)
-		} else {
-			query := buildTransactionsOffsetQuery(parts, 0, offset+int(limit))
-			txs, err = hotThenCold(fc, -1,
-				func(conn *pgxpool.Conn) ([]models.Transaction, error) { return fetch(query, conn) },
-				txMergeKey, &w.sortDesc)
-			txs = slicePage(txs, offset, int(limit))
-		}
-	default:
-		txs, _, err = queryTransactionsRouted(fc, req, parts, sortOrder, offset, int(limit), fetch)
+		txs, err = fc.transactions(conn, settings, buildTransactionsOffsetQuery(parts, offset, int(limit)), parts.args...)
+	} else {
+		txs, err = fc.transactionPage(req, settings, parts, sortOrder, offset, int(limit))
 	}
 	release()
 	if err != nil {

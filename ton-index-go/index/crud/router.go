@@ -21,21 +21,18 @@ type routeWindow struct {
 	sortDesc             bool    // resolved sort order
 }
 
-// classifyRoute picks cold, hot, or hot-with-verification for a paged request.
-// Utime hot checks add a small seam margin.
-func classifyRoute(w routeWindow, s hotColdSplit, utimeMarginSec uint64) routeDecision {
-	var start, end *uint64
-	var coldFloor, hotFloor uint64
+// Utime hot checks add a margin to the published boundary. Single-source
+// lookups and page verification must use the same floor.
+func (w routeWindow) bounds(s hotColdSplit, utimeMarginSec uint64) (start, end *uint64, coldFloor, hotFloor uint64) {
 	if w.orderByNow {
-		start, end = w.startUtime, w.endUtime
-		coldFloor = s.Utime
-		hotFloor = s.Utime + utimeMarginSec
-	} else {
-		start, end = w.startLt, w.endLt
-		coldFloor = s.Lt
-		hotFloor = s.Lt
+		return w.startUtime, w.endUtime, s.Utime, s.Utime + utimeMarginSec
 	}
+	return w.startLt, w.endLt, s.Lt, s.Lt
+}
 
+// classifyRoute picks cold, hot, or hot-with-verification for a paged request.
+func classifyRoute(w routeWindow, s hotColdSplit, utimeMarginSec uint64) routeDecision {
+	start, end, coldFloor, hotFloor := w.bounds(s, utimeMarginSec)
 	// 1. Window entirely below the floor.
 	if end != nil && *end < coldFloor {
 		return routeCold
@@ -95,8 +92,8 @@ func resolveRouted(dec routeDecision, hotErr error, verified bool) (useCold, rer
 	}
 }
 
-// routedPage runs one standalone page query on the selected DB. Hot errors or
-// failed verification rerun the same query on cold, which has full history.
+// routedPage selects a single source. A retry uses the archive's own frontier;
+// callers combining histories must merge prefixes before applying OFFSET.
 func routedPage[T any](fc *fedConns, dec routeDecision,
 	fetch func(conn *pgxpool.Conn) ([]T, error),
 	orderKeyOf func(*T) *uint64, limit int, floor uint64) ([]T, bool, error) {

@@ -657,10 +657,22 @@ def main():
             info = get("masterchainInfo")
             assert (info["first"]["seqno"], info["last"]["seqno"]) == (100, 104)
             assert get("transactions", limit=1)["transactions"][0]["hash"] == key(104)
-            # A short hot page retries the whole query at the archive frontier.
+            # The unfiltered feed retries a short page at the archive frontier.
             page = get("transactions", limit=5)["transactions"]
             assert [t["hash"] for t in page] == [key(101), key(100)]
             check_comment(page[0]["out_msgs"][0])
+            # Account history spans independent snapshots. Each message body
+            # must be loaded from the database that supplied its transaction.
+            for order, heights in (("desc", [104, 103, 102, 101, 100]), ("asc", [100, 101, 102, 103, 104])):
+                pages = [get("transactions", account=ACCOUNT, sort=order, offset=i, limit=2)["transactions"]
+                         for i in (0, 2, 4)]
+                assert [t["mc_block_seqno"] for page in pages for t in page] == heights
+            page = get("transactions", account=ACCOUNT, limit=10)["transactions"]
+            check_comment(page[1]["in_msg"])
+            check_comment(page[3]["out_msgs"][0])
+            for lt in (101, 102, 103):
+                tx, = get("transactions", account=ACCOUNT, lt=lt, limit=10)["transactions"]
+                assert tx["hash"] == key(lt)
             older, = get("messages", msg_hash=key(1100))["messages"]
             assert older["init_state"]["body"] == BOC
             for endpoint in ("traces", "actions"):
