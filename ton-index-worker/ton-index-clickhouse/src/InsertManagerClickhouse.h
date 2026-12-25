@@ -3,6 +3,7 @@
 #include <queue>
 #include <clickhouse/client.h>
 #include "InsertManagerBase.h"
+#include "InsertClientPool.h"
 
 
 class InsertManagerClickhouse: public InsertManagerBase {
@@ -21,6 +22,7 @@ public:
   struct Options {};
 private:
   InsertManagerClickhouse::Credential credential_;
+  std::shared_ptr<clickhouse_storage::InsertClientPool<>> clients_;
   std::string dex_snapshots_database_;  // empty: no DEX pool snapshots
   bool collect_gramstat_{false};
   std::string gramstat_db_;

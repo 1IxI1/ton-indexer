@@ -3,6 +3,7 @@
 
 
 QueueState InsertTaskStruct::get_queue_state() {
+    if (queue_state_) return *queue_state_;
     QueueState status = {1, static_cast<std::int32_t>(parsed_block_->blocks_.size()), 0, 0, static_cast<std::int32_t>(parsed_block_->traces_.size())};
     for(const auto& blk : parsed_block_->blocks_) {
         status.txs_ += blk.transactions.size();
@@ -10,6 +11,7 @@ QueueState InsertTaskStruct::get_queue_state() {
             status.msgs_ += tx.out_msgs.size() + (tx.in_msg ? 1 : 0);
         }
     }
+    queue_state_ = status;
     return status;
 }
 

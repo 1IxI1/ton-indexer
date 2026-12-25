@@ -5,6 +5,7 @@
 #include "AccountDeltas.h"
 #include "Deployments.h"
 #include "GramstatStorage.h"
+#include "InsertBlocks.h"
 #include "DataParser.h"
 #include "BlockInterfacesDetector.h"
 #include "TokenStatesStorage.h"
@@ -26,6 +27,7 @@ void print_validator_fixture(bool corrected);
 void check_validator_storage();
 void check_detector_caches();
 void check_stored_block_metrics();
+void check_insert_batches();
 
 namespace {
 
@@ -648,6 +650,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     td::Time::allow_freezes();
+    if (argc == 2 && std::string(argv[1]) == "--insert-schema") {
+        std::cout << clickhouse_storage::CREATE_NFT_TRANSFERS << ";\n"
+                  << clickhouse_storage::CREATE_JETTON_MASTERS << ";\n";
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--jetton-schema") {
         std::cout << jetton_history::CREATE_STATES << ";\n";
         return 0;
@@ -694,6 +701,7 @@ int main(int argc, char** argv) {
     CHECK(result_block[3]->As<clickhouse::ColumnDecimal>()->At(0) == 123456789);
     CHECK(result_block[6]->As<clickhouse::ColumnUInt64>()->At(0) == 9007199254740993ULL);
     check_stored_block_metrics();
+    check_insert_batches();
     check_block_fees();
     check_block_value_flow();
     check_account_deltas();

@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <string>
 #include <queue>
 #include "InsertManager.h"
@@ -8,6 +9,8 @@ struct InsertTaskStruct{
     std::uint32_t mc_seqno_;
     ParsedBlockPtr parsed_block_;
     td::Promise<InsertManagerInterface::InsertResult> promise_;
+    // Frozen at enqueue; dequeue and batch writers reuse the same counts.
+    std::optional<QueueState> queue_state_{};
 
     QueueState get_queue_state();
 };
@@ -30,6 +33,8 @@ public:
 
     virtual void create_insert_actor(std::vector<InsertTaskStruct> insert_tasks,
                                      td::Promise<InsertManagerInterface::InsertResult> promise) = 0;
+protected:
+    int max_parallel_inserts() const { return max_parallel_insert_actors_; }
 private:
     std::queue<InsertTaskStruct> insert_queue_;
     QueueState queue_state_{0, 0, 0, 0};

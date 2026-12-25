@@ -15,6 +15,32 @@ from validators_sql import check_validators
 QUERIES = Path(__file__).resolve().with_name("queries")
 
 
+def check_insert_replay(binary, clickhouse):
+    schema = subprocess.check_output([binary, "--insert-schema"], text=True)
+    master, wallet = [base64.b64encode(c * 32).decode() for c in (b"M", b"W")]
+    sql = schema + f"""
+SYSTEM STOP MERGES nft_transfers;
+INSERT INTO nft_transfers (mc_seqno,transaction_lt,nft_item_index,nft_collection,nft_item,transaction_hash)
+VALUES (1,42,'0','collection-a','item-a','hash-a'),(1,42,'0','collection-b','item-b','hash-b');
+INSERT INTO nft_transfers (mc_seqno,transaction_lt,nft_item_index,nft_collection,nft_item,transaction_hash)
+VALUES (1,42,'0','collection-a','item-a','hash-a');
+SELECT nft_collection,nft_item FROM nft_transfers FINAL ORDER BY nft_collection;
+
+SYSTEM STOP MERGES jetton_masters;
+INSERT INTO jetton_masters (address,last_transaction_lt,code_hash) VALUES ('master',10,'{master}');
+INSERT INTO jetton_masters (address,last_transaction_lt,code_hash,jetton_wallet_code_hash)
+VALUES ('master',10,'{master}','{wallet}');
+SELECT code_hash,jetton_wallet_code_hash FROM jetton_masters FINAL;
+"""
+    with tempfile.TemporaryDirectory(prefix="inserts-ch-") as directory:
+        result = subprocess.run([clickhouse, "local", "--path", directory, "--multiquery"],
+                                input=sql, text=True, capture_output=True, timeout=90)
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == [
+        "collection-a\titem-a", "collection-b\titem-b", f"{master}\t{wallet}"], result.stdout
+    print("ClickHouse NFT transfer deduplication and jetton master replay: OK")
+
+
 def check_jetton_history(binary, clickhouse):
     def exported(option):
         return subprocess.check_output([binary, option], text=True)
@@ -185,6 +211,7 @@ ALTER TABLE blocks ADD COLUMN global_balance Nullable(Decimal(38,0)),
 
 def main():
     binary, clickhouse = sys.argv[1:]
+    check_insert_replay(binary, clickhouse)
     check_jetton_history(binary, clickhouse)
     check_nft_history(binary, clickhouse)
     check_round_results(binary, clickhouse)

@@ -1,5 +1,6 @@
 #include "InsertManagerClickhouse.h"
 #include "GramstatStorage.h"
+#include "InsertBlocks.h"
 #include "TokenStatesStorage.h"
 #include "ValidatorRoundResultsStorage.h"
 #include "ValidatorStorage.h"
@@ -16,33 +17,32 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <unordered_map>
 
 
 class InsertBatchClickhouse: public td::actor::Actor {
 public:
-    InsertBatchClickhouse(clickhouse::ClientOptions client_options, std::string dex_snapshots_database,
-                          std::vector<InsertTaskStruct> insert_tasks,
+    InsertBatchClickhouse(std::shared_ptr<clickhouse_storage::InsertClientPool<>> clients, std::string dex_snapshots_database,
+                          std::vector<InsertTaskStruct> insert_tasks, QueueState batch_size,
                           td::Promise<InsertManagerInterface::InsertResult> promise, bool collect_gramstat, std::string gramstat_db)
-      : client_options_(std::move(client_options)), dex_snapshots_database_(std::move(dex_snapshots_database)),
-        insert_tasks_(std::move(insert_tasks)), promise_(std::move(promise)),
+      : clients_(std::move(clients)), dex_snapshots_database_(std::move(dex_snapshots_database)),
+        insert_tasks_(std::move(insert_tasks)), batch_size_(batch_size), promise_(std::move(promise)),
         collect_gramstat_(collect_gramstat), gramstat_db_(std::move(gramstat_db)) {}
 
     void start_up() override;
 private:
-    clickhouse::ClientOptions client_options_;
+    std::shared_ptr<clickhouse_storage::InsertClientPool<>> clients_;
     std::string dex_snapshots_database_;
     std::vector<InsertTaskStruct> insert_tasks_;
+    QueueState batch_size_;
     td::Promise<InsertManagerInterface::InsertResult> promise_;
     bool collect_gramstat_;
     std::string gramstat_db_;
 
     void insert_jettons(clickhouse::Client& client);
     void insert_nfts(clickhouse::Client& client);
-    void insert_transactions(clickhouse::Client& client);
-    void insert_messages(clickhouse::Client& client);
     void insert_account_states(clickhouse::Client& client);
     void insert_shard_state(clickhouse::Client& client);
-    void insert_blocks(clickhouse::Client& client);
     void insert_deployments(clickhouse::Client& client);
     void insert_account_deltas(clickhouse::Client& client);
     void insert_dex_pool_snapshots(clickhouse::Client& client);
@@ -321,46 +321,10 @@ void InsertManagerClickhouse::start_up() {
             client.Execute(builder.as_cslice().str());
             LOG(INFO) << "Table nft_items created";
         }
-        {
-            td::StringBuilder builder;
-            builder << "CREATE TABLE IF NOT EXISTS nft_transfers ("
-                    << "transaction_hash FixedString(44),"
-                    << "transaction_lt UInt64,"
-                    << "transaction_now UInt32,"
-                    << "transaction_aborted UInt8,"
-                    << "query_id UInt64,"
-                    << "nft_item String,"
-                    << "nft_item_index String,"
-                    << "nft_collection Nullable(String),"
-                    << "old_owner Nullable(String),"
-                    << "new_owner Nullable(String),"
-                    << "response_destination String,"
-                    << "custom_payload Nullable(String),"
-                    << "forward_amount Nullable(String),"
-                    << "forward_payload Nullable(String),"
-                    << "trace_id FixedString(44),"
-                    << "mc_seqno Int32"
-                    << ") ENGINE ReplacingMergeTree(transaction_lt) PRIMARY KEY(mc_seqno, transaction_lt, nft_item_index) ORDER BY (mc_seqno, transaction_lt, nft_item_index);\n";
-            client.Execute(builder.as_cslice().str());
-            LOG(INFO) << "Table nft_transfers created";
-        }
-        {
-            td::StringBuilder builder;
-            builder << "CREATE TABLE IF NOT EXISTS jetton_masters ("
-                    << "address String,"
-                    << "total_supply String,"
-                    << "mintable UInt8,"
-                    << "admin_address Nullable(String),"
-                    << "jetton_content Map(String, String),"
-                    << "jetton_wallet_code_hash FixedString(44),"
-                    << "code_hash FixedString(44),"
-                    << "data_hash FixedString(44),"
-                    << "last_transaction_lt UInt64,"
-                    << "last_transaction_now UInt32"
-                    << ") ENGINE ReplacingMergeTree(last_transaction_lt) PRIMARY KEY(address) ORDER BY (address);\n";
-            client.Execute(builder.as_cslice().str());
-            LOG(INFO) << "Table jetton_masters created";
-        }
+        client.Execute(clickhouse_storage::CREATE_NFT_TRANSFERS);
+        LOG(INFO) << "Table nft_transfers created";
+        client.Execute(clickhouse_storage::CREATE_JETTON_MASTERS);
+        LOG(INFO) << "Table jetton_masters created";
         {
             td::StringBuilder builder;
             builder << "CREATE TABLE IF NOT EXISTS jetton_wallets ("
@@ -433,10 +397,22 @@ void InsertManagerClickhouse::start_up() {
     alarm_timestamp() = td::Timestamp::in(1.0);
 }
 
+QueueState clickhouse_storage::batch_size(std::vector<InsertTaskStruct>& tasks) {
+    QueueState size;
+    for (auto& task : tasks) size += task.get_queue_state();
+    return size;
+}
+
 void InsertManagerClickhouse::create_insert_actor(std::vector<InsertTaskStruct> insert_tasks,
                                                   td::Promise<InsertManagerInterface::InsertResult> promise) {
-    td::actor::create_actor<InsertBatchClickhouse>("insert_batch_clickhouse", credential_.get_clickhouse_options(), dex_snapshots_database_,
-                                                std::move(insert_tasks), std::move(promise), collect_gramstat_, gramstat_db_).release();
+    // The scheduler configures the parallelism after start_up, before the first insert.
+    if (!clients_) {
+        clients_ = std::make_shared<clickhouse_storage::InsertClientPool<>>(
+            credential_.get_clickhouse_options(), max_parallel_inserts());
+    }
+    const auto size = clickhouse_storage::batch_size(insert_tasks);
+    td::actor::create_actor<InsertBatchClickhouse>("insert_batch_clickhouse", clients_, dex_snapshots_database_,
+        std::move(insert_tasks), size, std::move(promise), collect_gramstat_, gramstat_db_).release();
 }
 
 void InsertManagerClickhouse::get_existing_seqnos(td::Promise<std::vector<std::uint32_t>> promise, std::int32_t from_seqno, std::int32_t to_seqno)
@@ -557,26 +533,26 @@ clickhouse::ClientOptions InsertManagerClickhouse::Credential::get_clickhouse_op
 }
 
 void InsertBatchClickhouse::start_up() {
-    try{
-        // TODO: Insert more info
-        clickhouse::Client client(client_options_);
-        insert_transactions(client);
-        insert_messages(client);
-        insert_account_states(client);
-        insert_shard_state(client);
-        insert_nfts(client);
-        insert_jettons(client);
-        account_history::insert_states(client, insert_tasks_);
-        elector::clickhouse_storage::insert_round_results(client, insert_tasks_);
-        validator_storage::insert(client, insert_tasks_);
-        insert_dex_pool_snapshots(client);
-        insert_blocks(client);
-        if (collect_gramstat_) {
-            // Deltas are the completion marker even for MCs with zero deployments.
-            insert_deployments(client);
-            insert_account_deltas(client);
-        }
-        
+    try {
+        clients_->with_client([this](clickhouse::Client& client) {
+            client.Insert("transactions", clickhouse_storage::transactions(insert_tasks_, batch_size_.txs_));
+            client.Insert("messages", clickhouse_storage::messages(insert_tasks_, batch_size_.msgs_));
+            insert_account_states(client);
+            insert_shard_state(client);
+            insert_nfts(client);
+            insert_jettons(client);
+            account_history::insert_states(client, insert_tasks_);
+            elector::clickhouse_storage::insert_round_results(client, insert_tasks_);
+            validator_storage::insert(client, insert_tasks_);
+            insert_dex_pool_snapshots(client);
+            client.Insert("blocks", clickhouse_storage::blocks(insert_tasks_));
+            if (collect_gramstat_) {
+                // Deltas are the completion marker even for MCs with zero deployments.
+                insert_deployments(client);
+                insert_account_deltas(client);
+            }
+        });
+
         // all done
         InsertManagerInterface::InsertResult result;
         for(auto& task_ : insert_tasks_) {
@@ -682,7 +658,7 @@ void InsertBatchClickhouse::insert_shard_state(clickhouse::Client &client) {
 }
 
 
-void InsertBatchClickhouse::insert_blocks(clickhouse::Client &client){
+clickhouse::Block clickhouse_storage::blocks(const std::vector<InsertTaskStruct>& tasks) {
     using namespace clickhouse;
     
     clickhouse::Block block;
@@ -734,7 +710,7 @@ void InsertBatchClickhouse::insert_blocks(clickhouse::Client &client){
     auto global_balance_nulls = std::make_shared<ColumnUInt8>();
     auto out_msg_queue_size_col = std::make_shared<ColumnNullableT<ColumnUInt64>>();
 
-    for(const auto& task_ : insert_tasks_) {
+    for(const auto& task_ : tasks) {
         for(const auto& blk_ :task_.parsed_block_->blocks_) {
             workchain_col->Append(blk_.workchain);
             shard_col->Append(blk_.shard);
@@ -748,7 +724,7 @@ void InsertBatchClickhouse::insert_blocks(clickhouse::Client &client){
             before_split_col->Append(blk_.before_split);
             after_split_col->Append(blk_.after_split);
             want_merge_col->Append(blk_.want_merge);
-            want_split_col->Append(blk_.after_split);
+            want_split_col->Append(blk_.want_split);
             key_block_col->Append(blk_.key_block);
             vert_seqno_incr_col->Append(blk_.vert_seqno_incr);
             flags_col->Append(blk_.flags);
@@ -842,11 +818,11 @@ void InsertBatchClickhouse::insert_blocks(clickhouse::Client &client){
     block.AppendColumn("global_balance", std::make_shared<ColumnNullable>(global_balance_col, global_balance_nulls));
     block.AppendColumn("out_msg_queue_size", out_msg_queue_size_col);
 
-    client.Insert("blocks", block);
+    return block;
 }
 
 
-void InsertBatchClickhouse::insert_transactions(clickhouse::Client& client) {
+clickhouse::Block clickhouse_storage::transactions(const std::vector<InsertTaskStruct>& tasks, std::size_t rows) {
     using namespace clickhouse;
     
     clickhouse::Block block;
@@ -924,6 +900,26 @@ void InsertBatchClickhouse::insert_transactions(clickhouse::Client& client) {
     auto split_info__acc_split_depth_col = std::make_shared<ColumnNullableT<ColumnUInt8>>();
     auto split_info__this_addr_col = std::make_shared<ColumnNullableT<ColumnString>>();
     auto split_info__sibling_addr_col = std::make_shared<ColumnNullableT<ColumnString>>();
+
+    reserve_columns(rows, hash_col, lt_col, trace_id_col, account_col, prev_hash_col, prev_lt_col, now_col,
+        orig_status_col, end_status_col, total_fees_col, account_state_hash_before_col, account_state_hash_after_col,
+        account_state_timestamp_col, account_state_balance_col, account_state_frozen_hash_col, account_state_code_hash_col,
+        account_state_data_hash_col, account_state_last_trans_lt_col, block_workchain_col, block_shard_col,
+        block_seqno_col, mc_block_seqno_col, descr_col, aborted_col, destroyed_col, ord__credit_first_col,
+        tick_tock__is_tock_col, split_install__installed_col, storage_ph__storage_fees_collected_col,
+        storage_ph__storage_fees_due_col, storage_ph__status_change_col, credit_ph__due_fees_collected_col,
+        credit_ph__credit_col, compute_ph_col, compute_ph__skipped__reason_col, compute_ph__vm__success_col,
+        compute_ph__vm__msg_state_used_col, compute_ph__vm__account_activated_col, compute_ph__vm__gas_fees_col,
+        compute_ph__vm__gas_used_col, compute_ph__vm__gas_limit_col, compute_ph__vm__gas_credit_col,
+        compute_ph__vm__mode_col, compute_ph__vm__exit_code_col, compute_ph__vm__exit_arg_col,
+        compute_ph__vm__vm_steps_col, compute_ph__vm__vm_init_state_hash_col, compute_ph__vm__vm_final_state_hash_col,
+        action__success_col, action__valid_col, action__no_funds_col, action__status_change_col,
+        action__total_fwd_fees_col, action__total_action_fees_col, action__result_code_col, action__result_arg_col,
+        action__tot_actions_col, action__spec_actions_col, action__skipped_actions_col, action__msgs_created_col,
+        action__action_list_hash_col, action__tot_msg_size__cells_col, action__tot_msg_size__bits_col,
+        bounce_col, bounce__msg_size__cells_col, bounce__msg_size__bits_col, bounce__no_funds__req_fwd_fees_col,
+        bounce__ok__msg_fees_col, bounce__ok__fwd_fees_col, split_info__cur_shard_pfx_len_col,
+        split_info__acc_split_depth_col, split_info__this_addr_col, split_info__sibling_addr_col);
 
     auto store_storage_ph = [&](const schema::TrStoragePhase& storage_ph) {
         storage_ph__storage_fees_collected_col->Append(storage_ph.storage_fees_collected->to_long());
@@ -1075,14 +1071,20 @@ void InsertBatchClickhouse::insert_transactions(clickhouse::Client& client) {
         split_info__sibling_addr_col->Append(std::nullopt);
     };
 
-    std::unordered_map<td::Bits256, const schema::AccountState*> account_states_;
-    for (const auto& task_ : insert_tasks_) {
-        for (const auto& account_state_it : task_.parsed_block_->account_states_) {
-            account_states_.insert_or_assign(account_state_it.hash, &account_state_it);
+    // The parser supplies only the last state per account in each shard block.
+    // All deleted accounts share account_none's hash.
+    using StateKey = std::pair<block::StdAddress, std::uint64_t>;
+    struct StateKeyHash {
+        std::size_t operator()(const StateKey& key) const {
+            return std::hash<block::StdAddress>{}(key.first) ^ std::hash<std::uint64_t>{}(key.second);
         }
-    }
-
-    for(const auto& task_ : insert_tasks_) {
+    };
+    for (const auto& task_ : tasks) {
+        std::unordered_map<StateKey, const schema::AccountState*, StateKeyHash> states;
+        states.reserve(task_.parsed_block_->account_states_.size());
+        for (const auto& state : task_.parsed_block_->account_states_) {
+            states.emplace(StateKey{state.account, state.last_trans_lt}, &state);
+        }
         for(const auto& blk_ : task_.parsed_block_->blocks_) {
             for(const auto& tx_ : blk_.transactions) {
                 hash_col->Append(td::base64_encode(tx_.hash.as_slice()));
@@ -1095,11 +1097,12 @@ void InsertBatchClickhouse::insert_transactions(clickhouse::Client& client) {
                 orig_status_col->Append(tx_.orig_status);
                 end_status_col->Append(tx_.end_status);
                 total_fees_col->Append(tx_.total_fees.grams->to_long());
-                account_state_hash_before_col->Append(td::base64_encode(tx_.account_state_hash_after.as_slice()));
+                account_state_hash_before_col->Append(td::base64_encode(tx_.account_state_hash_before.as_slice()));
                 account_state_hash_after_col->Append(td::base64_encode(tx_.account_state_hash_after.as_slice()));
 
-                if (auto state = account_states_.find(tx_.account_state_hash_after); state != account_states_.end()) {
-                    auto& account_state = state->second;
+                if (auto state = states.find({tx_.account, tx_.lt});
+                    state != states.end() && state->second->hash == tx_.account_state_hash_after) {
+                    const auto* account_state = state->second;
 
                     std::optional<std::string> frozen_hash;
                     if (account_state->frozen_hash) {
@@ -1355,10 +1358,10 @@ void InsertBatchClickhouse::insert_transactions(clickhouse::Client& client) {
     block.AppendColumn("split_info__this_addr", split_info__this_addr_col);
     block.AppendColumn("split_info__sibling_addr", split_info__sibling_addr_col);
 
-    client.Insert("transactions", block);
+    return block;
 }
 
-void InsertBatchClickhouse::insert_messages(clickhouse::Client &client) {
+clickhouse::Block clickhouse_storage::messages(const std::vector<InsertTaskStruct>& tasks, std::size_t rows) {
     using namespace clickhouse;
     
     clickhouse::Block block;
@@ -1389,6 +1392,11 @@ void InsertBatchClickhouse::insert_messages(clickhouse::Client &client) {
     auto import_fee_col = std::make_shared<ColumnNullableT<ColumnUInt64>>();
     auto body_hash_col = std::make_shared<ColumnFixedString>(44);
     auto init_state_hash_col = std::make_shared<ColumnNullableT<ColumnFixedString>>(44);
+
+    reserve_columns(rows, tx_hash_col, tx_lt_col, tx_trace_id_col, tx_account_col, tx_now_col, block_workchain_col,
+        block_shard_col, block_seqno_col, mc_block_seqno_col, direction_col, hash_col, hash_norm_col, source_col,
+        destination_col, value_col, fwd_fee_col, ihr_fee_col, created_lt_col, created_at_col, opcode_col,
+        ihr_disabled_col, bounce_col, bounced_col, import_fee_col, body_hash_col, init_state_hash_col);
 
     auto store_message = [&](const schema::Block& blk, const schema::Transaction& tx, const schema::Message& msg, std::int8_t direction = 1) {
         tx_hash_col->Append(td::base64_encode(tx.hash.as_slice()));
@@ -1442,7 +1450,7 @@ void InsertBatchClickhouse::insert_messages(clickhouse::Client &client) {
         }
     };
 
-    for(const auto& task_ : insert_tasks_) {
+    for(const auto& task_ : tasks) {
         for(const auto& blk_ : task_.parsed_block_->blocks_) {
             for(const auto& tx_ : blk_.transactions) {
                 if(tx_.in_msg) {
@@ -1482,7 +1490,7 @@ void InsertBatchClickhouse::insert_messages(clickhouse::Client &client) {
     block.AppendColumn("body_hash", body_hash_col);
     block.AppendColumn("init_state_hash", init_state_hash_col);
 
-    client.Insert("messages", block);
+    return block;
 }
 
 void InsertBatchClickhouse::insert_account_states(clickhouse::Client &client) {
@@ -1548,36 +1556,33 @@ void InsertBatchClickhouse::insert_account_states(clickhouse::Client &client) {
 }
 
 
-void InsertBatchClickhouse::insert_nfts(clickhouse::Client &client) {
-    std::unordered_map<block::StdAddress, schema::NFTCollectionDataV2> collections;
-    std::unordered_map<block::StdAddress, schema::NFTItemDataV2> items;
+namespace {
 
-    for (const auto& task : insert_tasks_) {
-        for(const auto& item : task.parsed_block_->get_accounts_v2<schema::NFTCollectionDataV2>()) {
-            auto existing = collections.find(item.address);
-            if (existing == collections.end()) {
-                collections[item.address] = item;
-            } else {
-                if (existing->second.last_transaction_lt < item.last_transaction_lt) {
-                    collections[item.address] = item;
-                }
-            }
-        }
-        for(const auto& item : task.parsed_block_->get_accounts_v2<schema::NFTItemDataV2>()) {
-            auto existing = items.find(item.address);
-            if (existing == items.end()) {
-                items[item.address] = item;
-            } else {
-                if (existing->second.last_transaction_lt < item.last_transaction_lt) {
-                    items[item.address] = item;
+// Tasks own the parsed interfaces for the entire write, including the metadata maps.
+template<class T>
+std::unordered_map<block::StdAddress, const T*> latest_accounts(const std::vector<InsertTaskStruct>& tasks) {
+    std::unordered_map<block::StdAddress, const T*> latest;
+    for (const auto& task : tasks) {
+        for (const auto& [address, interfaces] : task.parsed_block_->account_interfaces_) {
+            for (const auto& interface : interfaces) {
+                if (const auto* item = std::get_if<T>(&interface)) {
+                    auto [it, inserted] = latest.try_emplace(item->address, item);
+                    if (!inserted && it->second->last_transaction_lt < item->last_transaction_lt) {
+                        it->second = item;
+                    }
                 }
             }
         }
     }
+    return latest;
+}
 
+}  // namespace
 
+void InsertBatchClickhouse::insert_nfts(clickhouse::Client &client) {
     using namespace clickhouse;
 
+    const auto items = latest_accounts<schema::NFTItemDataV2>(insert_tasks_);
     {
         clickhouse::Block block;
         auto address = std::make_shared<ColumnString>();
@@ -1592,7 +1597,8 @@ void InsertBatchClickhouse::insert_nfts(clickhouse::Client &client) {
         auto last_transaction_lt = std::make_shared<ColumnUInt64>();
         auto last_transaction_now = std::make_shared<ColumnUInt32>();
 
-        for (const auto& [addr, collection] : collections) {
+        for (const auto& [addr, ptr] : latest_accounts<schema::NFTCollectionDataV2>(insert_tasks_)) {
+            const auto& collection = *ptr;
             address->Append(convert::to_raw_address(collection.address));
             if (collection.next_item_index.not_null()) {
                 next_item_index->Append(collection.next_item_index->to_dec_string());
@@ -1639,7 +1645,8 @@ void InsertBatchClickhouse::insert_nfts(clickhouse::Client &client) {
         auto code_hash = std::make_shared<ColumnFixedString>(44);
         auto data_hash = std::make_shared<ColumnFixedString>(44);
 
-        for (const auto& [addr, item] : items) {
+        for (const auto& [addr, ptr] : items) {
+            const auto& item = *ptr;
             address->Append(convert::to_raw_address(item.address));
             init->Append(item.init);
             if (item.index.not_null()) {
@@ -1693,7 +1700,9 @@ void InsertBatchClickhouse::insert_nfts(clickhouse::Client &client) {
         auto mc_seqno = std::make_shared<ColumnInt32>();
 
         for (const auto& task : insert_tasks_) {
-            for (const auto& transfer : task.parsed_block_->get_events<schema::NFTTransfer>()) {
+            for (const auto& event : task.parsed_block_->events_) {
+                if (!std::holds_alternative<schema::NFTTransfer>(event)) continue;
+                const auto& transfer = std::get<schema::NFTTransfer>(event);
                 auto custom_payload_boc_r = convert::to_bytes(transfer.custom_payload);
                 auto custom_payload_boc = custom_payload_boc_r.is_ok() ? custom_payload_boc_r.move_as_ok() : std::nullopt;
 
@@ -1705,10 +1714,10 @@ void InsertBatchClickhouse::insert_nfts(clickhouse::Client &client) {
                 {
                     auto item = items.find(transfer.nft_item);
                     if (item != items.end()) {
-                        if (item->second.index.not_null()) {
-                            nft_item_index_value = item->second.index->to_dec_string();
+                        if (item->second->index.not_null()) {
+                            nft_item_index_value = item->second->index->to_dec_string();
                         }
-                        nft_collection_value = item->second.collection_address;
+                        nft_collection_value = item->second->collection_address;
                     }
                 }
 
@@ -1754,84 +1763,61 @@ void InsertBatchClickhouse::insert_nfts(clickhouse::Client &client) {
     }
 }
 
-void InsertBatchClickhouse::insert_jettons(clickhouse::Client &client) {
-    std::unordered_map<block::StdAddress, schema::JettonMasterDataV2> masters;
-    std::unordered_map<block::StdAddress, schema::JettonWalletDataV2> wallets;
-
-    for (const auto& task : insert_tasks_) {
-        for(const auto& item : task.parsed_block_->get_accounts_v2<schema::JettonMasterDataV2>()) {
-            auto existing = masters.find(item.address);
-            if (existing == masters.end()) {
-                masters[item.address] = item;
-            } else {
-                if (existing->second.last_transaction_lt < item.last_transaction_lt) {
-                    masters[item.address] = item;
-                }
-            }
-        }
-        for(const auto& item : task.parsed_block_->get_accounts_v2<schema::JettonWalletDataV2>()) {
-            auto existing = wallets.find(item.address);
-            if (existing == wallets.end()) {
-                wallets[item.address] = item;
-            } else {
-                if (existing->second.last_transaction_lt < item.last_transaction_lt) {
-                    wallets[item.address] = item;
-                }
-            }
-        }
-    }
-
+clickhouse::Block clickhouse_storage::jetton_masters(const std::vector<InsertTaskStruct>& tasks) {
     using namespace clickhouse;
-    {
-        clickhouse::Block block;
-        auto address = std::make_shared<ColumnString>();
-        auto total_supply = std::make_shared<ColumnString>();
-        auto mintable = std::make_shared<ColumnUInt8>();
-        auto admin_address = std::make_shared<ColumnNullableT<ColumnString>>();
-        auto jetton_content = std::make_shared<ColumnMapT<ColumnString, ColumnString>>(
-            std::make_shared<ColumnString>(),
-            std::make_shared<ColumnString>()
-        );
-        auto jetton_wallet_code_hash = std::make_shared<ColumnFixedString>(44);
-        auto data_hash = std::make_shared<ColumnFixedString>(44);
-        auto code_hash = std::make_shared<ColumnFixedString>(44);
-        auto last_transaction_lt = std::make_shared<ColumnUInt64>();
-        auto last_transaction_now = std::make_shared<ColumnUInt32>();
+    clickhouse::Block block;
+    auto address = std::make_shared<ColumnString>();
+    auto total_supply = std::make_shared<ColumnString>();
+    auto mintable = std::make_shared<ColumnUInt8>();
+    auto admin_address = std::make_shared<ColumnNullableT<ColumnString>>();
+    auto jetton_content = std::make_shared<ColumnMapT<ColumnString, ColumnString>>(
+        std::make_shared<ColumnString>(), std::make_shared<ColumnString>());
+    auto jetton_wallet_code_hash = std::make_shared<ColumnFixedString>(44);
+    auto data_hash = std::make_shared<ColumnFixedString>(44);
+    auto code_hash = std::make_shared<ColumnFixedString>(44);
+    auto last_transaction_lt = std::make_shared<ColumnUInt64>();
+    auto last_transaction_now = std::make_shared<ColumnUInt32>();
 
-        for (const auto& [addr, master] : masters) {
-            address->Append(convert::to_raw_address(master.address));
-            if (master.total_supply.not_null()) {
-                total_supply->Append(master.total_supply->to_dec_string());
-            } else {
-                LOG(ERROR) << "Jetton master " << master.address << " has null in total_supply!";
-                total_supply->Append("-1");
-            }
-            mintable->Append(master.mintable);
-            admin_address->Append(convert::to_raw_address(master.admin_address));
-            if (master.jetton_content) {
-                jetton_content->Append(master.jetton_content.value());
-            } else {
-                jetton_content->Append(std::map<std::string, std::string>());
-            }
-            jetton_wallet_code_hash->Append(td::base64_encode(master.jetton_wallet_code_hash.as_slice()));
-            data_hash->Append(td::base64_encode(master.data_hash.as_slice()));
-            code_hash->Append(td::base64_encode(master.code_hash.as_slice()));
-            last_transaction_lt->Append(master.last_transaction_lt);
-            last_transaction_now->Append(master.last_transaction_now);
+    for (const auto& [addr, ptr] : latest_accounts<schema::JettonMasterDataV2>(tasks)) {
+        const auto& master = *ptr;
+        address->Append(convert::to_raw_address(addr));
+        if (master.total_supply.not_null()) {
+            total_supply->Append(master.total_supply->to_dec_string());
+        } else {
+            LOG(ERROR) << "Jetton master " << addr << " has null in total_supply!";
+            total_supply->Append("-1");
         }
-
-        block.AppendColumn("address", address);
-        block.AppendColumn("total_supply", total_supply);
-        block.AppendColumn("mintable", mintable);
-        block.AppendColumn("admin_address", admin_address);
-        block.AppendColumn("jetton_content", jetton_content);
-        block.AppendColumn("data_hash", data_hash);
-        block.AppendColumn("code_hash", code_hash);
-        block.AppendColumn("last_transaction_lt", last_transaction_lt);
-        block.AppendColumn("last_transaction_now", last_transaction_now);
-
-        client.Insert("jetton_masters", block);
+        mintable->Append(master.mintable);
+        admin_address->Append(convert::to_raw_address(master.admin_address));
+        if (master.jetton_content) {
+            jetton_content->Append(master.jetton_content.value());
+        } else {
+            jetton_content->Append(std::map<std::string, std::string>());
+        }
+        jetton_wallet_code_hash->Append(td::base64_encode(master.jetton_wallet_code_hash.as_slice()));
+        data_hash->Append(td::base64_encode(master.data_hash.as_slice()));
+        code_hash->Append(td::base64_encode(master.code_hash.as_slice()));
+        last_transaction_lt->Append(master.last_transaction_lt);
+        last_transaction_now->Append(master.last_transaction_now);
     }
+
+    block.AppendColumn("address", address);
+    block.AppendColumn("total_supply", total_supply);
+    block.AppendColumn("mintable", mintable);
+    block.AppendColumn("admin_address", admin_address);
+    block.AppendColumn("jetton_content", jetton_content);
+    block.AppendColumn("jetton_wallet_code_hash", jetton_wallet_code_hash);
+    block.AppendColumn("code_hash", code_hash);
+    block.AppendColumn("data_hash", data_hash);
+    block.AppendColumn("last_transaction_lt", last_transaction_lt);
+    block.AppendColumn("last_transaction_now", last_transaction_now);
+    return block;
+}
+
+void InsertBatchClickhouse::insert_jettons(clickhouse::Client &client) {
+    using namespace clickhouse;
+    client.Insert("jetton_masters", clickhouse_storage::jetton_masters(insert_tasks_));
+    const auto wallets = latest_accounts<schema::JettonWalletDataV2>(insert_tasks_);
     {
         clickhouse::Block block;
         auto address = std::make_shared<ColumnString>();
@@ -1843,7 +1829,8 @@ void InsertBatchClickhouse::insert_jettons(clickhouse::Client &client) {
         auto code_hash = std::make_shared<ColumnFixedString>(44);
         auto data_hash = std::make_shared<ColumnFixedString>(44);
 
-        for (const auto& [addr, wallet] : wallets) {
+        for (const auto& [addr, ptr] : wallets) {
+            const auto& wallet = *ptr;
             address->Append(convert::to_raw_address(wallet.address));
             if (wallet.balance.not_null()) {
                 balance->Append(wallet.balance->to_dec_string());
@@ -1889,7 +1876,9 @@ void InsertBatchClickhouse::insert_jettons(clickhouse::Client &client) {
         auto mc_seqno = std::make_shared<ColumnInt32>();
 
         for (const auto& task : insert_tasks_) {
-            for (const auto& transfer : task.parsed_block_->get_events<schema::JettonTransfer>()) {
+            for (const auto& event : task.parsed_block_->events_) {
+                if (!std::holds_alternative<schema::JettonTransfer>(event)) continue;
+                const auto& transfer = std::get<schema::JettonTransfer>(event);
                 auto custom_payload_boc_r = convert::to_bytes(transfer.custom_payload);
                 auto custom_payload_boc = custom_payload_boc_r.is_ok() ? custom_payload_boc_r.move_as_ok() : std::nullopt;
 
@@ -1903,7 +1892,7 @@ void InsertBatchClickhouse::insert_jettons(clickhouse::Client &client) {
                         auto addr = r_addr.move_as_ok();
                         auto item = wallets.find(addr);
                         if (item != wallets.end()) {
-                            jetton_master_address = item->second.jetton;
+                            jetton_master_address = item->second->jetton;
                         }
                     }
                 }
@@ -1970,7 +1959,9 @@ void InsertBatchClickhouse::insert_jettons(clickhouse::Client &client) {
         auto mc_seqno = std::make_shared<ColumnInt32>();
         
         for (const auto& task : insert_tasks_) {
-            for (const auto& burn : task.parsed_block_->get_events<schema::JettonBurn>()) {
+            for (const auto& event : task.parsed_block_->events_) {
+                if (!std::holds_alternative<schema::JettonBurn>(event)) continue;
+                const auto& burn = std::get<schema::JettonBurn>(event);
                 auto custom_payload_boc_r = convert::to_bytes(burn.custom_payload);
                 auto custom_payload_boc = custom_payload_boc_r.is_ok() ? custom_payload_boc_r.move_as_ok() : std::nullopt;
 
@@ -1981,7 +1972,7 @@ void InsertBatchClickhouse::insert_jettons(clickhouse::Client &client) {
                         auto addr = r_addr.move_as_ok();
                         auto item = wallets.find(addr);
                         if (item != wallets.end()) {
-                            jetton_master_address = item->second.jetton;
+                            jetton_master_address = item->second->jetton;
                         }
                     }
                 }

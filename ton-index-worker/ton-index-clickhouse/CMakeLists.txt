@@ -1,28 +1,26 @@
 cmake_minimum_required(VERSION 3.16)
 
-add_executable(ton-index-clickhouse 
-    src/main.cpp
+add_library(ton-index-clickhouse-storage STATIC
     src/InsertManagerClickhouse.cpp
     src/GramstatStorage.cpp
     src/TokenStatesStorage.cpp
     src/ValidatorRoundResultsStorage.cpp
     src/ValidatorStorage.cpp
 )
+target_include_directories(ton-index-clickhouse-storage PUBLIC src)
+target_link_libraries(ton-index-clickhouse-storage PUBLIC tondb-scanner ton-dex-snapshots-writer clickhouse-cpp-lib)
+
+add_executable(ton-index-clickhouse src/main.cpp)
 target_compile_features(ton-index-clickhouse PRIVATE cxx_std_20)
-target_link_libraries(ton-index-clickhouse
-        index-engine-core
-        tondb-scanner
-        ton-dex-snapshots-writer
-        ton-observability
-        clickhouse-cpp-lib)
+target_link_libraries(ton-index-clickhouse index-engine-core ton-index-clickhouse-storage ton-observability)
 target_link_options(ton-index-clickhouse PUBLIC -rdynamic)
 
 
 install(TARGETS ton-index-clickhouse RUNTIME DESTINATION bin)
 
-add_executable(test-gramstat EXCLUDE_FROM_ALL test/total_supply.cpp test/stored-block-metrics.cpp test/validators.cpp test/detector_caches.cpp src/GramstatStorage.cpp src/TokenStatesStorage.cpp src/ValidatorRoundResultsStorage.cpp src/ValidatorStorage.cpp)
-target_include_directories(test-gramstat PRIVATE src)
-target_link_libraries(test-gramstat PRIVATE index-engine-core clickhouse-cpp-lib)
+add_executable(test-gramstat EXCLUDE_FROM_ALL test/total_supply.cpp test/stored-block-metrics.cpp
+    test/validators.cpp test/detector_caches.cpp test/insert-batches.cpp)
+target_link_libraries(test-gramstat PRIVATE index-engine-core ton-index-clickhouse-storage)
 add_test(NAME gramstat_native COMMAND test-gramstat)
 
 find_program(GRAMSTAT_CLICKHOUSE_EXECUTABLE clickhouse)
