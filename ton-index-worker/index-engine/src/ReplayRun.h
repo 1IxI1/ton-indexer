@@ -78,7 +78,10 @@ struct SnapshotInfo {
 bool snapshot_usable(const SnapshotInfo &snapshot, std::uint32_t next_seqno,
                      std::uint32_t oldest_available);
 
+// Without a usable snapshot, prewarm only the retained prefix before the
+// resume point. The history and state frontiers still govern writes.
 ReplayRun live_bounds(std::uint32_t next_seqno, std::uint32_t pg_next_seqno,
-                      std::uint32_t oldest_available, std::optional<SnapshotInfo> snapshot);
+                      std::uint32_t oldest_available, std::optional<SnapshotInfo> snapshot,
+                      std::uint32_t prewarm = 0);
 
 }  // namespace mch

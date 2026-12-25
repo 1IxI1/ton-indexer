@@ -102,7 +102,7 @@ class IndexSchedulerRetryTest final : public IndexScheduler {
   void start_up() override {
     IndexScheduler::start_up();
     if (run_) {
-      payload_buffer_.emplace(run_->policy);
+      payload_buffer_.emplace(*run_);
       next_classify_seqno_ = run_->scan_from;
     }
     insert_ = td::actor::create_actor<FlakyInsert>("insert", actor_id(this), std::ref(results_));
@@ -242,6 +242,8 @@ static void test_interface_scope(std::optional<std::set<td::Bits256>> selection,
   CHECK(finished);
 }
 
+void test_trace_assembly(const std::string& dir);
+
 void test_trace_snapshot() {
   schema::Transaction tx{};
   tx.hash = td::sha256_bits256("root");
@@ -273,6 +275,7 @@ int main() {
     CHECK(weak.expired());
   }
   test_manual_replay(dir);
+  test_trace_assembly(dir);
   td::rmrf(dir).ensure();
   test_interface_scope(std::nullopt, 3);
   test_interface_scope(std::set<td::Bits256>{}, 0);

@@ -26,13 +26,14 @@ struct ClassifyInput {
 class TracePayloadBuffer {
  public:
   explicit TracePayloadBuffer(const ClassifyPolicy &policy) : policy_(policy) {}
+  explicit TracePayloadBuffer(const ReplayRun &run);
 
   // Feed assembled blocks in masterchain order; drain terminal traces.
   std::vector<ClassifyInput> add_block(std::uint32_t mc_seqno, const ParsedBlock &block);
 
   struct Counters {
     std::size_t entries, buffered_txs, buffered_memo_accounts, peak_entries;
-    std::uint64_t admitted, capped, evicted, broken, incomplete, missing_root;
+    std::uint64_t admitted, capped, evicted, broken, incomplete, missing_root, filtered;
   };
   const Counters &counters() const { return counters_; }
 
@@ -57,6 +58,8 @@ class TracePayloadBuffer {
   };
 
   ClassifyPolicy policy_;
+  // An empty manual selection admits nothing; live and whole-block runs admit all IDs.
+  std::optional<std::set<td::Bits256>> selected_;
   std::unordered_map<td::Bits256, Entry> entries_;
   Counters counters_{};
 };

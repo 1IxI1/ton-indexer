@@ -75,10 +75,14 @@ struct TraceImpl {
 };
 MSGPACK_ADD_ENUM(TraceImpl::State);
 
+using PendingTraceMap = std::unordered_map<td::Bits256, TraceImplPtr, Bits256Hasher>;
+using PendingEdgeMap = std::unordered_map<td::Bits256, TraceEdgeImpl, Bits256Hasher>;
+
 struct RestoredState {
     ton::BlockSeqno seqno{0};
-    std::unordered_map<td::Bits256, TraceImplPtr, Bits256Hasher> pending_traces;
-    std::unordered_map<td::Bits256, TraceEdgeImpl, Bits256Hasher> pending_edges;
+    PendingTraceMap pending_traces;
+    PendingEdgeMap pending_edges;
+    bool needs_resave{false};
 };
 
 struct PendingSummary {
@@ -90,18 +94,53 @@ struct PendingSummary {
     std::vector<td::Bits256> pending_ids;
 };
 
-PendingSummary summarize_pending(
-    const std::unordered_map<td::Bits256, TraceImplPtr, Bits256Hasher> &pending_traces,
-    std::size_t cap, std::uint32_t floor, bool collect_ids);
+PendingSummary summarize_pending(const PendingTraceMap &pending_traces, std::size_t cap,
+                                 std::uint32_t floor, bool collect_ids);
 
-std::string pack_state(const std::unordered_map<td::Bits256, TraceImplPtr, Bits256Hasher> &pending_traces,
-                       const std::unordered_map<td::Bits256, TraceEdgeImpl, Bits256Hasher> &pending_edges);
+// A snapshot owns values: the assembler may mutate or erase any live trace
+// while the background writer is serializing the previous block.
+struct TraceSnapshot {
+    std::vector<TraceImpl> traces;
+    std::vector<TraceEdgeImpl> edges;
+    std::size_t healthy{0};
+    std::uint32_t oldest_healthy{UINT32_MAX};
+
+    TraceSnapshot(const PendingTraceMap &pending_traces, const PendingEdgeMap &pending_edges);
+    std::string pack() const;
+};
+
+// Only one writer may touch the snapshot directory. A successful write and
+// collection of the progress anchor have separate retry conditions.
+class TraceSnapshotProgress {
+public:
+    struct Work {
+        ton::BlockSeqno seqno;
+        ton::BlockSeqno floor;
+        bool write;
+    };
+    std::optional<Work> begin(ton::BlockSeqno expected_seqno, ton::BlockSeqno floor);
+    void finish(bool write_ok, bool gc_ok);
+    void reset(std::optional<ton::BlockSeqno> restored = std::nullopt);
+
+private:
+    std::optional<ton::BlockSeqno> saved_seqno_;
+    std::optional<ton::BlockSeqno> collected_floor_;
+    std::optional<Work> in_flight_;
+    bool invalidated_{false};
+};
+
+std::string pack_state(const PendingTraceMap &pending_traces, const PendingEdgeMap &pending_edges);
 td::Status save_state(const std::string &db_path, ton::BlockSeqno seqno, const std::string &packed);
 td::Status gc_states(const std::string &db_path, size_t keep_last, ton::BlockSeqno floor);
 td::Result<RestoredState> read_state(const std::string &db_path, ton::BlockSeqno seqno);
 
 
 class TraceAssembler: public td::actor::Actor {
+public:
+    // History and classification use counts and the linked transaction messages.
+    enum class EdgeMode { counts, details };
+
+private:
     struct Task {
         ton::BlockSeqno seqno_;
         ParsedBlockPtr block_;
@@ -110,21 +149,23 @@ class TraceAssembler: public td::actor::Actor {
 
     std::string db_path_;
     bool persist_state_;
-    bool save_in_flight_{false};
+    EdgeMode edge_mode_;
+    TraceSnapshotProgress snapshots_;
     std::uint64_t persist_errors_{0};
     ton::BlockSeqno gc_floor_{0};
     ton::BlockSeqno expected_seqno_{0};
     std::map<ton::BlockSeqno, Task> queue_;
     size_t broken_count_{0};
 
-    std::unordered_map<td::Bits256, TraceImplPtr, Bits256Hasher> pending_traces_;
-    std::unordered_map<td::Bits256, TraceEdgeImpl, Bits256Hasher> pending_edges_;
+    PendingTraceMap pending_traces_;
+    PendingEdgeMap pending_edges_;
     RestoredState preloaded_;
 public:
-    TraceAssembler(std::string db_path, bool persist_state = true);
+    TraceAssembler(std::string db_path, bool persist_state = true, EdgeMode edge_mode = EdgeMode::counts);
     void set_gc_floor(ton::BlockSeqno floor) { gc_floor_ = floor; }
     void start_persisting(ton::BlockSeqno floor);
-    void state_saved(td::Status status);
+    std::shared_ptr<const TraceSnapshot> capture_snapshot() const;
+    void state_saved(td::Status write_status, td::Status gc_status);
     
     void assemble(ton::BlockSeqno mc_seqno, ParsedBlockPtr mc_block_, td::Promise<ParsedBlockPtr> promise);
     
@@ -137,8 +178,9 @@ public:
     void start_up() override;
     void alarm() override;
 private:
+    using BlockEdges = std::unordered_map<td::Bits256, std::vector<schema::TraceEdge>, Bits256Hasher>;
+    void install_state(RestoredState state);
     void process_queue();
     void process_block(ton::BlockSeqno seqno, ParsedBlockPtr block);
-    void process_transaction(ton::BlockSeqno seqno, schema::Transaction& tx, std::vector<TraceEdgeImpl>& edges_found_, 
-        std::unordered_set<td::Bits256, Bits256Hasher>& updated_traces_, std::unordered_set<td::Bits256, Bits256Hasher>& updated_edges_);
+    void process_transaction(ton::BlockSeqno seqno, schema::Transaction &tx, BlockEdges *details);
 };

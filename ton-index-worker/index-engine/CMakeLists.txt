@@ -20,7 +20,7 @@ target_link_libraries(index-engine-core
         mch-classify
         mch-classification-runtime)
 
-add_executable(test-index-stage-retry EXCLUDE_FROM_ALL test/stage-retry.cpp)
+add_executable(test-index-stage-retry EXCLUDE_FROM_ALL test/stage-retry.cpp test/trace-assembly.cpp)
 target_link_libraries(test-index-stage-retry PRIVATE index-engine-core)
 target_include_directories(test-index-stage-retry PRIVATE ../tondb-scanner/test)
 target_compile_features(test-index-stage-retry PRIVATE cxx_std_20)

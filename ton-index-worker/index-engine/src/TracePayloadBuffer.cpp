@@ -43,9 +43,19 @@ std::size_t tx_event_nodes(const schema::Transaction &tx) {
 }
 }  // namespace
 
+TracePayloadBuffer::TracePayloadBuffer(const ReplayRun &run) : policy_(run.policy) {
+  if (run.selected_only) {
+    selected_.emplace();
+    for (const auto &trace : run.expected) selected_->insert(trace.trace_id);
+  }
+}
+
 std::vector<ClassifyInput> TracePayloadBuffer::add_block(std::uint32_t mc_seqno, const ParsedBlock &block) {
   for (const auto &shard_block : block.blocks_) {
     for (const auto &tx : shard_block.transactions) {
+      // The assembler has already propagated the root ID across blocks.
+      // Keep selected ancestors even before the requested completion window.
+      if (selected_ && !selected_->contains(tx.trace_id)) continue;
       auto &entry = entries_[tx.trace_id];
       counters_.entries = entries_.size();
       counters_.peak_entries = std::max(counters_.peak_entries, counters_.entries);
@@ -80,10 +90,14 @@ std::vector<ClassifyInput> TracePayloadBuffer::add_block(std::uint32_t mc_seqno,
 
   std::vector<ClassifyInput> inputs;
   for (const auto &trace : block.traces_) {
-    auto it = entries_.find(trace.trace_id);
     if (trace.state == schema::Trace::State::pending) {
       continue;
     }
+    if (selected_ && !selected_->contains(trace.trace_id)) {
+      ++counters_.filtered;
+      continue;
+    }
+    auto it = entries_.find(trace.trace_id);
     ClassifyInput input{trace, {}, {}, std::nullopt};
     if (trace.state == schema::Trace::State::broken) {
       input.skipped = TraceOutcome::skipped_broken;
@@ -129,6 +143,7 @@ std::vector<ClassifyInput> TracePayloadBuffer::add_block(std::uint32_t mc_seqno,
 }
 
 void TracePayloadBuffer::seed(const td::Bits256 &trace_id, TraceOutcome outcome) {
+  if (selected_ && !selected_->contains(trace_id)) return;
   auto &entry = entries_[trace_id];
   free_payload(counters_, entry);
   entry.capped_summary.reset();

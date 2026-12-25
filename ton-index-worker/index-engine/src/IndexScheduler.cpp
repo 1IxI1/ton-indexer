@@ -166,7 +166,8 @@ const ton::BlockSeqno FIRST_INDEXABLE_MC_SEQNO = 1;
 // - Backends supporting live --force initialize progress before indexing.
 // - Masterchain seqno 0 is not readable from the node DB, so all starts are
 //   clamped to FIRST_INDEXABLE_MC_SEQNO.
-// - Live ReplayRun restores an assembler snapshot and warms the payload buffer from retained history.
+// - Live ReplayRun warms the payload buffer from retained history. On restart
+//   without a usable snapshot, --prewarm seeds both assembler and payloads.
 // - Without ReplayRun, --prewarm controls how far TraceAssembler may move the start
 //   point backwards. If no suitable state exists, the assembler is reset and
 //   the same bounded fallback is used.
@@ -305,6 +306,8 @@ void IndexScheduler::process_replay_resume(InsertManagerInterface::ResumeState r
     const auto A = std::max(oldest.move_as_ok(), FIRST_INDEXABLE_MC_SEQNO);
     const auto N = std::max(resume.next_seqno, FIRST_INDEXABLE_MC_SEQNO);
     const auto C1 = std::max(resume.pg_next_seqno, FIRST_INDEXABLE_MC_SEQNO);
+    // A freshly initialized history starts at its configured first block.
+    if (resume.new_history) prewarm_count_ = 0;
     auto P = td::PromiseCreator::lambda(
         [SelfId = actor_id(this), N, C1, A](td::Result<PendingSummary> summary) {
             td::actor::send_closure(SelfId, &IndexScheduler::process_replay_snapshot, N, C1, A, std::move(summary));
@@ -318,8 +321,7 @@ void IndexScheduler::process_replay_snapshot(
     std::optional<mch::SnapshotInfo> snap;
     if (r.is_error()) {
         ++restore_failures_;
-        LOG(WARNING) << "No usable TraceAssembler snapshot below " << N << ": " << r.move_as_error()
-                     << "; starting fresh, traces straddling " << N << " become broken roots";
+        LOG(WARNING) << "No usable TraceAssembler snapshot below " << N << ": " << r.move_as_error();
     } else {
         auto s = r.move_as_ok();
         snapshot_seqno_ = s.seqno;
@@ -337,13 +339,13 @@ void IndexScheduler::process_replay_snapshot(
             ++restore_failures_;
             LOG(WARNING) << "TraceAssembler snapshot " << s.seqno << " unusable (oldest_available=" << A
                          << " next_seqno=" << N << " oldest_healthy=" << snap->oldest_healthy
-                         << "); starting fresh at " << N;
+                         << ")";
             snap.reset();
         } else if (snap->oldest_healthy <= snap->seqno) {
             warmup_pending_ids_ = std::move(s.pending_ids);
         }
     }
-    const auto bounds = mch::live_bounds(N, C1, A, snap);
+    const auto bounds = mch::live_bounds(N, C1, A, snap, prewarm_count_);
     run_->scan_from = bounds.scan_from;
     run_->no_insert_below = bounds.no_insert_below;
     run_->classify_from = bounds.classify_from;
@@ -356,7 +358,7 @@ void IndexScheduler::process_replay_snapshot(
               << " oldest_available=" << A
               << " snapshot=" << (snap ? std::to_string(snap->seqno) : std::string("none"))
               << " healthy=" << snapshot_healthy_ << " seeds=" << warmup_seeds_.size()
-              << " warmup=" << (warmup_until_ ? "on" : "off");
+              << " replay_blocks=" << (run_->no_insert_below - run_->scan_from);
     start_from_seqno(run_->scan_from, true);
     if (!warmup_until_) {
         if (snap) {
@@ -421,7 +423,7 @@ void IndexScheduler::start_from_seqno(ton::BlockSeqno seqno, bool reset_trace_as
     if (reset_trace_assembler) {
         td::actor::send_closure(trace_assembler_, &TraceAssembler::reset_state);
         if (run_) {
-            payload_buffer_.emplace(run_->policy);
+            payload_buffer_.emplace(*run_);
             classify_outcomes_.clear();
             block_results_.clear();
             ready_to_classify_.clear();
@@ -741,8 +743,10 @@ void IndexScheduler::classify_seqno(std::uint32_t mc_seqno) try {
     auto parsed_block = assembled_seqnos_.at(mc_seqno).block;
     std::vector<mch::ClassifyInput> jobs;
     start_seqno_otel_stage(mc_seqno, "classify");
+    const auto filtered_before = payload_buffer_->counters().filtered;
     auto inputs = payload_buffer_->add_block(mc_seqno, *parsed_block);
     const auto &c = payload_buffer_->counters();
+    suppressed_ += c.filtered - filtered_before;
     if (c.buffered_txs > run_->policy.max_buffered_txs) {
         const auto before = c.buffered_txs;
         const auto evicted = payload_buffer_->evict(before / 2);

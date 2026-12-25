@@ -1,6 +1,10 @@
 #include <algorithm>
-#include <map>
 #include <filesystem>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_set>
+#include <utility>
 #include "TraceAssembler.h"
 #include "td/utils/JsonBuilder.h"
 #include "td/utils/filesystem.h"
@@ -11,9 +15,8 @@
 
 namespace fs = std::filesystem;
 
-PendingSummary summarize_pending(
-    const std::unordered_map<td::Bits256, TraceImplPtr, Bits256Hasher> &pending_traces,
-    std::size_t cap, std::uint32_t floor, bool collect_ids) {
+PendingSummary summarize_pending(const PendingTraceMap &pending_traces, std::size_t cap,
+                                 std::uint32_t floor, bool collect_ids) {
     PendingSummary summary;
     summary.total = pending_traces.size();
     for (const auto &[id, t] : pending_traces) {
@@ -73,10 +76,10 @@ schema::Trace TraceImpl::to_schema() const {
     return result;
 }
 
-TraceAssembler::TraceAssembler(std::string db_path, bool persist_state) :
-        db_path_(db_path), persist_state_(persist_state) {
+TraceAssembler::TraceAssembler(std::string db_path, bool persist_state, EdgeMode edge_mode) :
+        db_path_(std::move(db_path)), persist_state_(persist_state), edge_mode_(edge_mode) {
     if (persist_state_) {
-        td::mkdir(db_path).ensure();
+        td::mkdir(db_path_).ensure();
     }
 }
 
@@ -152,52 +155,123 @@ td::Status gc_states(const std::string &db_path, size_t keep_last, ton::BlockSeq
     }
 }
 
-std::string pack_state(const std::unordered_map<td::Bits256, TraceImplPtr, Bits256Hasher> &pending_traces,
-                       const std::unordered_map<td::Bits256, TraceEdgeImpl, Bits256Hasher> &pending_edges) {
-    std::stringstream buffer;
-    msgpack::pack(buffer, pending_traces);
-    msgpack::pack(buffer, pending_edges);
-    return buffer.str();
+TraceSnapshot::TraceSnapshot(const PendingTraceMap &pending_traces, const PendingEdgeMap &pending_edges) {
+    traces.reserve(pending_traces.size());
+    edges.reserve(pending_edges.size());
+    for (const auto &[id, trace] : pending_traces) {
+        traces.push_back(*trace);
+        if (trace->state != TraceImpl::State::broken) {
+            ++healthy;
+            oldest_healthy = std::min(oldest_healthy, trace->mc_seqno_start);
+        }
+    }
+    for (const auto &[hash, edge] : pending_edges) {
+        edges.push_back(edge);
+    }
+}
+
+std::string TraceSnapshot::pack() const {
+    // Keep the two consecutive MessagePack maps used by existing .tastate files.
+    std::ostringstream buffer;
+    buffer.exceptions(std::ios::badbit | std::ios::failbit);
+    msgpack::packer<std::ostringstream> writer(buffer);
+    if (traces.size() > UINT32_MAX || edges.size() > UINT32_MAX) {
+        throw std::length_error("TraceAssembler snapshot exceeds the MessagePack map limit");
+    }
+    writer.pack_map(static_cast<std::uint32_t>(traces.size()));
+    for (const auto &trace : traces) {
+        writer.pack(trace.trace_id);
+        writer.pack(trace);
+    }
+    writer.pack_map(static_cast<std::uint32_t>(edges.size()));
+    for (const auto &edge : edges) {
+        writer.pack(edge.msg_hash);
+        writer.pack(edge);
+    }
+    return std::move(buffer).str();
+}
+
+std::string pack_state(const PendingTraceMap &pending_traces, const PendingEdgeMap &pending_edges) {
+    return TraceSnapshot(pending_traces, pending_edges).pack();
 }
 
 td::Status save_state(const std::string &db_path, ton::BlockSeqno seqno, const std::string &packed) {
-    td::Timer timer;
-    auto result = td::atomic_write_file(db_path + "/" + std::to_string(seqno) + ".tastate", packed);
-    g_statistics.record_time(TRACE_ASSEMBLER_SAVE_STATE, timer.elapsed() * 1e6);
-    return result;
+    return td::atomic_write_file(db_path + "/" + std::to_string(seqno) + ".tastate", packed);
+}
+
+std::optional<TraceSnapshotProgress::Work> TraceSnapshotProgress::begin(ton::BlockSeqno expected_seqno,
+                                                                     ton::BlockSeqno floor) {
+    if (expected_seqno == 0 || in_flight_) return std::nullopt;
+    const auto seqno = expected_seqno - 1;
+    const bool write = saved_seqno_ != seqno;
+    if (!write && collected_floor_ == floor) return std::nullopt;
+    invalidated_ = false;
+    in_flight_ = Work{seqno, floor, write};
+    return in_flight_;
+}
+
+void TraceSnapshotProgress::finish(bool write_ok, bool gc_ok) {
+    if (!invalidated_ && write_ok) {
+        if (in_flight_->write) saved_seqno_ = in_flight_->seqno;
+        if (gc_ok) {
+            collected_floor_ = in_flight_->floor;
+        } else {
+            collected_floor_.reset();
+        }
+    }
+    in_flight_.reset();
+}
+
+void TraceSnapshotProgress::reset(std::optional<ton::BlockSeqno> restored) {
+    // Keep the writer serialized even when its completion belongs to the old state.
+    invalidated_ = in_flight_.has_value();
+    saved_seqno_ = invalidated_ ? std::nullopt : restored;
+    collected_floor_.reset();
+}
+
+std::shared_ptr<const TraceSnapshot> TraceAssembler::capture_snapshot() const {
+    return std::make_shared<const TraceSnapshot>(pending_traces_, pending_edges_);
 }
 
 void TraceAssembler::alarm() {
     alarm_timestamp() = td::Timestamp::in(10.0);
-    if (expected_seqno_ == 0) {
-        return;
+    auto work = snapshots_.begin(expected_seqno_, gc_floor_);
+    if (!work) return;
+
+    td::Timer timer;
+    std::shared_ptr<const TraceSnapshot> snapshot;
+    if (work->write) {
+        snapshot = capture_snapshot();
+        LOG(INFO) << "Expected seqno: " << expected_seqno_
+                  << " Pending traces: " << snapshot->traces.size()
+                  << " Pending edges: " << snapshot->edges.size()
+                  << " Broken traces: " << broken_count_
+                  << " Nonbroken: " << snapshot->healthy << " Oldest nonbroken root: " << snapshot->oldest_healthy
+                  << " Snapshot capture us: " << static_cast<std::uint64_t>(timer.elapsed() * 1e6)
+                  << " Snapshot errors: " << persist_errors_;
     }
-    if (save_in_flight_) return;
-    auto packed = pack_state(pending_traces_, pending_edges_);
-    save_in_flight_ = true;
-    ton::delay_action([db_path = db_path_, seqno = expected_seqno_ - 1, floor = gc_floor_,
-                       packed = std::move(packed), self = actor_id(this)]() mutable {
-        auto status = save_state(db_path, seqno, packed);
-        auto gc_status = gc_states(db_path, 100, floor);
-        if (status.is_ok()) {
-            status = std::move(gc_status);
+    ton::delay_action([db_path = db_path_, seqno = work->seqno, floor = work->floor,
+                       snapshot = std::move(snapshot), timer = std::move(timer), self = actor_id(this)]() mutable {
+        auto status = td::Status::OK();
+        if (snapshot) {
+            try {
+                status = save_state(db_path, seqno, snapshot->pack());
+            } catch (const std::exception &e) {
+                status = td::Status::Error(PSLICE() << "Packing TraceAssembler state: " << e.what());
+            }
+            g_statistics.record_time(TRACE_ASSEMBLER_SAVE_STATE, timer.elapsed() * 1e6);
+            snapshot.reset();
         }
-        td::actor::send_closure(self, &TraceAssembler::state_saved, std::move(status));
+        auto gc_status = status.is_ok() ? gc_states(db_path, 100, floor) : td::Status::OK();
+        td::actor::send_closure(self, &TraceAssembler::state_saved, std::move(status), std::move(gc_status));
     }, td::Timestamp::now());
-    const auto s = summarize_pending(pending_traces_, SIZE_MAX, 0, false);
-    LOG(INFO) << "Expected seqno: " << expected_seqno_
-              << " Pending traces: " << pending_traces_.size()
-              << " Pending edges: " << pending_edges_.size()
-              << " Broken traces: " << broken_count_
-              << " Nonbroken: " << s.healthy << " Oldest nonbroken root: " << s.oldest_healthy
-              << " Snapshot errors: " << persist_errors_;
 }
 
-void TraceAssembler::state_saved(td::Status status) {
-    save_in_flight_ = false;
-    if (status.is_error()) {
+void TraceAssembler::state_saved(td::Status write_status, td::Status gc_status) {
+    snapshots_.finish(write_status.is_ok(), gc_status.is_ok());
+    if (write_status.is_error() || gc_status.is_error()) {
         ++persist_errors_;
-        LOG(ERROR) << "TraceAssembler snapshot maintenance: " << status;
+        LOG(ERROR) << "TraceAssembler snapshot maintenance: " << (write_status.is_error() ? write_status : gc_status);
     }
 }
 
@@ -219,13 +293,21 @@ void TraceAssembler::reset_state() {
     pending_traces_.clear();
     pending_edges_.clear();
     broken_count_ = 0;
+    snapshots_.reset();
+}
+
+void TraceAssembler::install_state(RestoredState state) {
+    snapshots_.reset(state.needs_resave ? std::nullopt : std::optional{state.seqno});
+    pending_traces_ = std::move(state.pending_traces);
+    pending_edges_ = std::move(state.pending_edges);
+    broken_count_ = 0;
 }
 
 td::Result<ton::BlockSeqno> TraceAssembler::restore_state(ton::BlockSeqno seqno) {
     TRY_RESULT(state, read_state(db_path_, seqno));
-    pending_traces_ = std::move(state.pending_traces);
-    pending_edges_ = std::move(state.pending_edges);
-    return state.seqno;
+    const auto restored_seqno = state.seqno;
+    install_state(std::move(state));
+    return restored_seqno;
 }
 
 td::Result<PendingSummary> TraceAssembler::preload_state(ton::BlockSeqno seqno, std::size_t cap,
@@ -238,11 +320,33 @@ td::Result<PendingSummary> TraceAssembler::preload_state(ton::BlockSeqno seqno, 
 }
 
 void TraceAssembler::install_preloaded() {
-    pending_traces_ = std::move(preloaded_.pending_traces);
-    pending_edges_ = std::move(preloaded_.pending_edges);
-    preloaded_ = {};
-    broken_count_ = 0;
+    install_state(std::exchange(preloaded_, RestoredState{}));
 }
+
+namespace {
+void normalize_pending(RestoredState &state) {
+    // Older snapshots also queued the already delivered input of a broken
+    // root. Its descendants are still real sends and must keep the same ID.
+    for (const auto &[id, trace] : state.pending_traces) {
+        if (!trace || trace->trace_id != id) throw std::runtime_error("Invalid pending trace");
+        trace->pending_edges = 0;
+    }
+    const auto removed_edges = std::erase_if(state.pending_edges, [&](const auto &item) {
+        const auto &[hash, edge] = item;
+        if (edge.msg_hash != hash) throw std::runtime_error("Invalid pending edge");
+        const auto owner = state.pending_traces.find(edge.trace_id);
+        if (!edge.left_tx || edge.right_tx || !edge.incomplete || owner == state.pending_traces.end()) {
+            return true;
+        }
+        ++owner->second->pending_edges;
+        return false;
+    });
+    const auto removed_traces = std::erase_if(state.pending_traces, [](const auto &item) {
+        return item.second->pending_edges == 0;
+    });
+    state.needs_resave = removed_edges != 0 || removed_traces != 0;
+}
+}  // namespace
 
 td::Result<RestoredState> read_state(const std::string &db_path, ton::BlockSeqno seqno) {
     std::map<int, fs::path, std::greater<int>> fileMap;
@@ -279,8 +383,8 @@ td::Result<RestoredState> read_state(const std::string &db_path, ton::BlockSeqno
         }
         auto buffer = buffer_r.move_as_ok();
 
-        std::unordered_map<td::Bits256, TraceImplPtr, Bits256Hasher> pending_traces;
-        std::unordered_map<td::Bits256, TraceEdgeImpl, Bits256Hasher> pending_edges;    
+        RestoredState state;
+        state.seqno = static_cast<ton::BlockSeqno>(state_seqno);
         try {
             size_t offset = 0;
             msgpack::unpacked pending_traces_res;
@@ -291,14 +395,14 @@ td::Result<RestoredState> read_state(const std::string &db_path, ton::BlockSeqno
             msgpack::unpack(pending_edges_res, buffer.data(), buffer.size(), offset);
             msgpack::object pending_edges_obj = pending_edges_res.get();
 
-            pending_traces_obj.convert(pending_traces);
-            pending_edges_obj.convert(pending_edges);
+            pending_traces_obj.convert(state.pending_traces);
+            pending_edges_obj.convert(state.pending_edges);
+            normalize_pending(state);
         } catch (const std::exception &e) {
             LOG(ERROR) << "Failed to unpack state for seqno " << state_seqno << ": " << e.what();
             continue;
         }
-        
-        return RestoredState{static_cast<ton::BlockSeqno>(state_seqno), std::move(pending_traces), std::move(pending_edges)};
+        return state;
     }
 
     return td::Status::Error(ton::ErrorCode::warning, "TraceAssembler state not found");    
@@ -339,167 +443,103 @@ void TraceAssembler::process_block(ton::BlockSeqno seqno, ParsedBlockPtr block) 
         return (lhs.get().account.addr < rhs.get().account.addr);
     });
 
-    // process transactions
-    std::vector<TraceEdgeImpl> completed_edges;
+    std::optional<BlockEdges> details;
+    if (edge_mode_ == EdgeMode::details) details.emplace();
     std::unordered_set<td::Bits256, Bits256Hasher> updated_traces;
-    std::unordered_set<td::Bits256, Bits256Hasher> pending_edges_added;
-    for(auto &tx : sorted_txs) {
-        process_transaction(seqno, tx.get(), completed_edges, updated_traces, pending_edges_added);
+    for (auto &tx : sorted_txs) {
+        process_transaction(seqno, tx.get(), details ? &*details : nullptr);
+        updated_traces.insert(tx.get().trace_id);
     }
-    std::unordered_map<td::Bits256, schema::Trace, Bits256Hasher> trace_map;
-    for (auto &trace_id : updated_traces) {
-        auto trace = pending_traces_[trace_id];
-        if (trace->pending_edges == 0) {
-            if (trace->state != TraceImpl::State::broken) {
-                trace->state = TraceImpl::State::complete;
+    if (details) {
+        // Same-block deliveries have already emitted their completed edge.
+        // Only include sends from this block that are still outstanding.
+        for (const auto &tx : sorted_txs) {
+            for (const auto &msg : tx.get().out_msgs) {
+                if (!msg.destination) continue;
+                auto it = pending_edges_.find(msg.hash);
+                if (it != pending_edges_.end() && it->second.left_tx == tx.get().hash) {
+                    (*details)[it->second.trace_id].push_back(it->second.to_schema());
+                }
             }
-            pending_traces_.erase(trace->trace_id);
-        } else if (trace->pending_edges < 0) {
-            trace->state = TraceImpl::State::broken;
         }
-        trace_map[trace_id] = trace->to_schema();
     }
-    std::vector<TraceEdgeImpl> block_all_edges = completed_edges;
-    for (const auto &edge_hash : pending_edges_added) {
-        const auto &edge = pending_edges_[edge_hash];
-        assert(edge.incomplete);
-        block_all_edges.push_back(edge);
-    }
-    for (const auto &edge : block_all_edges) {
-        // update trace
-        auto &trace_schema = trace_map[edge.trace_id];
-        trace_schema.edges.push_back(edge.to_schema());
-    }
-    for (auto &[_, trace] : trace_map) {
-        block->traces_.push_back(std::move(trace));
+    block->traces_.reserve(block->traces_.size() + updated_traces.size());
+    for (const auto &trace_id : updated_traces) {
+        auto it = pending_traces_.find(trace_id);
+        auto &trace = it->second;
+        if (trace->pending_edges == 0 && trace->state != TraceImpl::State::broken) {
+            trace->state = TraceImpl::State::complete;
+        }
+        auto &result = block->traces_.emplace_back(trace->to_schema());
+        if (details) {
+            auto edges = details->find(trace_id);
+            if (edges != details->end()) result.edges = std::move(edges->second);
+        }
+        if (trace->pending_edges == 0) {
+            pending_traces_.erase(it);
+        }
     }
 }
 
-void TraceAssembler::process_transaction(ton::BlockSeqno seqno, schema::Transaction& tx, std::vector<TraceEdgeImpl>& completed_edges, 
-        std::unordered_set<td::Bits256, Bits256Hasher>& updated_traces, std::unordered_set<td::Bits256, Bits256Hasher>& pending_edges_added) {
-    TraceImplPtr trace = nullptr;
-    if (tx.in_msg.has_value()) {
-        auto &msg = tx.in_msg.value();
-        TraceEdgeImpl edge;
-        {
-            auto edge_it = pending_edges_.find(msg.hash);
-            if (edge_it == pending_edges_.end()) {
-                // edge doesn't exist
-                if (!msg.source) {
-                    // external
-                    edge.trace_id = tx.hash;
-                    edge.msg_hash = msg.hash;
-                    edge.msg_lt = (msg.created_lt ? msg.created_lt.value() : 0);
-                    edge.left_tx = std::nullopt;
-                    edge.right_tx = tx.hash;
-                    edge.type = TraceEdgeImpl::Type::ext;
-                    edge.incomplete = false;
-                    edge.broken = false;
-                } else if (msg.source.value() == "-1:0000000000000000000000000000000000000000000000000000000000000000") {
-                    // system
-                    edge.trace_id = tx.hash;
-                    edge.msg_hash = msg.hash;
-                    edge.msg_lt = (msg.created_lt ? msg.created_lt.value() : 0);
-                    edge.left_tx = std::nullopt;
-                    edge.right_tx = tx.hash;
-                    edge.type = TraceEdgeImpl::Type::sys;
-                    edge.incomplete = false;
-                    edge.broken = false;
-                } else {
-                    // broken edge
-                    edge.trace_id = tx.hash;
-                    edge.msg_hash = msg.hash;
-                    edge.msg_lt = (msg.created_lt ? msg.created_lt.value() : 0);
-                    edge.left_tx = std::nullopt;
-                    edge.right_tx = tx.hash;
-                    edge.type = TraceEdgeImpl::Type::ord;
-                    edge.incomplete = true;
-                    edge.broken = true;
-                }
-
-                // trace
-                trace = std::make_shared<TraceImpl>(seqno, tx);
-                trace->edges += !edge.incomplete;
-                trace->pending_edges += edge.incomplete;
-                if(edge.broken) {
-                    trace->state = TraceImpl::State::broken;
-                    ++broken_count_;
-                }
-                if (edge.incomplete) {
-                    pending_edges_.insert_or_assign(edge.msg_hash, edge);
-                    pending_edges_added.insert(edge.msg_hash);
-                } else {
-                    completed_edges.push_back(edge);
-                }
-                pending_traces_.insert_or_assign(trace->trace_id, trace);
-            } else {
-                // edge exists
-                edge_it->second.right_tx = tx.hash;
-                edge_it->second.incomplete = false;
-                edge_it->second.broken = false;
-                edge = edge_it->second;
-
-                // trace
-                {
-                    auto trace_it = pending_traces_.find(edge.trace_id);
-                    if (trace_it == pending_traces_.end()) {
-                        // LOG(ERROR) << "Broken trace for in_msg of tx: " << tx.hash;
-                        // create a broken trace
-                        trace = std::make_shared<TraceImpl>(seqno, tx);
-                        trace->edges += !edge.incomplete;
-                        trace->pending_edges += edge.incomplete;
-                        trace->state = TraceImpl::State::broken;
-                        
-                        ++broken_count_;
-                        edge.trace_id = trace->trace_id;
-                        pending_traces_.insert_or_assign(trace->trace_id, trace);
-                    } else {
-                        trace = trace_it->second;
-                    }
-                }
-
-                completed_edges.push_back(edge);
-                pending_edges_.erase(edge_it);
-                pending_edges_added.erase(edge.msg_hash);
-
-                trace->pending_edges -= 1;
-                trace->edges += 1;
-                trace->nodes += 1;
-            }
+void TraceAssembler::process_transaction(ton::BlockSeqno seqno, schema::Transaction &tx, BlockEdges *details) {
+    using Type = TraceEdgeImpl::Type;
+    TraceImplPtr trace;
+    auto incoming = tx.in_msg ? pending_edges_.find(tx.in_msg->hash) : pending_edges_.end();
+    if (incoming != pending_edges_.end()) {
+        trace = pending_traces_.at(incoming->second.trace_id);
+        --trace->pending_edges;
+        ++trace->edges;
+        ++trace->nodes;
+        if (details) {
+            auto &edge = (*details)[trace->trace_id].emplace_back(incoming->second.to_schema());
+            edge.right_tx = tx.hash;
+            edge.incomplete = false;
         }
-        updated_traces.insert(trace->trace_id);
-
-        tx.trace_id = trace->trace_id;
-        msg.trace_id = trace->trace_id;
+        pending_edges_.erase(incoming);
     } else {
         trace = std::make_shared<TraceImpl>(seqno, tx);
+        if (tx.in_msg) {
+            const auto &msg = *tx.in_msg;
+            auto type = Type::ord;
+            if (!msg.source) {
+                type = Type::ext;
+            } else if (*msg.source == "-1:0000000000000000000000000000000000000000000000000000000000000000") {
+                type = Type::sys;
+            }
+            // An internal input without its sender is already delivered. Keep
+            // the broken marker, but only outgoing messages can be pending.
+            const bool broken = type == Type::ord;
+            if (broken) {
+                trace->state = TraceImpl::State::broken;
+                ++broken_count_;
+            } else {
+                ++trace->edges;
+            }
+            if (details) {
+                (*details)[trace->trace_id].push_back({trace->trace_id, msg.hash, msg.created_lt.value_or(0),
+                                                       std::nullopt, tx.hash, type, broken, broken});
+            }
+        }
         pending_traces_.insert_or_assign(trace->trace_id, trace);
-        updated_traces.insert(trace->trace_id);
-
-        tx.trace_id = trace->trace_id;
     }
-    // update trace meta
+    tx.trace_id = trace->trace_id;
+    if (tx.in_msg) tx.in_msg->trace_id = trace->trace_id;
     trace->mc_seqno_end = std::max(trace->mc_seqno_end, seqno);
     trace->end_lt = std::max(trace->end_lt, tx.lt);
     trace->end_utime = std::max(trace->end_utime, tx.now);
 
-    // out_msgs
-    for(auto & msg : tx.out_msgs) {
-        auto edge = TraceEdgeImpl{trace->trace_id, msg.hash, (msg.created_lt ? msg.created_lt.value() : 0), tx.hash, std::nullopt, TraceEdgeImpl::Type::ord, true, false};
-        if (!msg.destination) {
-            edge.type = TraceEdgeImpl::Type::logs;
-            edge.incomplete = false;
-            edge.broken = false;
-        }
-        
-        trace->pending_edges += edge.incomplete;
-        trace->edges += !edge.incomplete;
-        if (edge.incomplete) {
-            pending_edges_.insert_or_assign(edge.msg_hash, edge);
-            pending_edges_added.insert(edge.msg_hash);
-        } else {
-            completed_edges.push_back(edge);
-        }
+    for (auto &msg : tx.out_msgs) {
         msg.trace_id = trace->trace_id;
+        if (msg.destination) {
+            ++trace->pending_edges;
+            pending_edges_.insert_or_assign(msg.hash, TraceEdgeImpl{trace->trace_id, msg.hash,
+                msg.created_lt.value_or(0), tx.hash, std::nullopt, Type::ord, true, false});
+        } else {
+            ++trace->edges;
+            if (details) {
+                (*details)[trace->trace_id].push_back({trace->trace_id, msg.hash, msg.created_lt.value_or(0),
+                                                       tx.hash, std::nullopt, Type::logs, false, false});
+            }
+        }
     }
 }
