@@ -17,6 +17,8 @@
 #include "IrTables.h"
 #include "TraceModel.h"
 #include "fixtures/FixtureLookupSource.h"
+#include "fixtures/Render.h"
+#include "host/HostImpls.h"
 
 #include "td/utils/base64.h"
 #include "td/utils/misc.h"
@@ -25,11 +27,13 @@
 #include "vm/excno.hpp"
 #include <msgpack.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <new>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -995,6 +999,101 @@ void test_fixed_sale_cancel_bounce_not_absorbed() {
   }
 }
 
+// Feed synthetic matcher results through the post-pass and action builder.
+void test_stonfi_v2_liquidity_pairs() {
+  auto addr = [](char c) { return "0:" + std::string(64, c); };
+  const std::string sender = addr('A'), pool = addr('B'), master = addr('C'), wallet = addr('D');
+  const Value ton = Value::make_asset_ton(), jetton = Value::make_asset_jetton(master);
+  enum class Outcome { Partial, Mint, Refund };
+  auto leg = [&](TraceContext &ctx, Block *parent, const std::string &from, const std::string &to,
+                 int lt, const Value &asset, std::int64_t amount, Outcome outcome = Outcome::Partial) {
+    auto *tx = add_transaction(ctx, std::to_string(lt), lt, to, from, to, 0x37c096dfu, 1);
+    auto &node = ctx.tree.nodes.emplace_back(std::make_unique<EventNode>());
+    node->tx = tx;
+    node->msg = tx->messages.front().get();
+    node->parent = ctx.tree.root;
+    Block *call = init_block(ctx.arena, node.get());
+    parent->connect(call);
+    Block *deposit = ctx.arena.make("dex_deposit_liquidity");
+    if (!deposit->merge_blocks({call})) check("stonfi_v2/merge_leg", false);
+    deposit->failed = outcome == Outcome::Refund;
+    deposit->data = Value::make_dict({
+        {"dex", Value::make_str("stonfi_v2")},
+        {"sender", Value::make_account_raw(from)},
+        {"pool", Value::make_account_raw(to)},
+        {"amount_1", Value::make_amount(td::make_refint(amount))},
+        {"asset_1", asset},
+        {"sender_wallet_1", asset.is_ton ? Value::null() : Value::make_account_raw(wallet)},
+        {"lp_tokens_minted", outcome == Outcome::Mint ? Value::make_amount(td::make_refint(123456))
+                                                     : Value::null()},
+    });
+    return deposit;
+  };
+  auto ton_leg = [](std::int64_t amount) {
+    return Value::make_dict({{"amount", Value::make_int64(amount)}});
+  };
+  auto jetton_leg = [&](std::int64_t amount) {
+    return Value::make_dict({{"amount", Value::make_int64(amount)},
+                             {"asset", Value::make_str(master)},
+                             {"user_jetton_wallet", Value::make_str(wallet)}});
+  };
+  auto has_legs = [](const Action &action, std::vector<Value> expected) {
+    const Value *legs = action.data.field("legs");
+    return legs && structural_equal(*legs, Value::make_list(std::move(expected)));
+  };
+
+  // Change just one component of the pairing key. Both callbacks fire before
+  // the partial legs, so the absorbed blocks carry the mint and refund status.
+  for (const std::string key : {"pool", "sender", "parent"}) {
+    const std::string label = "stonfi_v2/interleaved/" + key;
+    TraceContext ctx;
+    Block *parent = ctx.arena.make("call_contract");
+    Block *other_parent = key == "parent" ? ctx.arena.make("call_contract") : parent;
+    const std::string other_pool = key == "pool" ? addr('E') : pool;
+    const std::string other_sender = key == "sender" ? addr('F') : sender;
+    Block *mint = leg(ctx, parent, sender, pool, 10, jetton, 11, Outcome::Mint);
+    Block *refund = leg(ctx, other_parent, other_sender, other_pool, 20, ton, 22, Outcome::Refund);
+    Block *a = leg(ctx, parent, sender, pool, 30, ton, 33);
+    Block *b = leg(ctx, other_parent, other_sender, other_pool, 40, jetton, 44);
+    std::vector<Block *> spine{mint, refund, a, b};
+    std::set<Block *> removed;
+    post_process_stonfi_v2_liquidity(spine, ctx.arena, removed);
+    check(label + "/pairs", spine == std::vector<Block *>{a, b} &&
+          removed == std::set<Block *>{mint, refund} && mint->parent == a && refund->parent == b);
+    Action minted, refunded;
+    check(label + "/mint", build_action(a, minted) && minted.success &&
+          minted.source.str == sender && minted.destination.str == pool &&
+          has_legs(minted, {ton_leg(33), jetton_leg(11)}) &&
+          minted.tx_hashes == std::vector<std::string>{"10-tx", "30-tx"});
+    const Value *lp = minted.data.field("tokens_minted");
+    check(label + "/lp", lp && structural_equal(*lp, Value::make_int64(123456)));
+    check(label + "/refund", build_action(b, refunded) && !refunded.success &&
+          refunded.source.str == other_sender && refunded.destination.str == other_pool &&
+          has_legs(refunded, {jetton_leg(44), ton_leg(22)}) &&
+          refunded.data.field("tokens_minted") == nullptr &&
+          refunded.tx_hashes == std::vector<std::string>{"20-tx", "40-tx"});
+  }
+
+  for (bool ton_first : {false, true}) {
+    const std::string label = ton_first ? "stonfi_v2/partial/ton_first"
+                                        : "stonfi_v2/partial/jetton_first";
+    TraceContext ctx = make_host_test_context("batch");
+    Block *t = leg(ctx, ctx.root, sender, pool, ton_first ? 200 : 1200, ton, 7'000'000'000);
+    Block *j = leg(ctx, ctx.root, sender, pool, ton_first ? 1200 : 200, jetton, 5'000'000);
+    const std::vector<Block *> expected{ton_first ? t : j, ton_first ? j : t};
+    std::vector<Block *> spine = ctx.root->next_blocks;
+    std::set<Block *> removed;
+    post_process_stonfi_v2_liquidity(spine, ctx.arena, removed);
+    check(label + "/separate", spine == expected && ctx.root->next_blocks == expected &&
+          removed.empty() && t->parent == nullptr && j->parent == nullptr);
+    Action ta, ja;
+    check(label + "/amounts", build_action(t, ta) && build_action(j, ja) && ta.success && ja.success &&
+          has_legs(ta, {ton_leg(7'000'000'000)}) && has_legs(ja, {jetton_leg(5'000'000)}) &&
+          ta.tx_hashes == std::vector<std::string>{"batch-tx", ton_first ? "200-tx" : "1200-tx"} &&
+          ja.tx_hashes == std::vector<std::string>{"batch-tx", ton_first ? "1200-tx" : "200-tx"});
+  }
+}
+
 // Multi-hop DEX routes (>=8 distinct keys) must collect all lookups in one round, not hit LookupNotConverged.
 void test_dex_long_route_lookup_converges() {
   constexpr int kHops = 9;
@@ -1115,14 +1214,14 @@ void test_dex_long_route_lookup_converges() {
         miss_res.reject_reason.find("dedust_pool missing for " + hex_addr(0x11)) != std::string::npos);
 
   // 2. STON.fi v2 9-hop swap route.
-  auto make_jt = [&](std::int64_t lt, std::uint8_t asset_id, std::uint8_t base_id, bool has_internal) {
+  auto make_jt = [&](std::int64_t lt, std::uint8_t asset_id, std::uint8_t base_id, int amount) {
     auto b = std::make_unique<Block>();
     b->btype = "jetton_transfer";
     b->min_lt = lt;
     b->data = Value::make_dict({
-        {"has_internal_transfer", Value::make_bool(has_internal)},
+        {"has_internal_transfer", Value::make_bool(true)},
         {"asset", Value::make_asset_jetton(hex_addr(asset_id))},
-        {"amount", Value::make_amount(td::make_refint(100))},
+        {"amount", Value::make_amount(td::make_refint(amount))},
         {"sender", Value::make_account_raw(hex_addr(base_id))},
         {"sender_wallet", Value::make_account_raw(hex_addr(base_id + 1))},
         {"receiver", Value::make_account_raw(hex_addr(base_id + 2))},
@@ -1130,8 +1229,9 @@ void test_dex_long_route_lookup_converges() {
     });
     return b;
   };
-  auto in_jt = make_jt(1, 0x40, 0x50, true);
-  auto out_jt = make_jt(100, 0x40 + kHops, 0x54, true);
+  auto in_jt = make_jt(1, 0x40, 0x50, 100);
+  auto out_jt = make_jt(100, 0x40 + kHops, 0x54, 100 - kHops);
+  auto unrelated_jt = make_jt(101, 0x71, 0x58, 1);
 
   std::vector<Value> stonfi_consumed_items;
   Block *first_swap = nullptr;
@@ -1161,7 +1261,7 @@ void test_dex_long_route_lookup_converges() {
     vm::CellBuilder info;
     info.store_long_bool(0, 4);
     info.store_long_bool(1, 4);
-    info.store_long_bool(100, 8);
+    info.store_long_bool(99 - i, 8);
     store_addr(info, w);
     info.store_long_bool(0, 4);
     info.store_long_bool(0, 2);
@@ -1177,17 +1277,25 @@ void test_dex_long_route_lookup_converges() {
 
     Block *sw_blk = make_call(0x6664de2au, 10 + i * 2, sw.finalize());
     Block *pt_blk = make_call(0x657b54f5u, 11 + i * 2, pt.finalize());
-    sw_blk->next_blocks.push_back(pt_blk);
     if (i == 0) {
       sw_blk->previous_block = in_jt.get();
       first_swap = sw_blk;
+      // The first pay_to child is outside the match. Its later transfer must
+      // also be ignored when selecting the route's outgoing transfer.
+      Block *unmatched = make_call(0x657b54f5u, 11, vm::CellBuilder().finalize());
+      sw_blk->connect(unmatched);
+      unmatched->connect(unrelated_jt.get());
     }
+    sw_blk->connect(pt_blk);
     last_pay = pt_blk;
     stonfi_consumed_items.push_back(Value::make_block(sw_blk));
     stonfi_consumed_items.push_back(Value::make_block(pt_blk));
   }
-  out_jt->previous_block = last_pay;
+  last_pay->connect(out_jt.get());
   stonfi_consumed_items.push_back(Value::make_block(out_jt.get()));
+  stonfi_consumed_items.push_back(Value::make_block(unrelated_jt.get()));
+  // Keep the anchor first, but supply the other hops out of LT order.
+  std::reverse(stonfi_consumed_items.begin() + 1, stonfi_consumed_items.end());
   Value stonfi_consumed = Value::make_list(std::move(stonfi_consumed_items));
 
   TieredLookupSource stonfi_src(nullptr, [&](const std::string &kind, const std::vector<Value> &args) -> Value {
@@ -1223,6 +1331,29 @@ void test_dex_long_route_lookup_converges() {
         !stonfi_threw && !stonfi_res.is_rejected && stonfi_passes == 3 &&
         peer_swaps != nullptr && peer_swaps->t == VType::List &&
         peer_swaps->items != nullptr && peer_swaps->items->size() == kHops);
+  auto route_leg = [&](int i) {
+    return Value::make_dict({{"amount", Value::make_amount(td::make_refint(100 - i))},
+                             {"asset", Value::make_asset_jetton(hex_addr(0x40 + i))}});
+  };
+  std::vector<Value> expected;
+  for (int i = 0; i < kHops; ++i) {
+    expected.push_back(Value::make_dict({{"in", route_leg(i)}, {"out", route_leg(i + 1)}}));
+  }
+  check("dex_long_route/stonfi_v2_9_hops_order",
+        peer_swaps && structural_equal(*peer_swaps, Value::make_list(std::move(expected))));
+  const Value *destination = stonfi_out.field("destination_asset");
+  check("dex_long_route/stonfi_v2_matched_payout",
+        destination && structural_equal(*destination, Value::make_asset_jetton(hex_addr(0x40 + kHops))));
+
+  FilledLookupTable empty({"jetton_wallet"}, {});
+  BuildEnv env;
+  env.lookups = &empty;
+  auto no_swap = stonfi_fn(env, {Value::make_list({Value::make_block(last_pay)})});
+  check("dex_long_route/stonfi_v2_no_swap", no_swap.faulted && no_swap.message == "stonfi_v2: no swap");
+  auto no_child = stonfi_fn(env, {Value::make_list({Value::make_block(first_swap),
+                                                   Value::make_block(last_pay)})});
+  check("dex_long_route/stonfi_v2_unmatched_child",
+        no_child.faulted && no_child.message == "stonfi_v2: swap without payout child");
 }
 
 // Verify RSVK v2 positive encoding and negative structural/network rejections end-to-end.
@@ -1456,6 +1587,7 @@ int run_classify_core_test() {
   test_tier2_uncovered_workchain_miss_preserves_trace();
   test_tier2_telemint_lookup_for_trace_reference_without_transaction();
   test_fixed_sale_cancel_bounce_not_absorbed();
+  test_stonfi_v2_liquidity_pairs();
   test_dex_long_route_lookup_converges();
   test_create_pq_keys_validation();
   test_engine_prep_has_no_skips();

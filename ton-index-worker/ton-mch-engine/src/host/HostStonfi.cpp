@@ -22,6 +22,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -376,28 +377,34 @@ EvalResult stonfi_v2_swap_data(BuildEnv &env, const std::vector<Value> &args) {
   std::vector<const Block *> consumed = std::move(decoded.blocks);
   const Block *anchor = consumed.front();
 
-  std::vector<const Block *> payouts;
+  struct SwapBlocks {
+    const Block *swap;
+    const Block *payout{nullptr};
+  };
+  std::vector<SwapBlocks> swaps;
+  std::unordered_set<const Block *> payouts;
+  payouts.reserve(consumed.size());
   for (const Block *b : consumed) {
     if (is_call_op(b, kV2PayTo)) {
-      payouts.push_back(b);
+      payouts.insert(b);
+    } else if (is_call_op(b, kV2Swap)) {
+      swaps.push_back({b});
     }
   }
-  auto in_payouts = [&](const Block *p) {
-    return std::find(payouts.begin(), payouts.end(), p) != payouts.end();
+  if (swaps.empty()) {
+    return rt_fault("stonfi_v2: no swap");
+  }
+  // The set only tests membership. Keep tree order for payout selection and
+  // stable LT order for the route, including the emitted peer_swaps.
+  auto by_lt = [](const SwapBlocks &a, const SwapBlocks &b) {
+    return a.swap->min_lt < b.swap->min_lt;
   };
-  std::vector<const Block *> swaps;
-  for (const Block *b : consumed) {
-    if (is_call_op(b, kV2Swap)) {
-      swaps.push_back(b);
-    }
+  if (!std::is_sorted(swaps.begin(), swaps.end(), by_lt)) {
+    std::stable_sort(swaps.begin(), swaps.end(), by_lt);
   }
-  std::stable_sort(swaps.begin(), swaps.end(),
-                   [](const Block *a, const Block *b) { return a->min_lt < b->min_lt; });
-  std::vector<std::pair<const Block *, const Block *>> peer_swap_blocks;
-  for (const Block *s : swaps) {
-    const Block *pay = nullptr;
-    for (Block *p : s->next_blocks) {
-      if (in_payouts(p)) {
+  for (auto &[swap, pay] : swaps) {
+    for (const Block *p : swap->next_blocks) {
+      if (payouts.contains(p)) {
         pay = p;
         break;
       }
@@ -405,7 +412,6 @@ EvalResult stonfi_v2_swap_data(BuildEnv &env, const std::vector<Value> &args) {
     if (pay == nullptr) {
       return rt_fault("stonfi_v2: swap without payout child");
     }
-    peer_swap_blocks.emplace_back(s, pay);
   }
   const Block *prev = anchor->previous_block;
   if (prev == nullptr) {
@@ -431,7 +437,7 @@ EvalResult stonfi_v2_swap_data(BuildEnv &env, const std::vector<Value> &args) {
   const Block *out_transfer = nullptr;
   std::int64_t best_lt = 0;
   for (const Block *b : consumed) {
-    if (b->btype == mch::btype::kJettonTransfer && in_payouts(b->previous_block)) {
+    if (b->btype == mch::btype::kJettonTransfer && payouts.contains(b->previous_block)) {
       if (out_transfer == nullptr || b->min_lt > best_lt) {
         out_transfer = b;
         best_lt = b->min_lt;
@@ -441,14 +447,13 @@ EvalResult stonfi_v2_swap_data(BuildEnv &env, const std::vector<Value> &args) {
 
   bool ok = true;
   struct Step {
-    Value token_wallet1;
-    std::int64_t min_lt;
     PayTo pay_to;
     SwapV2 swap;
   };
   std::vector<Step> steps;
-  for (auto &pr : peer_swap_blocks) {
-    auto rb_pay = block_body(pr.second);
+  steps.reserve(swaps.size());
+  for (const auto &[swap, pay] : swaps) {
+    auto rb_pay = block_body(pay);
     if (rb_pay.is_error()) {
       return rt_fault("stonfi_v2: pay_to body");
     }
@@ -460,7 +465,7 @@ EvalResult stonfi_v2_swap_data(BuildEnv &env, const std::vector<Value> &args) {
     if (pt.exit_code != kStonfiSwapOk) {
       ok = false;
     }
-    auto rb_sw = block_body(pr.first);
+    auto rb_sw = block_body(swap);
     if (rb_sw.is_error()) {
       return rt_fault("stonfi_v2: swap body");
     }
@@ -468,11 +473,8 @@ EvalResult stonfi_v2_swap_data(BuildEnv &env, const std::vector<Value> &args) {
     if (r_sv.is_error()) {
       return rt_fault("stonfi_v2: swap parse");
     }
-    SwapV2 sv = r_sv.move_as_ok();
-    steps.push_back({sv.token_wallet1, pr.first->min_lt, std::move(pt), std::move(sv)});
+    steps.push_back({std::move(pt), r_sv.move_as_ok()});
   }
-  std::stable_sort(steps.begin(), steps.end(),
-                   [](const Step &a, const Step &b) { return a.min_lt < b.min_lt; });
 
   // target pool asset (only observed via the failed-swap fallback).
   auto r_accts = pool_accounts(steps.front().swap);
@@ -495,7 +497,7 @@ EvalResult stonfi_v2_swap_data(BuildEnv &env, const std::vector<Value> &args) {
   step_keys.reserve(steps.size());
   step_wallets.reserve(steps.size());
   for (const Step &st : steps) {
-    auto key = acc_str(st.token_wallet1);
+    auto key = acc_str(st.swap.token_wallet1);
     Value jw = key ? env.lookups->get("jetton_wallet", std::vector<Value>{Value::make_str(*key)})
                    : Value::null();
     step_keys.push_back(std::move(key));
@@ -590,6 +592,7 @@ EvalResult stonfi_v2_swap_data(BuildEnv &env, const std::vector<Value> &args) {
                       acc_str(big.second).value_or("none") + " pool_map=" +
                       std::to_string(pool_map.size()) + "/" + std::to_string(steps.size()) + ")");
     }
+    peer_swaps.reserve(steps.size());
     Value out_leg = leg_dict(amount_or_zero(big.first), *oa);
     peer_swaps.push_back(Value::make_dict(Value::Fields{
         {"in", leg_dict(in_amount_value, in_asset_value)},
@@ -712,8 +715,8 @@ EvalResult stonfi_v2_swap_data(BuildEnv &env, const std::vector<Value> &args) {
   d.emplace_back("dex_outgoing_transfer", std::move(out_data));
   d.emplace_back("referral_amount", Value::null());
   d.emplace_back("referral_address", Value::null());
-  d.emplace_back("peer_swaps",
-                 Value::make_list(peer_swaps.size() > 1 ? peer_swaps : std::vector<Value>{}));
+  d.emplace_back("peer_swaps", Value::make_list(
+      peer_swaps.size() > 1 ? std::move(peer_swaps) : std::vector<Value>{}));
   return rt_ok(Value::make_obj(std::move(d)));
 }
 
