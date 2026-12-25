@@ -102,11 +102,28 @@ git.
 
 Follow the [role and grants guide](postgres/README.md) on the primary of each
 cluster. The preflight verifies the 1.4 schema, role and relevant tables.
-The classifier queue collector runs on every history database.
-With MCH enabled, actions commit with history and share its finalized frontier.
-Failed trace counts are historical and can include recovered traces. Queue metrics distinguish
-eligible, deferred and leased tasks. Keep `classifier_stale_claim_seconds`
-aligned with the task runner lease (256 seqnos × 10 seconds by default).
+The classifier queue collector runs on every history database. The pipeline
+dashboard separates live progress from explicit reclassification:
+
+- **Stored head − finalized** compares heights within each history target.
+  With `--enable-classifier`, actions commit with history and share its frontier.
+  If block 12 commits before 11 and the frontier is 10, the distance is 2.
+  Allow several scrapes for out-of-order commits and progress updates before
+  alerting. Also check **Freshness**: both heights can stall together. The panel
+  omits targets missing either height, including archives without live progress.
+  PostgreSQL does not record which imports enabled MCH. Check a
+  [known transfer](../docs/runbooks/procedures/action-classifier.md#проверка-перевода-ton)
+  after deployment.
+- **Eligible reclassification tasks** shows the range for `ton_classifier_tasks{state="eligible"}`
+  at collection time. These tasks are due and either unclaimed or past their lease.
+  An expired lease can count as both `stale_claimed` and `eligible`.
+  The `ton_classifier_pending_*` bounds cover all unclaimed tasks, including deferred
+  ones. Both ranges use `mc_seqno` for blocks and `trace_sort_seqno` for traces.
+  Tasks without a sort key still count; a bound of `-1` means no known height.
+  Keep `classifier_stale_claim_seconds` aligned with the task runner lease
+  (256 seqnos × 10 seconds by default).
+
+Failed trace counts are historical and can include recovered traces.
 
 `default_transaction_read_only` must be `off` because the SQL exporter uses
 `target_session_attrs=read-write` to reject replicas. The role remains unable

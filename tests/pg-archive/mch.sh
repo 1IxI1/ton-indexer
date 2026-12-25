@@ -2,8 +2,6 @@
 enqueue() { "$binary" --pg "$dsn" --mch-repair-range "$1" "$2"; }
 check_actions() { PYTHONPATH="$dir" python3 -c 'import compare; compare.compare_classification()'; }
 
-python3 "$dir/monitoring.py"
-
 # Ordinary resume skips the blocks. Forced replay recomputes their actions.
 first_block=$((A+2))
 last_block=$((A+4))
@@ -18,6 +16,7 @@ sql -c "UPDATE actions SET type='obsolete' WHERE trace_mc_seqno_end BETWEEN $fir
 enqueue "$first_block" "$last_block"
 enqueue "$first_block" "$last_block"
 [[ $(sql -c "SELECT count(*) FROM _classifier_tasks") == 3 ]]
+python3 "$dir/monitoring.py" "$first_block"
 worker recovery tasks -
 check_actions
 

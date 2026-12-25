@@ -75,6 +75,28 @@
       "targets": [{"expr": "ton_classifier_failed_traces{state=\"total\",environment=~\"$environment\"}", "legendFormat": "{{target}}", "refId": "A"}],
       "title": "Historical classifier failures",
       "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Distance from the highest stored block to the contiguous live frontier. With MCH enabled, this frontier also governs action visibility. Brief gaps are normal during parallel commits.",
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 22},
+      "id": 8,
+      "options": {"legend": {"calcs": [], "displayMode": "table", "placement": "right"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"expr": "(ton_indexer_last_masterchain_seqno{environment=~\"$environment\"} >= 0) - (ton_indexer_finalized_masterchain_seqno{environment=~\"$environment\"} >= 0)", "legendFormat": "{{environment}} / {{target}}", "refId": "A"}],
+      "title": "Stored head − finalized (MC blocks)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Sort seqnos for tasks ready to claim, including expired leases. Trace tasks without a sort seqno contribute only to the queue counts.",
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 22},
+      "id": 9,
+      "options": {"legend": {"calcs": [], "displayMode": "table", "placement": "right"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"expr": "ton_classifier_eligible_min_masterchain_seqno{environment=~\"$environment\"} >= 0", "legendFormat": "{{environment}} / {{target}} min", "refId": "A"}, {"expr": "ton_classifier_eligible_max_masterchain_seqno{environment=~\"$environment\"} >= 0", "legendFormat": "{{environment}} / {{target}} max", "refId": "B"}],
+      "title": "Eligible reclassification tasks (MC seqnos)",
+      "type": "timeseries"
     }
   ],
   "refresh": "15s",
@@ -89,6 +111,6 @@
   "timezone": "browser",
   "title": "TON Indexer / Hot-Cold Pipeline",
   "uid": "ton-indexer-pipeline",
-  "version": 1
+  "version": 2
 }
 

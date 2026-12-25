@@ -81,6 +81,7 @@ live() {
                       (SELECT array_agg(seqno ORDER BY seqno) FROM blocks
                        WHERE workchain = -1 AND seqno > finalized_mc_seqno) = ARRAY[$((middle+2)), $((middle+3))]
                FROM _ton_indexer_progress WHERE id = 1") == t ]]
+  PYTHONPATH="$dir" python3 -c "import monitoring; monitoring.check_progress($((middle+3)), $middle)"
   protect_history "$((middle+2))" "$((middle+3))"
   # --from must not override persisted progress. Keep the following live
   # tail small and stop only our own disposable worker after reaching B.

@@ -117,9 +117,11 @@ def main():
                                   "nft_item_states", "validator_round_results")
                 history_indexes = ("gramstat.account_deltas_gen_utime_idx", "gramstat.deployments_code_account_lt_idx",
                                    "gramstat.deployments_gen_utime_idx", "gramstat.deployments_mc_seqno_idx",
+                                   "traces_index_2", "_classifier_tasks_order_idx",
                                    "nft_item_states_owner_account_idx", "actions_accounts_gin_idx",
                                    "actions_trace_end_utime_idx", "action_accounts_account_lt_idx",
                                    "action_accounts_account_utime_idx", "action_accounts_index_4")
+                legacy_trace_indexes = ("traces_unclassified", "traces_index_3")
 
                 def present(names):
                     objects = ", ".join(f"'{name}'" for name in names)
@@ -127,6 +129,7 @@ def main():
 
                 assert present(history_tables) == ("0" if role == "state" else str(len(history_tables)))
                 assert present(history_indexes) == "0"
+                assert present(legacy_trace_indexes) == "0"
                 if role != "state":
                     sql(f"""CREATE TABLE actions_p_100_102 PARTITION OF actions FOR VALUES FROM (100) TO (102);
                             INSERT INTO actions(trace_id,action_id,type,trace_mc_seqno_end,payload,tx_hashes,accounts,
@@ -156,6 +159,7 @@ def main():
                 run(*args)
                 run(migrate, "--pg", db, "--role", role)
                 assert present(history_indexes) == ("0" if role == "state" else str(len(history_indexes)))
+                assert present(legacy_trace_indexes) == "0"
                 assert sql("SELECT major,minor,patch,role FROM ton_db_version", db) == f"1\t4\t0\t{role}"
                 opposite = "hot" if role == "state" else "state"
                 wrong = subprocess.run([migrate, "--pg", db, "--role", opposite], capture_output=True, timeout=90)

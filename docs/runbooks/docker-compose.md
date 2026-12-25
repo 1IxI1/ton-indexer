@@ -60,6 +60,8 @@ curl -fsS http://localhost:8081/api/v3/masterchainInfo
 старте `incomplete=true` сохраняется, поскольку известны только аккаунты,
 изменившиеся с `N`. После перезапуска воркер использует сохранённые
 границы. Изменение `TON_WORKER_FROM` не вызовет переиндексацию.
+Проверьте [классификацию перевода TON](procedures/action-classifier.md#проверка-перевода-ton)
+из загруженного диапазона. Сообщения MCH смотрите в `docker compose logs index-worker`.
 
 Если нужен полный state, перед первым запуском воркера запустите только
 `docker compose up -d postgres run-migrations`. После миграции

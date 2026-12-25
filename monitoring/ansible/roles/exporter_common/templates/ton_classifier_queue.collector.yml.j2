@@ -21,6 +21,18 @@ metrics:
     values: [pending_max_masterchain_seqno]
     query_ref: ton_classifier_queue_state
 
+  - metric_name: ton_classifier_eligible_min_masterchain_seqno
+    type: gauge
+    help: Lowest known sort seqno among classifier tasks eligible for claim, or -1 if unavailable.
+    values: [eligible_min_masterchain_seqno]
+    query_ref: ton_classifier_queue_state
+
+  - metric_name: ton_classifier_eligible_max_masterchain_seqno
+    type: gauge
+    help: Highest known sort seqno among classifier tasks eligible for claim, or -1 if unavailable.
+    values: [eligible_max_masterchain_seqno]
+    query_ref: ton_classifier_queue_state
+
   - metric_name: ton_classifier_failed_traces
     type: gauge
     help: Historical classifier failures by broken state, including recovered traces.
@@ -31,21 +43,28 @@ metrics:
 queries:
   - query_name: ton_classifier_queue_state
     query: |
-      WITH queue AS (
+      WITH tasks AS (
         SELECT COALESCE(mc_seqno, trace_sort_seqno) AS mc_seqno, claimed_at, start_after > now() AS deferred,
                claimed_at < now() - make_interval(secs => {{ classifier_stale_claim_seconds }}) AS expired
         FROM public._classifier_tasks
+      ), queue AS (
+        SELECT *, deferred IS NOT TRUE AND (claimed_at IS NULL OR expired) AS eligible
+        FROM tasks
       )
       SELECT
         count(*)::double precision AS total,
-        count(*) FILTER (WHERE deferred IS NOT TRUE AND (claimed_at IS NULL OR expired))::double precision AS eligible,
+        count(*) FILTER (WHERE eligible)::double precision AS eligible,
         count(*) FILTER (WHERE deferred)::double precision AS deferred,
         count(*) FILTER (WHERE claimed_at IS NOT NULL AND NOT expired)::double precision AS claimed,
         count(*) FILTER (WHERE expired)::double precision AS stale_claimed,
         COALESCE(min(mc_seqno) FILTER (WHERE claimed_at IS NULL), -1)::double precision
           AS pending_min_masterchain_seqno,
         COALESCE(max(mc_seqno) FILTER (WHERE claimed_at IS NULL), -1)::double precision
-          AS pending_max_masterchain_seqno
+          AS pending_max_masterchain_seqno,
+        COALESCE(min(mc_seqno) FILTER (WHERE eligible), -1)::double precision
+          AS eligible_min_masterchain_seqno,
+        COALESCE(max(mc_seqno) FILTER (WHERE eligible), -1)::double precision
+          AS eligible_max_masterchain_seqno
       FROM queue;
 
   - query_name: ton_classifier_failures_state

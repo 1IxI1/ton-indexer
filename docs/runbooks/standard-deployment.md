@@ -485,5 +485,6 @@ http://<API_PRIVATE_IP>:8081/api/v3/index.html
 ```
 
 Включённый в unit флаг `--enable-classifier` запускает MCH внутри воркера.
+Проверьте [действие для известного перевода TON](procedures/action-classifier.md#проверка-перевода-ton).
 Для [повторной классификации](procedures/action-classifier.md) задайте
 диапазон блоков или идентификатор трейса.
