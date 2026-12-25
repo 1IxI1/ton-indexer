@@ -424,38 +424,51 @@ func (db *DbClient) QueryBalanceChanges(
 	ctx, cancelCtx := requestContext(settings)
 	defer cancelCtx()
 
+	var incomplete bool
+	var selectedEnd *int32
 	attempt := func(conn *pgxpool.Conn, checkSplit bool) (*BalanceChanges, bool, error) {
 		var traceId models.HashType
+		var bounds traceBounds
 		var actionTxHashes []models.HashType
 
 		if req.ActionId != nil {
 			var actionId models.HashType
 			var actionType *string
-			query := `SELECT trace_id, action_id, type, tx_hashes FROM actions WHERE action_id = $1
-				AND trace_mc_seqno_end <= ` + rowdata.FinalizedMC
+			query := `SELECT A.trace_id, A.action_id, A.type, A.tx_hashes, T.mc_seqno_start, T.mc_seqno_end, T.tx_count
+				FROM actions A JOIN traces T ON T.trace_id = A.trace_id AND T.mc_seqno_end = A.trace_mc_seqno_end
+				WHERE A.action_id = $1 AND A.trace_mc_seqno_end <= ` + rowdata.FinalizedMC
 			args := []any{*req.ActionId}
 			if req.TraceId != nil {
-				query += " AND trace_id = $2"
+				query += " AND A.trace_id = $2"
 				args = append(args, *req.TraceId)
 			}
-			query += " ORDER BY trace_mc_seqno_end DESC LIMIT 1"
-			if e := conn.QueryRow(ctx, query, args...).Scan(&traceId, &actionId, &actionType, &actionTxHashes); e != nil {
+			if selectedEnd != nil {
+				query += " AND A.trace_mc_seqno_end = $3"
+				args = append(args, *selectedEnd)
+			}
+			query += " ORDER BY A.trace_mc_seqno_end DESC LIMIT 1"
+			if e := conn.QueryRow(ctx, query, args...).Scan(&traceId, &actionId, &actionType, &actionTxHashes,
+				&bounds.mcSeqnoStart, &bounds.mcSeqnoEnd, &bounds.txCount); e != nil {
 				if errors.Is(e, pgx.ErrNoRows) {
 					return nil, false, nil
 				}
 				return nil, false, e
 			}
+			// Action IDs may repeat across traces. An archive retry must look
+			// for the same action, even when cold has an older frontier.
+			req.TraceId, selectedEnd = &traceId, &bounds.mcSeqnoEnd
 			// A capped trace is stored as one unknown action without transactions; it covers the whole trace.
 			if len(actionTxHashes) == 0 && (actionType == nil || *actionType != "unknown" || actionId != traceId) {
 				return nil, false, nil
 			}
 		} else {
 			traceId = *req.TraceId
-		}
-
-		bounds, found, e := fetchTraceBounds(ctx, conn, traceId)
-		if e != nil || !found {
-			return nil, false, e
+			var found bool
+			var e error
+			bounds, found, e = fetchTraceBounds(ctx, conn, traceId)
+			if e != nil || !found {
+				return nil, false, e
+			}
 		}
 		if checkSplit && bounds.mcSeqnoStart != nil && *bounds.mcSeqnoStart > 0 && fc.coldForSeqno(uint64(*bounds.mcSeqnoStart)) {
 			return nil, false, nil
@@ -463,7 +476,8 @@ func (db *DbClient) QueryBalanceChanges(
 
 		res, e := fc.calculateBalanceChanges(traceId, bounds, actionTxHashes, conn, settings)
 		if e != nil {
-			if errors.Is(e, errTraceNotFound) {
+			if errors.Is(e, errIncompleteBalanceTrace) {
+				incomplete = true
 				return nil, false, nil
 			}
 			return nil, false, e
@@ -493,6 +507,9 @@ func (db *DbClient) QueryBalanceChanges(
 		}
 	}
 	if !found {
+		if incomplete {
+			return models.BalanceChangesResult{}, models.IndexError{Code: 404, Message: errIncompleteBalanceTrace.Error()}
+		}
 		return models.BalanceChangesResult{}, models.IndexError{Code: 404, Message: "trace or action not found"}
 	}
 

@@ -5,12 +5,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"math/big"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
-	"github.com/toncenter/ton-indexer/ton-index-go/index/parse"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/rowdata"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
@@ -27,7 +28,7 @@ const (
 	opBounceNew                uint32 = 0xfffffffe
 )
 
-var errTraceNotFound = errors.New("trace not found")
+var errIncompleteBalanceTrace = errors.New("trace is incomplete")
 
 // Grams are stored as numeric(38,0). A NULL field must stay distinct from zero.
 type grams struct {
@@ -153,6 +154,14 @@ type walletInfo struct {
 type traceBounds struct {
 	mcSeqnoStart *int32
 	mcSeqnoEnd   int32
+	txCount      int64
+}
+
+func (b traceBounds) start() int32 {
+	if b.mcSeqnoStart != nil && *b.mcSeqnoStart > 0 && *b.mcSeqnoStart <= b.mcSeqnoEnd {
+		return *b.mcSeqnoStart
+	}
+	return 0
 }
 
 func isAborted(tx *ShortTransaction) bool {
@@ -163,22 +172,29 @@ func isBounced(msg *ShortMessage) bool {
 	return msg.Bounced != nil && *msg.Bounced
 }
 
-// Postgres stores opcodes as signed int32 (0xffffffff arrives as -1), so
-// comparisons normalize to uint32 first.
+// Share the signed PostgreSQL values between the body join and the Go filter.
+func signedOpcodes(ops ...uint32) []int32 {
+	values := make([]int32, len(ops))
+	for i, op := range ops {
+		values[i] = int32(op)
+	}
+	return values
+}
+
+var (
+	jettonOpcodes = signedOpcodes(opJettonTransfer, opJettonInternalTransfer, opHipoReceiveTokens, opJettonBurn)
+	bounceOpcodes = signedOpcodes(opBounceLegacy, opBounceNew)
+)
+
 func isJettonCandidateTx(tx *ShortTransaction) bool {
 	if tx == nil || isAborted(tx) || tx.InMsg == nil || tx.InMsg.Opcode == nil {
 		return false
 	}
-	op := uint32(*tx.InMsg.Opcode)
+	op := int32(*tx.InMsg.Opcode)
 	if isBounced(tx.InMsg) {
-		return op == opBounceLegacy || op == opBounceNew
+		return slices.Contains(bounceOpcodes, op)
 	}
-	switch op {
-	case opJettonTransfer, opJettonInternalTransfer, opHipoReceiveTokens, opJettonBurn:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(jettonOpcodes, op)
 }
 
 // Real TEP-74 transfers emit an internal transfer; proxy-TON wallets emit plain
@@ -195,22 +211,59 @@ func hasOutboundInternalTransfer(tx *ShortTransaction) bool {
 	return false
 }
 
-// Reads only the TEP-74 prefix (op, query_id, amount) so truncated 256-bit
+type jettonBodyKey struct {
+	hash    models.HashType
+	op      uint32
+	bounced bool
+}
+
+type jettonBody struct {
+	originalOp uint32
+	amount     *big.Int // immutable; nil caches a failed parse
+	from       models.AccountAddress
+}
+
+type balanceJettons struct {
+	historical map[models.HashType]walletInfo
+	current    map[models.AccountAddress]walletInfo
+	bodies     map[jettonBodyKey]jettonBody
+}
+
+// Keep parsed bodies local to one calculation. Identical payouts can have
+// different recipients, so only the message prefix is shared.
+func (j *balanceJettons) body(msg *ShortMessage) jettonBody {
+	op, bounced := uint32(*msg.Opcode), isBounced(msg)
+	if msg.BodyHash == nil {
+		return parseJettonBody(*msg.Body, bounced, op)
+	}
+	key := jettonBodyKey{*msg.BodyHash, op, bounced}
+	if body, ok := j.bodies[key]; ok {
+		return body
+	}
+	if j.bodies == nil {
+		j.bodies = make(map[jettonBodyKey]jettonBody)
+	}
+	body := parseJettonBody(*msg.Body, bounced, op)
+	j.bodies[key] = body
+	return body
+}
+
+// Only require the TEP-74 prefix (op, query_id, amount) so truncated 256-bit
 // bounced bodies and non-standard forward_payload layouts still decode.
-func parseJettonAmount(body models.BytesType, bounced bool, op uint32) (uint32, *big.Int, bool) {
+func parseJettonBody(body models.BytesType, bounced bool, op uint32) jettonBody {
 	raw, err := base64.StdEncoding.DecodeString(body.String())
 	if err != nil {
-		return 0, nil, false
+		return jettonBody{}
 	}
 	c, err := cell.FromBOC(raw)
 	if err != nil {
-		return 0, nil, false
+		return jettonBody{}
 	}
 	slice := c.BeginParse()
 
 	loadedOp, err := slice.LoadUInt(32)
 	if err != nil || uint32(loadedOp) != op {
-		return 0, nil, false
+		return jettonBody{}
 	}
 
 	origOp := op
@@ -218,32 +271,41 @@ func parseJettonAmount(body models.BytesType, bounced bool, op uint32) (uint32, 
 		if op == opBounceNew {
 			slice, err = slice.LoadRef()
 			if err != nil {
-				return 0, nil, false
+				return jettonBody{}
 			}
 		}
 		innerOp, err := slice.LoadUInt(32)
 		if err != nil {
-			return 0, nil, false
+			return jettonBody{}
 		}
 		origOp = uint32(innerOp)
 	}
 
 	if _, err := slice.LoadUInt(64); err != nil {
-		return 0, nil, false
+		return jettonBody{}
 	}
 	amount, err := slice.LoadBigCoins()
 	if err != nil {
-		return 0, nil, false
+		return jettonBody{}
 	}
-	return origOp, amount, true
+	result := jettonBody{originalOp: origOp, amount: amount}
+	if !bounced && op == opJettonInternalTransfer {
+		if from, err := slice.LoadAddr(); err == nil && from != nil {
+			result.from = models.AccountAddress(strings.ToUpper(from.StringRaw()))
+		}
+	}
+	return result
 }
 
-func applyJettonChanges(bc *BalanceChanges, tx *ShortTransaction, wallets map[models.AccountAddress]walletInfo) {
+func (j *balanceJettons) apply(bc *BalanceChanges, tx *ShortTransaction) {
 	if !isJettonCandidateTx(tx) || tx.InMsg.Body == nil {
 		return
 	}
-	w, ok := wallets[tx.Account]
-	if !ok || w.owner == "" || w.jettonMaster == "" {
+	w, ok := j.historical[tx.Hash]
+	if !ok {
+		w, ok = j.current[tx.Account]
+	}
+	if !ok || w.owner.IsAddressNone() || w.jettonMaster.IsAddressNone() {
 		return
 	}
 	op := uint32(*tx.InMsg.Opcode)
@@ -251,22 +313,22 @@ func applyJettonChanges(bc *BalanceChanges, tx *ShortTransaction, wallets map[mo
 	if !bounced && op == opJettonTransfer && !hasOutboundInternalTransfer(tx) {
 		return
 	}
-	origOp, amount, ok := parseJettonAmount(*tx.InMsg.Body, bounced, op)
-	if !ok {
+	body := j.body(tx.InMsg)
+	if body.amount == nil {
 		return
 	}
 	if !bounced {
 		switch op {
 		case opJettonTransfer, opJettonBurn:
-			bc.addJetton(w.owner, w.jettonMaster, amount, true)
+			bc.addJetton(w.owner, w.jettonMaster, body.amount, true)
 		case opJettonInternalTransfer, opHipoReceiveTokens:
-			bc.addJetton(w.owner, w.jettonMaster, amount, false)
+			bc.addJetton(w.owner, w.jettonMaster, body.amount, false)
 		}
 		return
 	}
-	switch origOp {
+	switch body.originalOp {
 	case opJettonInternalTransfer, opJettonBurnNotification, opStonfiV2BurnNotification, opHipoBurnNotification:
-		bc.addJetton(w.owner, w.jettonMaster, amount, false)
+		bc.addJetton(w.owner, w.jettonMaster, body.amount, false)
 	}
 }
 
@@ -289,7 +351,7 @@ func applyOutboundDebit(bc *BalanceChanges, sender models.AccountAddress, msg *S
 // (actionTxHashes empty) or a single action's transaction subset.
 func computeBalanceChanges(
 	txs map[models.HashType]*ShortTransaction,
-	wallets map[models.AccountAddress]walletInfo,
+	jettons *balanceJettons,
 	actionTxHashes []models.HashType,
 ) (*BalanceChanges, bool) {
 	if len(txs) == 0 {
@@ -307,7 +369,7 @@ func computeBalanceChanges(
 				}
 				applyOutboundDebit(bc, tx.Account, outMsg)
 			}
-			applyJettonChanges(bc, tx, wallets)
+			jettons.apply(bc, tx)
 		}
 		bc.pruneZeroJettons()
 		return bc, true
@@ -315,12 +377,11 @@ func computeBalanceChanges(
 
 	actionSet := make(map[models.HashType]*ShortTransaction, len(actionTxHashes))
 	for _, h := range actionTxHashes {
-		if tx, ok := txs[h]; ok {
-			actionSet[h] = tx
+		tx, ok := txs[h]
+		if !ok {
+			return nil, false
 		}
-	}
-	if len(actionSet) == 0 {
-		return nil, false
+		actionSet[h] = tx
 	}
 
 	outMsgByHash := make(map[models.HashType]*ShortMessage)
@@ -360,7 +421,7 @@ func computeBalanceChanges(
 		}
 		bc.addFees(tx.Account, tx.TotalFees)
 		applyTxCredit(bc, tx)
-		applyJettonChanges(bc, tx, wallets)
+		jettons.apply(bc, tx)
 
 		if tx.InMsg != nil && tx.InMsg.Source != nil && tx.InMsg.Hash != nil {
 			if outMsg := outMsgByHash[*tx.InMsg.Hash]; outMsg != nil {
@@ -383,38 +444,56 @@ func (fc *fedConns) calculateBalanceChanges(
 	if err != nil {
 		return nil, err
 	}
-	if len(txs) == 0 {
-		return nil, errTraceNotFound
+	// A finalized trace may outlive its first transaction on a rotating hot
+	// database. Count distinct transactions, not rows of the message join.
+	if len(txs) == 0 || int64(len(txs)) != bounds.txCount {
+		return nil, errIncompleteBalanceTrace
 	}
 
-	candidateSet := make(map[models.AccountAddress]struct{})
+	var jettons balanceJettons
+	var pending []*ShortTransaction
+	var needHistory bool
 	for _, tx := range txs {
-		if isJettonCandidateTx(tx) {
-			candidateSet[tx.Account] = struct{}{}
+		if !isJettonCandidateTx(tx) {
+			continue
+		}
+		if tx.InMsg.Body == nil || *tx.InMsg.Body == "" {
+			return nil, errIncompleteBalanceTrace
+		}
+		pending = append(pending, tx)
+		if !isBounced(tx.InMsg) && uint32(*tx.InMsg.Opcode) != opHipoReceiveTokens {
+			needHistory = true
 		}
 	}
-	candidates := make([]models.AccountAddress, 0, len(candidateSet))
-	for addr := range candidateSet {
-		candidates = append(candidates, addr)
+	if needHistory {
+		if err := jettons.loadHistory(conn, traceId, bounds, txs, settings); err != nil {
+			return nil, err
+		}
+	}
+	var candidates []models.AccountAddress
+	for _, tx := range pending {
+		if _, ok := jettons.historical[tx.Hash]; !ok {
+			candidates = append(candidates, tx.Account)
+		}
 	}
 
 	var state SQLQueryer = conn
 	if len(candidates) > 0 && fc.db.StatePool != fc.db.Pool {
-		tx, release, err := fc.db.stateSnapshot(settings)
+		tx, release, err := fc.db.stateSnapshotWithReplicaFloor(settings, bounds.mcSeqnoEnd)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
 		state = tx
 	}
-	wallets, err := checkJettonWallets(candidates, state, settings)
+	jettons.current, err = checkJettonWallets(uniqueAccountAddresses(candidates), state, bounds.mcSeqnoEnd, settings)
 	if err != nil {
 		return nil, err
 	}
 
-	res, ok := computeBalanceChanges(txs, wallets, actionTxHashes)
+	res, ok := computeBalanceChanges(txs, &jettons, actionTxHashes)
 	if !ok {
-		return nil, errTraceNotFound
+		return nil, errIncompleteBalanceTrace
 	}
 	return res, nil
 }
@@ -423,9 +502,9 @@ func fetchTraceBounds(ctx context.Context, conn *pgxpool.Conn, traceId models.Ha
 	var b traceBounds
 	err := conn.QueryRow(
 		ctx,
-		`SELECT mc_seqno_start, mc_seqno_end FROM traces WHERE trace_id = $1 AND mc_seqno_end <= `+rowdata.FinalizedMC+` ORDER BY mc_seqno_end DESC LIMIT 1`,
+		`SELECT mc_seqno_start, mc_seqno_end, tx_count FROM traces WHERE trace_id = $1 AND mc_seqno_end <= `+rowdata.FinalizedMC+` ORDER BY mc_seqno_end DESC LIMIT 1`,
 		traceId,
-	).Scan(&b.mcSeqnoStart, &b.mcSeqnoEnd)
+	).Scan(&b.mcSeqnoStart, &b.mcSeqnoEnd, &b.txCount)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return traceBounds{}, false, nil
@@ -438,6 +517,7 @@ func fetchTraceBounds(ctx context.Context, conn *pgxpool.Conn, traceId models.Ha
 func checkJettonWallets(
 	candidates []models.AccountAddress,
 	conn SQLQueryer,
+	minSeqno int32,
 	settings models.RequestSettings,
 ) (map[models.AccountAddress]walletInfo, error) {
 	res := make(map[models.AccountAddress]walletInfo, len(candidates))
@@ -445,27 +525,38 @@ func checkJettonWallets(
 		return res, nil
 	}
 
+	// Cold has an independent history writer and may be ahead even of the
+	// state primary. A ready snapshot with no matching wallets returns one
+	// NULL row; no rows means we cannot yet rule out a first credit.
 	const query = `
-		SELECT address, owner, jetton
-		FROM jetton_wallets
-		WHERE address = ANY($1::tonaddr[])`
+		SELECT J.address, J.owner, J.jetton
+		FROM _ton_state_watermark W
+		LEFT JOIN jetton_wallets J ON J.address = ANY($1::tonaddr[])
+		WHERE W.id = 1 AND W.value >= $2`
 	ctx, cancel := requestContext(settings)
 	defer cancel()
-	rows, err := conn.Query(ctx, query, candidates)
+	rows, err := conn.Query(ctx, query, candidates, minSeqno)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	ready := false
 	for rows.Next() {
-		var w walletInfo
-		if err := rows.Scan(&w.address, &w.owner, &w.jettonMaster); err != nil {
+		ready = true
+		var address, owner, master *models.AccountAddress
+		if err := rows.Scan(&address, &owner, &master); err != nil {
 			return nil, err
 		}
-		res[w.address] = w
+		if address != nil && owner != nil && master != nil {
+			res[*address] = walletInfo{address: *address, owner: *owner, jettonMaster: *master}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if !ready {
+		return nil, errIncompleteBalanceTrace
 	}
 	return res, nil
 }
@@ -477,19 +568,20 @@ func fetchTrace(
 	hot bool,
 	settings models.RequestSettings,
 ) (map[models.HashType]*ShortTransaction, error) {
+	// Only the incoming copy needs a body. Keep every message for TON debits
+	// and parent links, including messages of aborted transactions.
 	query := `SELECT Tx.hash, Tx.account, Tx.lt, Tx.total_fees, Tx.credit, Tx.credit_due_fees_collected, Tx.aborted,
-		M.msg_hash, M.source, M.destination, M.opcode, M.value, M.direction, M.fwd_fee, M.ihr_fee, M.bounced, M.body_hash, B.body
+		M.msg_hash, M.source, M.destination, M.opcode, M.value, M.direction, M.fwd_fee, M.ihr_fee, M.bounced, B.hash, B.body
 		FROM transactions Tx
 		LEFT JOIN messages M ON M.tx_hash = Tx.hash AND M.tx_lt = Tx.lt AND M.mc_seqno = Tx.mc_block_seqno
 			AND M.mc_seqno BETWEEN $2 AND $3` + rowdata.BodyJoin(hot) + `
+			AND M.direction = 'in' AND Tx.aborted IS NOT TRUE
+			AND ((M.bounced IS NOT TRUE AND M.opcode = ANY($4::int[]))
+				OR (M.bounced IS TRUE AND M.opcode = ANY($5::int[])))
 		WHERE Tx.trace_id = $1 AND Tx.mc_block_seqno BETWEEN $2 AND $3`
-	start := int32(0)
-	if bounds.mcSeqnoStart != nil && *bounds.mcSeqnoStart > 0 && *bounds.mcSeqnoStart <= bounds.mcSeqnoEnd {
-		start = int32(*bounds.mcSeqnoStart)
-	}
 	ctx, cancel := requestContext(settings)
 	defer cancel()
-	rows, err := conn.Query(ctx, query, traceId, start, bounds.mcSeqnoEnd)
+	rows, err := conn.Query(ctx, query, traceId, bounds.start(), bounds.mcSeqnoEnd, jettonOpcodes, bounceOpcodes)
 	if err != nil {
 		return nil, err
 	}
@@ -504,9 +596,6 @@ func fetchTrace(
 		if err := rows.Scan(&t.Hash, &t.Account, &t.Lt, &t.TotalFees, &t.Credit, &t.CreditDueFeesCollected, &t.Aborted,
 			&m.Hash, &m.Source, &m.Destination, &m.Opcode, &m.Value, &m.Direction, &m.FwdFee, &m.IhrFee, &m.Bounced, &m.BodyHash, &m.Body); err != nil {
 			return nil, err
-		}
-		if m.BodyHash != nil && *m.BodyHash == parse.EmptyCellHash {
-			m.Body = new(parse.EmptyCellBOC)
 		}
 		tx, ok := txs[t.Hash]
 		if !ok {

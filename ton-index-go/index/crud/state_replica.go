@@ -68,9 +68,15 @@ func (r *stateReplica) watermark() *stateWatermark {
 	return w
 }
 
+// A trace can be published between primary polls. Its last block is a lower
+// bound even when the replica has already caught up to the sampled watermark.
+func (w *stateWatermark) acceptsReplica(value int32, epoch string, minSeqno int32) bool {
+	return w != nil && epoch == w.epoch && value >= w.value && value >= minSeqno
+}
+
 // HAProxy can pick a different replica for each connection. Check the snapshot
 // that will serve the page against the latest sample, even after a pool wait.
-func (r *stateReplica) snapshot(ctx context.Context, opts pgx.TxOptions) pgx.Tx {
+func (r *stateReplica) snapshot(ctx context.Context, opts pgx.TxOptions, minSeqno int32) pgx.Tx {
 	if r.watermark() == nil {
 		return nil
 	}
@@ -85,8 +91,7 @@ func (r *stateReplica) snapshot(ctx context.Context, opts pgx.TxOptions) pgx.Tx 
 	err = tx.QueryRow(ctx, `SELECT w.value, w.writer_epoch::text
 		FROM _ton_state_watermark w JOIN ton_db_version v USING (id)
 		WHERE w.id=1 AND v.major=1 AND v.minor=4 AND v.role=$1`, r.role).Scan(&value, &epoch)
-	w := r.watermark()
-	if err != nil || w == nil || epoch != w.epoch || value < w.value {
+	if err != nil || !r.watermark().acceptsReplica(value, epoch, minSeqno) {
 		closeStateSnapshot(tx)
 		return nil
 	}

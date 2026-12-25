@@ -625,6 +625,9 @@ def exercise(role, db, dsn, state):
                 assert get(endpoint, trace_id=key(100))[endpoint] == []
             trace, = get("traces", trace_id=key(101))["traces"]
             assert trace["is_incomplete"] and trace["transactions_order"] == [key(103)]
+            # Even action 902, which retains its only transaction, needs the parent's debit.
+            for params in (dict(trace_id=key(101)), dict(action_id=key(902))):
+                assert get("balanceChanges", status=404, **params)["error"] == "trace is incomplete"
             check_rotated_initiator(get)
             check_comment(trace["transactions"][key(103)]["in_msg"])
             action, = get("actions", action_id=key(902), include_accounts=True, include_transactions=True)["actions"]

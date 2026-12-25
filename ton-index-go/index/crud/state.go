@@ -10,11 +10,15 @@ import (
 )
 
 func (db *DbClient) stateSnapshot(settings models.RequestSettings) (pgx.Tx, func(), error) {
+	return db.stateSnapshotWithReplicaFloor(settings, 0)
+}
+
+func (db *DbClient) stateSnapshotWithReplicaFloor(settings models.RequestSettings, minSeqno int32) (pgx.Tx, func(), error) {
 	ctx, cancel := requestContext(settings)
 	defer cancel()
 	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 	if db.stateReplica != nil {
-		if tx := db.stateReplica.snapshot(ctx, opts); tx != nil {
+		if tx := db.stateReplica.snapshot(ctx, opts, minSeqno); tx != nil {
 			return tx, func() { closeStateSnapshot(tx) }, nil
 		}
 	}
