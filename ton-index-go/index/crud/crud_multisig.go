@@ -1,7 +1,6 @@
 package crud
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"strings"
@@ -60,6 +59,9 @@ func buildMultisigQuery(multisig_req models.MultisigRequest, settings models.Req
 	return query, nil
 }
 
+const multisigOrderColumns = `address, multisig_address, order_seqno, threshold, sent_for_execution, approvals_mask,
+	approvals_num, expiration_date, order_boc, signers, last_transaction_lt, code_hash, data_hash`
+
 func buildMultisigOrderQuery(order_req models.MultisigOrderRequest, settings models.RequestSettings) (string, error) {
 	lim_req := order_req.GetLimitParams()
 
@@ -70,13 +72,7 @@ func buildMultisigOrderQuery(order_req models.MultisigOrderRequest, settings mod
 	}
 
 	if len(order_req.MultisigAddress) > 0 {
-		var multisigAddresses []string
-		for _, addr := range order_req.MultisigAddress {
-			multisigAddresses = append(multisigAddresses, fmt.Sprintf("'%s'", addr.FilterString()))
-		}
-
-		conditions = append(conditions, fmt.Sprintf("multisig_address IN (%s)",
-			strings.Join(multisigAddresses, ",")))
+		conditions = append(conditions, filterByArray("multisig_address", order_req.MultisigAddress))
 	}
 
 	var whereClause string
@@ -99,9 +95,7 @@ func buildMultisigOrderQuery(order_req models.MultisigOrderRequest, settings mod
 	}
 
 	query := fmt.Sprintf(`
-		SELECT address, multisig_address, order_seqno, threshold, sent_for_execution, approvals_mask,
-		       approvals_num, expiration_date, order_boc, signers, last_transaction_lt,
-		       code_hash, data_hash
+		SELECT `+multisigOrderColumns+`
 		FROM multisig_orders
 		%s
 		ORDER BY id %s %s`,
@@ -111,8 +105,8 @@ func buildMultisigOrderQuery(order_req models.MultisigOrderRequest, settings mod
 }
 
 func queryMultisigImpl(query string, conn SQLQueryer, settings models.RequestSettings) ([]models.Multisig, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-	defer cancel_ctx()
+	ctx, cancel := requestContext(settings)
+	defer cancel()
 
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
@@ -132,26 +126,52 @@ func queryMultisigImpl(query string, conn SQLQueryer, settings models.RequestSet
 	return multisigs, rows.Err()
 }
 
-func queryMultisigOrderImpl(query string, conn SQLQueryer, settings models.RequestSettings, args ...any) ([]models.MultisigOrder, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-	defer cancel_ctx()
+func forEachMultisigOrder(query string, conn SQLQueryer, settings models.RequestSettings, add func(*models.MultisigOrder), args ...any) error {
+	ctx, cancel := requestContext(settings)
+	defer cancel()
 
 	rows, err := conn.Query(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
 
-	orders := []models.MultisigOrder{}
 	for rows.Next() {
 		order, err := parse.ScanMultisigOrder(rows)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		orders = append(orders, *order)
+		add(order)
 	}
 
-	return orders, rows.Err()
+	return rows.Err()
+}
+
+func loadMultisigOrders(multisigs []models.Multisig, conn SQLQueryer, settings models.RequestSettings) error {
+	if len(multisigs) == 0 {
+		return nil
+	}
+	addresses := make([]string, len(multisigs))
+	byAddress := make(map[models.AccountAddress]*models.Multisig, len(multisigs))
+	for i := range multisigs {
+		wallet := &multisigs[i]
+		addresses[i] = string(wallet.Address)
+		byAddress[wallet.Address] = wallet
+	}
+
+	// Limit each wallet's index range independently. Append directly to the
+	// page so wallets with no matching orders retain ScanMultisig's empty list.
+	const query = `SELECT ` + multisigOrderColumns + `
+		FROM unnest($1::tonaddr[]) WITH ORDINALITY AS w(wallet, pos)
+		CROSS JOIN LATERAL (
+			SELECT * FROM multisig_orders WHERE multisig_address = w.wallet
+			ORDER BY id LIMIT 10000
+		) o
+		ORDER BY w.pos, o.id`
+	return forEachMultisigOrder(query, conn, settings, func(order *models.MultisigOrder) {
+		wallet := byAddress[order.MultisigAddress]
+		wallet.Orders = append(wallet.Orders, *order)
+	}, addresses)
 }
 
 func (db *DbClient) QueryMultisigs(
@@ -176,28 +196,12 @@ func (db *DbClient) QueryMultisigs(
 	}
 
 	if multisig_req.IncludeOrders == nil || *multisig_req.IncludeOrders {
-		// Fetch orders for each multisig
-		addresses := make([]models.AccountAddress, len(multisigs))
-		for i, multisig := range multisigs {
-			addresses[i] = multisig.Address
-		}
-		ordersQuery := fmt.Sprintf("SELECT " +
-			"address, multisig_address, order_seqno, threshold, sent_for_execution, approvals_mask, approvals_num, expiration_date, " +
-			"order_boc, signers, last_transaction_lt, code_hash, data_hash " +
-			"FROM multisig_orders m " +
-			"WHERE multisig_address = ANY($1::tonaddr[]) " +
-			"ORDER BY id")
-		orders, err := queryMultisigOrderImpl(ordersQuery, conn, settings, addresses)
-		if err != nil {
+		if err := loadMultisigOrders(multisigs, conn, settings); err != nil {
 			return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 		}
-		ordersByAddress := make(map[models.AccountAddress][]models.MultisigOrder)
-		for _, order := range orders {
-			ordersByAddress[order.MultisigAddress] = append(ordersByAddress[order.MultisigAddress], order)
-		}
-		for i := range multisigs {
-			multisigs[i].Orders = ordersByAddress[multisigs[i].Address]
-		}
+	}
+	if settings.NoAddressBook || len(multisigs) == 0 {
+		return multisigs, models.AddressBook{}, nil
 	}
 
 	// Collect addresses for address book
@@ -218,16 +222,13 @@ func (db *DbClient) QueryMultisigs(
 		}
 	}
 
-	book := models.AddressBook{}
-	if len(addr_set) > 0 && !settings.NoAddressBook {
-		addr_list := make([]models.AccountAddress, 0, len(addr_set))
-		for addr := range addr_set {
-			addr_list = append(addr_list, addr)
-		}
-		book, err = QueryAddressBookImpl(addr_list, conn, settings)
-		if err != nil {
-			return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
+	addr_list := make([]models.AccountAddress, 0, len(addr_set))
+	for addr := range addr_set {
+		addr_list = append(addr_list, addr)
+	}
+	book, err := QueryAddressBookImpl(addr_list, conn, settings)
+	if err != nil {
+		return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 
 	return multisigs, book, nil
@@ -248,7 +249,10 @@ func (db *DbClient) QueryMultisigOrders(
 	}
 	defer releaseConn()
 
-	orders, err := queryMultisigOrderImpl(query, conn, settings)
+	orders := []models.MultisigOrder{}
+	err = forEachMultisigOrder(query, conn, settings, func(order *models.MultisigOrder) {
+		orders = append(orders, *order)
+	})
 	if err != nil {
 		log.Println(query)
 		return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
@@ -267,18 +271,17 @@ func (db *DbClient) QueryMultisigOrders(
 		}
 	}
 
+	if settings.NoAddressBook || len(orders) == 0 {
+		return orders, models.AddressBook{}, nil
+	}
 	addr_set := collectMultisigOrderAddresses(orders)
-
-	book := models.AddressBook{}
-	if len(addr_set) > 0 && !settings.NoAddressBook {
-		addr_list := make([]models.AccountAddress, 0, len(addr_set))
-		for addr := range addr_set {
-			addr_list = append(addr_list, addr)
-		}
-		book, err = QueryAddressBookImpl(addr_list, conn, settings)
-		if err != nil {
-			return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
+	addr_list := make([]models.AccountAddress, 0, len(addr_set))
+	for addr := range addr_set {
+		addr_list = append(addr_list, addr)
+	}
+	book, err := QueryAddressBookImpl(addr_list, conn, settings)
+	if err != nil {
+		return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 
 	return orders, book, nil

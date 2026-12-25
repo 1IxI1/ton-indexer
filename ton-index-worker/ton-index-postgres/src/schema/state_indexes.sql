@@ -25,7 +25,7 @@ create unique index if not exists multisig_index_1 on multisig (id);
 create index if not exists multisig_index_2 on multisig using gin(signers);
 create index if not exists multisig_index_3 on multisig using gin(proposers);
 create unique index if not exists multisig_orders_index_1 on multisig_orders (id);
-create index if not exists multisig_orders_index_2 on multisig_orders (multisig_address);
+create index if not exists multisig_orders_address_id_idx on multisig_orders (multisig_address, id);
 create index if not exists multisig_orders_index_3 on multisig_orders using gin(signers);
 create index if not exists vesting_index_1 on vesting_whitelist (wallet_address);
 create index if not exists vesting_index_2 on vesting_contracts (vesting_sender_address, id);

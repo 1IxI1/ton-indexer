@@ -1,12 +1,6 @@
 package crud
 
-import (
-	"context"
-	"fmt"
-	"strings"
-
-	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
-)
+import "github.com/toncenter/ton-indexer/ton-index-go/index/models"
 
 func (db *DbClient) QueryVestingContracts(
 	req models.VestingContractsRequest,
@@ -21,18 +15,18 @@ func (db *DbClient) QueryVestingContracts(
 		return nil, nil, models.IndexError{Code: 422, Message: "only one of contract_address or wallet_address should be specified"}
 	}
 
+	query, addresses, err := buildVestingContractsQuery(req, settings)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	conn, releaseConn, err := db.stateSnapshot(settings)
 	if err != nil {
 		return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 	defer releaseConn()
 
-	query, err := buildVestingContractsQuery(req, settings)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	vestings, err := queryVestingContractsImpl(query, conn, settings)
+	vestings, err := queryVestingContractsImpl(query, addresses, conn, settings)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -50,11 +44,10 @@ func (db *DbClient) QueryVestingContracts(
 			if v.OwnerAddress != nil {
 				addr_list = append(addr_list, *v.OwnerAddress)
 			}
-			for _, addr := range v.Whitelist {
-				addr_list = append(addr_list, addr)
-			}
+			addr_list = append(addr_list, v.Whitelist...)
 		}
 
+		addr_list = uniqueAccountAddresses(addr_list)
 		if len(addr_list) > 0 {
 			book, err = QueryAddressBookImpl(addr_list, conn, settings)
 			if err != nil {
@@ -66,160 +59,62 @@ func (db *DbClient) QueryVestingContracts(
 	return vestings, book, nil
 }
 
-func buildVestingContractsQuery(req models.VestingContractsRequest, settings models.RequestSettings) (string, error) {
-	lim_req := req.GetLimitParams()
-	limit_query, err := limitQuery(lim_req, settings)
+func buildVestingContractsQuery(req models.VestingContractsRequest, settings models.RequestSettings) (string, []string, error) {
+	limit, err := limitQuery(req.GetLimitParams(), settings)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
-	clmn_query := `V.address, V.vesting_start_time, V.vesting_total_duration, V.unlock_period, V.cliff_duration,
-		V.vesting_sender_address, V.owner_address, V.vesting_total_amount`
-
-	from_query := `vesting_contracts V`
-	var filter_list []string
-	filter_query := ``
-	orderby_query := ` ORDER BY V.id ASC`
-
-	if len(req.ContractAddress) > 0 {
-		f_str := filterByArray("V.address", req.ContractAddress)
-		if len(f_str) > 0 {
-			filter_list = append(filter_list, f_str)
-		}
-	}
-
+	addresses := req.ContractAddress
+	filter := `address = ANY($1::tonaddr[])`
 	if len(req.WalletAddress) > 0 {
-		// Build filter conditions
-		wallet_conditions := []string{}
-
-		// Always check owner and sender addresses
-		wallet_owner_filter := filterByArray("V.owner_address", req.WalletAddress)
-		wallet_sender_filter := filterByArray("V.vesting_sender_address", req.WalletAddress)
-
-		if len(wallet_owner_filter) > 0 {
-			wallet_conditions = append(wallet_conditions, wallet_owner_filter)
-		}
-		if len(wallet_sender_filter) > 0 {
-			wallet_conditions = append(wallet_conditions, wallet_sender_filter)
-		}
-
-		// If check_whitelist is true, also search in whitelist using EXISTS
+		addresses = req.WalletAddress
+		filter = `owner_address = ANY($1::tonaddr[]) OR vesting_sender_address = ANY($1::tonaddr[])`
 		if req.CheckWhitelist != nil && *req.CheckWhitelist {
-			whitelist_filter := filterByArray("W.wallet_address", req.WalletAddress)
-			if len(whitelist_filter) > 0 {
-				whitelist_exists := fmt.Sprintf("EXISTS (SELECT 1 FROM vesting_whitelist W WHERE W.vesting_contract_address = V.address AND %s)", whitelist_filter)
-				wallet_conditions = append(wallet_conditions, whitelist_exists)
-			}
-		}
-
-		if len(wallet_conditions) > 0 {
-			wallet_filter := "(" + strings.Join(wallet_conditions, " OR ") + ")"
-			filter_list = append(filter_list, wallet_filter)
+			// Each branch can use its own wallet index. IN keeps a contract
+			// matching multiple roles or wallets in just one page position.
+			filter = `address IN (
+				SELECT address FROM vesting_contracts WHERE ` + filter + `
+				UNION ALL
+				SELECT vesting_contract_address FROM vesting_whitelist WHERE wallet_address = ANY($1::tonaddr[])
+			)`
 		}
 	}
 
-	if len(filter_list) > 0 {
-		filter_query = ` WHERE ` + strings.Join(filter_list, " AND ")
-	}
-
-	query := `SELECT ` + clmn_query
-	query += ` FROM ` + from_query
-	query += filter_query
-	query += orderby_query
-	query += limit_query
-
-	return query, nil
+	// Page live contracts before reading their full lists. The whitelist
+	// primary key supplies wallet order within each contract.
+	query := `SELECT v.address, v.vesting_start_time, v.vesting_total_duration, v.unlock_period, v.cliff_duration,
+			v.vesting_sender_address, v.owner_address, v.vesting_total_amount,
+			ARRAY(SELECT w.wallet_address FROM vesting_whitelist w
+				WHERE w.vesting_contract_address = v.address ORDER BY w.wallet_address)
+		FROM (SELECT * FROM vesting_contracts WHERE ` + filter + ` ORDER BY id` + limit + `) v
+		ORDER BY v.id`
+	return query, tonaddrArrayParam(addresses), nil
 }
 
-func queryVestingContractsImpl(query string, conn SQLQueryer, settings models.RequestSettings) ([]models.VestingInfo, error) {
+func queryVestingContractsImpl(query string, addresses []string, conn SQLQueryer, settings models.RequestSettings) ([]models.VestingInfo, error) {
+	ctx, cancel := requestContext(settings)
+	defer cancel()
+	rows, err := conn.Query(ctx, query, addresses)
+	if err != nil {
+		return nil, models.IndexError{Code: 500, Message: err.Error()}
+	}
+	defer rows.Close()
+
 	vestings := []models.VestingInfo{}
-	contractAddresses := []models.AccountAddress{}
-
-	{
-		ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-		defer cancel_ctx()
-		rows, err := conn.Query(ctx, query)
-		if err != nil {
+	for rows.Next() {
+		var v models.VestingInfo
+		if err := rows.Scan(&v.Address, &v.StartTime, &v.TotalDuration, &v.UnlockPeriod, &v.CliffDuration,
+			&v.SenderAddress, &v.OwnerAddress, &v.TotalAmount, &v.Whitelist); err != nil {
 			return nil, models.IndexError{Code: 500, Message: err.Error()}
 		}
-		defer rows.Close()
-
-		for rows.Next() {
-			vesting := models.VestingInfo{}
-
-			err = rows.Scan(
-				&vesting.Address,
-				&vesting.StartTime,
-				&vesting.TotalDuration,
-				&vesting.UnlockPeriod,
-				&vesting.CliffDuration,
-				&vesting.SenderAddress,
-				&vesting.OwnerAddress,
-				&vesting.TotalAmount,
-			)
-
-			if err != nil {
-				return nil, models.IndexError{Code: 500, Message: err.Error()}
-			}
-
-			vesting.Whitelist = []models.AccountAddress{}
-			vestings = append(vestings, vesting)
-
-			if vesting.Address != nil {
-				contractAddresses = append(contractAddresses, *vesting.Address)
-			}
+		if v.Whitelist == nil {
+			v.Whitelist = []models.AccountAddress{}
 		}
-		if rows.Err() != nil {
-			return nil, models.IndexError{Code: 500, Message: rows.Err().Error()}
-		}
+		vestings = append(vestings, v)
 	}
-
-	// Fetch whitelist addresses separately if we have contracts
-	if len(contractAddresses) > 0 {
-		whitelistMap := make(map[models.AccountAddress][]models.AccountAddress)
-
-		ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-		defer cancel_ctx()
-
-		whitelistQuery := fmt.Sprintf(`SELECT vesting_contract_address, wallet_address
-			FROM vesting_whitelist
-			WHERE vesting_contract_address IN (%s)
-			ORDER BY vesting_contract_address, wallet_address`,
-			strings.Join(func() []string {
-				quoted := make([]string, len(contractAddresses))
-				for i, addr := range contractAddresses {
-					quoted[i] = fmt.Sprintf("'%s'", addr)
-				}
-				return quoted
-			}(), ","))
-
-		rows, err := conn.Query(ctx, whitelistQuery)
-		if err != nil {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var contractAddr, walletAddr models.AccountAddress
-			if err := rows.Scan(&contractAddr, &walletAddr); err != nil {
-				return nil, models.IndexError{Code: 500, Message: err.Error()}
-			}
-			whitelistMap[contractAddr] = append(whitelistMap[contractAddr], walletAddr)
-		}
-
-		if rows.Err() != nil {
-			return nil, models.IndexError{Code: 500, Message: rows.Err().Error()}
-		}
-
-		// Assign whitelist addresses to vesting contracts
-		for i := range vestings {
-			if vestings[i].Address != nil {
-				if whitelist, exists := whitelistMap[*vestings[i].Address]; exists {
-					vestings[i].Whitelist = whitelist
-				}
-			}
-		}
+	if err := rows.Err(); err != nil {
+		return nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
-
 	return vestings, nil
 }

@@ -5,7 +5,7 @@ import json
 import os
 import time
 
-from history import ACCOUNT, BOC, api, block, database, key, state_fixture
+from history import ACCOUNT, BOC, BODY, EMPTY_BOC, api, block, database, key, state_fixture
 
 
 def addr(n):
@@ -77,6 +77,8 @@ def history_data(db, hot=False, archive=False):
     db.execute("INSERT INTO _ton_indexer_progress(id,finalized_mc_seqno) VALUES (1,101)")
     if hot:
         db.execute("CREATE TABLE messages_old PARTITION OF messages FOR VALUES FROM (100) TO (101)")
+    else:
+        db.execute("INSERT INTO message_contents VALUES (%s,%s)", (BODY, BOC))
     for lt, item, mc, bidder, opens in [(10, ITEM, 100, ACCOUNT, 'deploy'), (11, ITEM, 100, ACCOUNT, None),
                                          (12, ITEM, 100, SALE, None), (13, addr(7), 101, ACCOUNT, 'deploy'),
                                          (14, addr(7), 103, SALE, None)]:
@@ -255,6 +257,79 @@ def check_pagination(db, get):
     print("pagination OK", flush=True)
 
 
+def check_jetton_wallet_pages(db, get):
+    for wallet, owner, jetton, balance in [(77, 41, 40, 9), (74, 42, 40, 9), (75, 43, 40, 8),
+                                           (76, 42, 71, 7), (73, 72, 40, 2)]:
+        db.execute("""INSERT INTO jetton_wallets(source_mc_seqno,address,owner,jetton,balance,last_transaction_lt)
+            VALUES (104,%s,%s,%s,%s,104)""", (addr(wallet), addr(owner), addr(jetton), balance))
+
+    def page(**params):
+        result = get("jetton/wallets", jetton_address=addr(40), x_no_metadata=True, x_no_address_book=True, **params)
+        return [r["address"] for r in result["jetton_wallets"]]
+
+    assert page(limit=1, offset=1) == [addr(74)]
+    assert page(limit=2, offset=2) == [addr(75), addr(73)]
+    owners = [addr(n) for n in range(41, 71)] + [addr(41)]
+    for sort, expected in [(None, [77, 74, 75]), ("asc", [75, 77, 74]), ("desc", [77, 74, 75])]:
+        params = dict(owner_address=owners, sort=sort)
+        assert page(**params) == list(map(addr, expected))
+        for offset, wallet in enumerate(expected):
+            assert page(limit=1, offset=offset, **params) == [addr(wallet)]
+
+
+def check_vesting_pages(db, get):
+    for contract, owner, sender in [(84, 80, 81), (83, 80, 81), (82, 81, 80), (86, 81, 81)]:
+        db.execute("""INSERT INTO vesting_contracts(source_mc_seqno,address,owner_address,vesting_sender_address)
+            VALUES (104,%s,%s,%s)""", (addr(contract), addr(owner), addr(sender)))
+    db.execute("DELETE FROM vesting_contracts WHERE address=%s", (addr(83),))
+    for contract, wallet in [(84, 88), (84, 80), (86, 80)]:
+        db.execute("INSERT INTO vesting_whitelist VALUES (104,%s,%s)", (addr(contract), addr(wallet)))
+
+    contracts = list(map(addr, [89, 84, 83, 82, 86, 84]))
+    for offset, (contract, whitelist) in enumerate([(84, [80, 88]), (82, []), (86, [80])]):
+        page = get("vesting", contract_address=contracts, limit=1, offset=offset)
+        row, = page["vesting_contracts"]
+        assert row["address"] == addr(contract) and row["whitelist"] == list(map(addr, whitelist))
+        addresses = {row["address"], row["owner_address"], row["sender_address"], *row["whitelist"]}
+        assert set(page["address_book"]) == addresses
+    assert not get("vesting", contract_address=contracts, offset=3)["vesting_contracts"]
+    # One contract matches both the owner and two whitelist entries.
+    for check, expected in [(False, [84, 82]), (True, [84, 82, 86])]:
+        rows = get("vesting", wallet_address=[addr(80), addr(88)], check_whitelist=check)["vesting_contracts"]
+        assert [r["address"] for r in rows] == list(map(addr, expected))
+
+
+def check_multisig_pages(db, get):
+    for wallet in (90, 91, 92):
+        db.execute("""INSERT INTO multisig(source_mc_seqno,address,signers,proposers,last_transaction_lt)
+            VALUES (104,%s,ARRAY[%s::tonaddr],'{}',104)""", (addr(wallet), addr(93)))
+    for order, wallet in [(95, 91), (96, 90), (97, 91), (98, 92), (94, 90)]:
+        db.execute("""INSERT INTO multisig_orders(source_mc_seqno,address,multisig_address,signers,last_transaction_lt)
+            VALUES (104,%s,%s,ARRAY[%s::tonaddr],104)""", (addr(order), addr(wallet), addr(99)))
+    db.execute("DELETE FROM multisig_orders WHERE address=%s", (addr(98),))
+
+    page = get("multisig/wallets", wallet_address=addr(93))
+    wallets = page["multisigs"]
+    assert [w["address"] for w in wallets] == [addr(92), addr(91), addr(90)]
+    assert wallets[0]["orders"] == []
+    orders = [[o["address"] for o in w["orders"]] for w in wallets[1:]]
+    assert orders == [[addr(95), addr(97)], [addr(96), addr(94)]]
+    assert addr(99) in page["address_book"] and addr(98) not in page["address_book"]
+    short = get("multisig/wallets", wallet_address=addr(93), include_orders=False)
+    assert all(w["orders"] == [] for w in short["multisigs"])
+    assert set(short["address_book"]) == set(map(addr, [90, 91, 92, 93]))
+
+    # A full first list must not consume the next wallet's allowance.
+    db.execute("""INSERT INTO multisig_orders(source_mc_seqno,address,multisig_address,last_transaction_lt)
+        SELECT 104, ('0:' || lpad(to_hex(n),64,'0'))::tonaddr, %s, 104
+        FROM generate_series(20000,30000) n ORDER BY n""", (addr(92),))
+    full, other = get("multisig/wallets", wallet_address=addr(93), limit=2, x_no_address_book=True)["multisigs"]
+    assert len(full["orders"]) == 10000 and full["orders"][-1]["address"] == addr(29999)
+    assert other == wallets[1]
+    tail, = get("multisig/orders", multisig_address=addr(92), sort="asc", offset=10000)["orders"]
+    assert tail["address"] == addr(30000)
+
+
 def wait_for_balance(get, expected):
     for _ in range(100):
         balance = get("topAccountsByBalance")[0]["balance"]
@@ -279,6 +354,12 @@ def check_replica(db, pg, state_pg):
             want = "mine.ton" if on_replica else "a.ton"
             assert get("addressBook", address=ACCOUNT)[ACCOUNT]["domain"] == want
             assert get("jetton/transfers")["address_book"][ACCOUNT]["domain"] == want
+            page = get("transactions", hash=key(100))
+            assert page["address_book"][ACCOUNT]["domain"] == want
+            tx, = page["transactions"]
+            assert tx["account_state_after"]["balance"] == "123456789012345678901"
+            assert tx["in_msg"]["message_content"]["body"] == EMPTY_BOC
+            assert tx["in_msg"]["init_state"]["body"] == BOC
 
         check(False)
         db.execute("INSERT INTO candidate._ton_state_watermark TABLE _ton_state_watermark")
@@ -346,6 +427,12 @@ def check_multisig_read_errors(db, pg):
                 db.execute(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE")
                 failure = get(endpoint, status=500, **params)
                 assert "lock timeout" in failure["error"], failure
+                if table == "multisig_orders":
+                    assert not get("multisig/wallets", address=addr(10), offset=1)["multisigs"]
+                    wallet, = get("multisig/wallets", address=addr(10), include_orders=False)["multisigs"]
+                    assert wallet["orders"] == []
+                    failure = get("multisig/wallets", address=addr(10), status=500)
+                    assert "lock timeout" in failure["error"], failure
 
 
 def run(role, archive=False):
@@ -388,6 +475,9 @@ def run(role, archive=False):
                 check_dns_cursors(get)
                 check_dns_auction_end(state, get)
                 check_pagination(state, get)
+                check_jetton_wallet_pages(state, get)
+                check_vesting_pages(state, get)
+                check_multisig_pages(state, get)
         if role in ("standalone", "cold"):
             check_replica(state, pg, state_pg)
         print("hot + cold + state" if archive else role, "state OK", flush=True)
