@@ -45,9 +45,17 @@ func (db *DbClient) QueryValidatorEvents(
 	utimeReq models.UtimeParams,
 	settings models.RequestSettings,
 ) ([]models.ValidatorEvent, error) {
-	q := newEventQuery(`SELECT tx_hash, tx_lt, tx_now AS utime, event_type AS type, stake_holder_address,
-		validator_pubkey,
-		adnl_addr,
+	events, _, err := db.QueryValidatorEventsPage(req, utimeReq, settings)
+	return events, err
+}
+
+func (db *DbClient) QueryValidatorEventsPage(
+	req models.ValidatorEventsRequest,
+	utimeReq models.UtimeParams,
+	settings models.RequestSettings,
+) ([]models.ValidatorEvent, *string, error) {
+	q := newEventQuery(validatorEvents, `SELECT tx_hash, tx_lt, tx_now AS utime, mc_seqno,
+		event_type AS type, stake_holder_address, validator_pubkey, adnl_addr,
 		election_id, query_id::text, amount::text, reason FROM validator_events`)
 	if req.StakeHolderAddress != nil {
 		q.filter("stake_holder_address", string(*req.StakeHolderAddress))
@@ -62,8 +70,10 @@ func (db *DbClient) QueryValidatorEvents(
 		q.filter("event_type", *req.EventType)
 	}
 	settings.DefaultLimit = validatorsDefaultLimit
-	return queryEventPage(db, settings, utimeReq, req.GetLimitParams(), q,
-		func(e *models.ValidatorEvent) *uint64 { return &e.Utime })
+	return queryEventPage(db, settings, utimeReq, req.GetLimitParams(), req.Cursor, q,
+		func(e *models.ValidatorEvent) eventPosition {
+			return eventPosition{&e.Utime, e.TxLt, 0, e.TxHash, e.McSeqno}
+		})
 }
 
 func (db *DbClient) QueryValidatorElections(
@@ -259,6 +269,31 @@ func (db *DbClient) queryValidatorElectionParticipants(
 	return participants, nil
 }
 
+// With a holder filter the full participant primary key identifies at most one row.
+const cycleHolderJoin = `
+		JOIN validator_election_participants p
+		  ON p.election_id = vc.election_id AND p.validator_pubkey = m.validator_pubkey`
+
+// Use the same member predicates to select cycles before LIMIT and to load their details.
+func (f *validatorMemberFilter) appendCycleFilters(query string, args []any) (string, []any) {
+	if f == nil {
+		return query, args
+	}
+	if f.stakeHolderAddress != nil {
+		args = append(args, *f.stakeHolderAddress)
+		query += fmt.Sprintf(" AND p.stake_holder_address = $%d", len(args))
+	}
+	if f.adnlAddr != nil {
+		args = append(args, *f.adnlAddr)
+		query += fmt.Sprintf(" AND m.adnl_addr = $%d", len(args))
+	}
+	if f.validatorPubkey != nil {
+		args = append(args, *f.validatorPubkey)
+		query += fmt.Sprintf(" AND m.validator_pubkey = $%d", len(args))
+	}
+	return query, args
+}
+
 func (db *DbClient) QueryValidatorCycles(
 	req models.ValidatorCyclesRequest,
 	includeValidators bool,
@@ -280,61 +315,38 @@ func (db *DbClient) QueryValidatorCycles(
 		       stake_stats.min_stake::text, stake_stats.max_stake::text,
 		       validators_elected_for, elections_start_before, elections_end_before,
 		       stake_held_for, max_validators, max_main_validators, min_validators,
-		       validator_cycles.min_stake::text, validator_cycles.max_stake::text,
+		       vc.min_stake::text, vc.max_stake::text,
 		       min_total_stake::text, max_stake_factor
-		FROM validator_cycles
+		FROM validator_cycles vc
 		LEFT JOIN LATERAL (
 			SELECT
 				CASE WHEN count(*) = count(stake) THEN min(stake) END AS min_stake,
 				CASE WHEN count(*) = count(stake) THEN max(stake) END AS max_stake
 			FROM validator_cycle_members m
-			WHERE m.utime_since = validator_cycles.utime_since
+			WHERE m.utime_since = vc.utime_since
 		) stake_stats ON true
 		WHERE true
 	`
-	args := []interface{}{}
-	argIdx := 1
+	args := []any{}
 	if req.CycleStart != nil {
-		query += fmt.Sprintf(" AND utime_since = $%d", argIdx)
 		args = append(args, *req.CycleStart)
-		argIdx++
+		query += fmt.Sprintf(" AND utime_since = $%d", len(args))
 	}
 	if req.ElectionId != nil {
-		query += fmt.Sprintf(" AND election_id = $%d", argIdx)
 		args = append(args, *req.ElectionId)
-		argIdx++
+		query += fmt.Sprintf(" AND election_id = $%d", len(args))
 	}
-	if req.StakeHolderAddress != nil {
-		query += fmt.Sprintf(` AND EXISTS (
-			SELECT 1 FROM validator_election_participants p
-			JOIN validator_cycle_members m
-			  ON m.utime_since = validator_cycles.utime_since
-			 AND m.validator_pubkey = p.validator_pubkey
-			WHERE p.election_id = validator_cycles.election_id
-			  AND p.stake_holder_address = $%d
-		)`, argIdx)
-		args = append(args, string(*req.StakeHolderAddress))
-		argIdx++
+	matchFilter := validatorMemberFilterFromRequest(req.StakeHolderAddress, req.AdnlAddress, req.ValidatorPubkey)
+	if matchFilter != nil {
+		query += ` AND EXISTS (SELECT 1 FROM validator_cycle_members m`
+		if matchFilter.stakeHolderAddress != nil {
+			query += cycleHolderJoin
+		}
+		query += " WHERE m.utime_since = vc.utime_since"
+		query, args = matchFilter.appendCycleFilters(query, args)
+		query += ")"
 	}
-	if req.AdnlAddress != nil {
-		query += fmt.Sprintf(` AND EXISTS (
-			SELECT 1 FROM validator_cycle_members m
-			WHERE m.utime_since = validator_cycles.utime_since
-			  AND m.adnl_addr = $%d
-		)`, argIdx)
-		args = append(args, *req.AdnlAddress)
-		argIdx++
-	}
-	if req.ValidatorPubkey != nil {
-		query += fmt.Sprintf(` AND EXISTS (
-			SELECT 1 FROM validator_cycle_members m
-			WHERE m.utime_since = validator_cycles.utime_since
-			  AND m.validator_pubkey = $%d
-		)`, argIdx)
-		args = append(args, *req.ValidatorPubkey)
-		argIdx++
-	}
-	query, args, _, err = appendStakingUtimeFilters(query, args, argIdx, "utime_since", utimeReq)
+	query, args, _, err = appendStakingUtimeFilters(query, args, len(args)+1, "utime_since", utimeReq)
 	if err != nil {
 		return nil, err
 	}
@@ -401,90 +413,72 @@ func (db *DbClient) QueryValidatorCycles(
 	}
 	rows.Close()
 
-	if includeValidators {
-		matchFilter := validatorMemberFilterFromRequest(req.StakeHolderAddress, req.AdnlAddress, req.ValidatorPubkey)
-		for i := range cycles {
-			validators, err := db.queryValidatorCycleValidators(ctx, conn, cycles[i].CycleStart, matchFilter)
-			if err != nil {
-				return nil, err
-			}
-			complaintsByPubkey, err := db.queryValidatorCycleComplaints(ctx, conn, cycles[i].CycleStart)
-			if err != nil {
-				return nil, err
-			}
-			for j := range validators {
-				complaints := complaintsByPubkey[validators[j].ValidatorPubkey]
-				if complaints == nil {
-					complaints = []models.ValidatorComplaint{}
-				}
-				validators[j].Complaints = complaints
-			}
-			cycles[i].Validators = validators
+	if includeValidators && len(cycles) > 0 {
+		if err := db.loadValidatorCycleDetails(ctx, conn, cycles, matchFilter); err != nil {
+			return nil, err
 		}
 	}
 	return cycles, nil
 }
 
-func (db *DbClient) queryValidatorCycleValidators(
+type cycleValidatorKey struct {
+	cycleStart int64
+	pubkey     models.HexHash
+}
+
+func (db *DbClient) loadValidatorCycleDetails(
 	ctx context.Context,
 	conn *pgxpool.Conn,
-	utimeSince int64,
+	cycles []models.ValidatorCycle,
 	matchFilter *validatorMemberFilter,
-) ([]models.ValidatorCycleValidator, error) {
+) error {
+	starts := make([]int64, len(cycles))
+	byStart := make(map[int64]*models.ValidatorCycle, len(cycles))
+	for i := range cycles {
+		starts[i] = cycles[i].CycleStart
+		byStart[starts[i]] = &cycles[i]
+	}
+	complaints, err := db.queryValidatorCycleComplaints(ctx, conn, starts)
+	if err != nil {
+		return err
+	}
+
 	query := `
-		SELECT m.validator_index, m.validator_pubkey,
+		SELECT m.utime_since, m.validator_index, m.validator_pubkey,
 		       m.adnl_addr, m.weight::text,
 		       p.stake_holder_address::text, p.max_factor,
 		       m.stake::text AS stake
 		FROM validator_cycle_members m
-		JOIN validator_cycles vc ON vc.utime_since = m.utime_since
-		LEFT JOIN LATERAL (
-			SELECT stake_holder_address, max_factor
-			FROM validator_election_participants p
-			WHERE p.election_id = vc.election_id
-			  AND p.validator_pubkey = m.validator_pubkey
-	`
-	args := []interface{}{utimeSince}
-	argIdx := 2
+		JOIN validator_cycles vc ON vc.utime_since = m.utime_since`
 	if matchFilter != nil && matchFilter.stakeHolderAddress != nil {
-		query += fmt.Sprintf(" AND p.stake_holder_address = $%d", argIdx)
-		args = append(args, *matchFilter.stakeHolderAddress)
-		argIdx++
+		query += cycleHolderJoin
+	} else {
+		query += `
+			LEFT JOIN LATERAL (
+				SELECT stake_holder_address, max_factor
+				FROM validator_election_participants p
+				WHERE p.election_id = vc.election_id
+				  AND p.validator_pubkey = m.validator_pubkey
+				ORDER BY source_mc_seqno DESC
+				LIMIT 1
+			) p ON true`
 	}
-	query += `
-			ORDER BY source_mc_seqno DESC
-			LIMIT 1
-		) p ON true
-		WHERE m.utime_since = $1
-	`
-	if matchFilter != nil {
-		if matchFilter.stakeHolderAddress != nil {
-			query += " AND p.stake_holder_address IS NOT NULL"
-		}
-		if matchFilter.adnlAddr != nil {
-			query += fmt.Sprintf(" AND m.adnl_addr = $%d", argIdx)
-			args = append(args, *matchFilter.adnlAddr)
-			argIdx++
-		}
-		if matchFilter.validatorPubkey != nil {
-			query += fmt.Sprintf(" AND m.validator_pubkey = $%d", argIdx)
-			args = append(args, *matchFilter.validatorPubkey)
-			argIdx++
-		}
-	}
-	query += " ORDER BY m.validator_index"
+	query += " WHERE m.utime_since = ANY($1::bigint[])"
+	query, args := matchFilter.appendCycleFilters(query, []any{starts})
+	query += " ORDER BY m.utime_since, m.validator_index"
 	rows, err := conn.Query(ctx, query, args...)
 	if err != nil {
-		return nil, models.IndexError{Code: 500, Message: err.Error()}
+		return models.IndexError{Code: 500, Message: err.Error()}
 	}
 	defer rows.Close()
 
-	validators := []models.ValidatorCycleValidator{}
 	for rows.Next() {
+		var start int64
 		var validator models.ValidatorCycleValidator
 		var stakeHolderAddress sql.NullString
 		var stake sql.NullString
 		if err := rows.Scan(
+			&start,
 			&validator.ValidatorIndex,
 			&validator.ValidatorPubkey,
 			&validator.AdnlAddr,
@@ -493,7 +487,7 @@ func (db *DbClient) queryValidatorCycleValidators(
 			&validator.MaxFactor,
 			&stake,
 		); err != nil {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
+			return models.IndexError{Code: 500, Message: err.Error()}
 		}
 		if stakeHolderAddress.Valid {
 			addr := models.AccountAddress(stakeHolderAddress.String)
@@ -503,13 +497,17 @@ func (db *DbClient) queryValidatorCycleValidators(
 			value := stake.String
 			validator.Stake = &value
 		}
-		validator.Complaints = []models.ValidatorComplaint{}
-		validators = append(validators, validator)
+		validator.Complaints = complaints[cycleValidatorKey{start, validator.ValidatorPubkey}]
+		if validator.Complaints == nil {
+			validator.Complaints = []models.ValidatorComplaint{}
+		}
+		cycle := byStart[start]
+		cycle.Validators = append(cycle.Validators, validator)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, models.IndexError{Code: 500, Message: err.Error()}
+		return models.IndexError{Code: 500, Message: err.Error()}
 	}
-	return validators, nil
+	return nil
 }
 
 const validatorComplaintsQuery = `
@@ -534,29 +532,30 @@ const validatorComplaintsQuery = `
 func (db *DbClient) queryValidatorCycleComplaints(
 	ctx context.Context,
 	conn *pgxpool.Conn,
-	utimeSince int64,
-) (map[models.HexHash][]models.ValidatorComplaint, error) {
+	starts []int64,
+) (map[cycleValidatorKey][]models.ValidatorComplaint, error) {
 	rows, err := conn.Query(ctx, validatorComplaintsQuery+`
-		WHERE vc.utime_since = $1
-		ORDER BY c.created_at DESC, c.complaint_hash
-	`, utimeSince)
+		WHERE vc.utime_since = ANY($1::bigint[])
+		ORDER BY vc.utime_since, c.created_at DESC, c.complaint_hash
+	`, starts)
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 	defer rows.Close()
 
-	complaintsByPubkey := map[models.HexHash][]models.ValidatorComplaint{}
+	complaints := map[cycleValidatorKey][]models.ValidatorComplaint{}
 	for rows.Next() {
 		complaint, err := scanValidatorComplaint(rows)
 		if err != nil {
 			return nil, err
 		}
-		complaintsByPubkey[complaint.ValidatorPubkey] = append(complaintsByPubkey[complaint.ValidatorPubkey], complaint)
+		key := cycleValidatorKey{complaint.CycleStart, complaint.ValidatorPubkey}
+		complaints[key] = append(complaints[key], complaint)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
-	return complaintsByPubkey, nil
+	return complaints, nil
 }
 
 func (db *DbClient) QueryValidatorComplaints(

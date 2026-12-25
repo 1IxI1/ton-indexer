@@ -4,6 +4,8 @@ type NominatorPoolEvent struct {
 	TxHash                HashType       `json:"tx_hash"`
 	TxLt                  int64          `json:"tx_lt,string"`
 	Utime                 uint64         `json:"utime"`
+	EventIndex            int32          `json:"-"`
+	McSeqno               int32          `json:"-"`
 	PoolAddress           AccountAddress `json:"pool_address"`
 	NominatorAddress      AccountAddress `json:"nominator_address"`
 	Type                  string         `json:"type" enums:"reward,deposit,withdrawal,pending_deposit_activation,withdrawal_request"` // "reward", "deposit", "withdrawal", "pending_deposit_activation", "withdrawal_request"
@@ -22,6 +24,7 @@ type NominatorPoolEventsResponse struct {
 	StartUtime  *UtimeType           `json:"start_utime,omitempty"`
 	EndUtime    *UtimeType           `json:"end_utime,omitempty"`
 	Events      []NominatorPoolEvent `json:"events"`
+	NextCursor  *string              `json:"next_cursor,omitempty"`
 	AddressBook AddressBook          `json:"address_book"`
 } // @name NominatorPoolEventsResponse
 
@@ -58,6 +61,8 @@ type NominatorPoolsResponse struct {
 
 type NominatorReward struct {
 	Utime       uint64   `json:"utime"`
+	EventIndex  int32    `json:"-"`
+	McSeqno     int32    `json:"-"`
 	Reward      string   `json:"reward"`
 	StakeBefore string   `json:"stake_before"`
 	TxHash      HashType `json:"tx_hash"`
@@ -69,6 +74,7 @@ type NominatorRewardsResponse struct {
 	EndUtime    *UtimeType        `json:"end_utime,omitempty"`
 	TotalOnPage string            `json:"total_on_page"`
 	Rewards     []NominatorReward `json:"rewards"`
+	NextCursor  *string           `json:"next_cursor,omitempty"`
 	AddressBook AddressBook       `json:"address_book"`
 } // @name NominatorRewardsResponse
 
@@ -76,6 +82,7 @@ type NominatorPoolValidatorEvent struct {
 	TxHash               HashType       `json:"tx_hash"`
 	TxLt                 int64          `json:"tx_lt,string"`
 	Utime                uint64         `json:"utime"`
+	McSeqno              int32          `json:"-"`
 	PoolAddress          AccountAddress `json:"pool_address"`
 	ValidatorAddress     AccountAddress `json:"validator_address"`
 	Type                 string         `json:"type" enums:"reward,penalty,deposit,withdrawal"` // "reward", "penalty", "deposit", "withdrawal"
@@ -92,11 +99,13 @@ type NominatorPoolValidatorEventsResponse struct {
 	StartUtime  *UtimeType                    `json:"start_utime,omitempty"`
 	EndUtime    *UtimeType                    `json:"end_utime,omitempty"`
 	Events      []NominatorPoolValidatorEvent `json:"events"`
+	NextCursor  *string                       `json:"next_cursor,omitempty"`
 	AddressBook AddressBook                   `json:"address_book"`
 } // @name NominatorPoolValidatorEventsResponse
 
 type NominatorPoolValidatorReward struct {
 	Utime         uint64   `json:"utime"`
+	McSeqno       int32    `json:"-"`
 	Reward        string   `json:"reward"`
 	BalanceBefore string   `json:"balance_before"`
 	TxHash        HashType `json:"tx_hash"`
@@ -110,6 +119,7 @@ type NominatorPoolValidatorRewardsResponse struct {
 	EndUtime    *UtimeType                     `json:"end_utime,omitempty"`
 	TotalOnPage string                         `json:"total_on_page"`
 	Rewards     []NominatorPoolValidatorReward `json:"rewards"`
+	NextCursor  *string                        `json:"next_cursor,omitempty"`
 	AddressBook AddressBook                    `json:"address_book"`
 } // @name NominatorPoolValidatorRewardsResponse
 
@@ -120,6 +130,7 @@ type ValidatorEvent struct {
 	TxHash             HashType       `json:"tx_hash"`
 	TxLt               int64          `json:"tx_lt,string"`
 	Utime              uint64         `json:"utime"`
+	McSeqno            int32          `json:"-"`
 	Type               string         `json:"type" enums:"stake_accepted,stake_rejected,stake_recovered"` // "stake_accepted", "stake_rejected", "stake_recovered"
 	StakeHolderAddress AccountAddress `json:"stake_holder_address"`
 	ValidatorPubkey    *HexHash       `json:"validator_pubkey,omitempty"`
@@ -134,6 +145,7 @@ type ValidatorEventsResponse struct {
 	StartUtime  *UtimeType       `json:"start_utime,omitempty"`
 	EndUtime    *UtimeType       `json:"end_utime,omitempty"`
 	Events      []ValidatorEvent `json:"events"`
+	NextCursor  *string          `json:"next_cursor,omitempty"`
 	AddressBook AddressBook      `json:"address_book"`
 } // @name ValidatorEventsResponse
 

@@ -137,6 +137,69 @@ def check_staking(get, heights, **params):
         assert ACCOUNT in page["address_book"]
 
 
+def check_staking_cursors(db, get):
+    ts, lt = 2**31 + 500, 2**60 + 1
+    bounds = dict(start_utime=ts, end_utime=ts, limit=1)
+    nominator = dict(pool=POOL, nominator=ACCOUNT)
+    prefix = "staking/nominatorPools/"
+    for tx, tx_lt, index, kind, amount in [
+        (key(501), lt, 0, "reward", 11),
+        (key(501), lt, 1, "pending_deposit_activation", 12),
+        (key(500), lt - 1, 0, "reward", 10),
+    ]:
+        db.execute("""INSERT INTO nominator_pool_events(tx_hash,tx_lt,tx_now,mc_seqno,pool_address,nominator_address,
+            event_index,event_type,amount,balance_delta,pending_balance_delta,balance_before,balance_after,
+            pending_balance_before,pending_balance_after,withdraw_request_before,withdraw_request_after)
+            VALUES (%s,%s,%s,104,%s,%s,%s,%s,%s,%s,0,9,%s,0,0,false,false)""",
+                   (tx, tx_lt, ts, POOL, ACCOUNT, index, kind, amount, amount, amount + 9))
+
+    # Equal timestamps and LTs, including two rows distinguished only by the partition key.
+    # key(100) sorts before ZERO_HASH as text, but after it as a native tonhash.
+    for tx, height, pool, amount in [
+        (key(100), 103, POOL, 2),
+        (ZERO_HASH, 104, "0:" + "3" * 64, 1),
+        (key(100), 104, POOL, 3),
+    ]:
+        db.execute("""INSERT INTO nominator_pool_validator_events(tx_hash,tx_lt,tx_now,mc_seqno,pool_address,
+            validator_address,event_type,amount,balance_delta,balance_before,balance_after,validator_reward_share)
+            VALUES (%s,%s,%s,%s,%s,%s,'reward',%s,%s,9,%s,10)""",
+                   (tx, lt, ts, height, pool, ACCOUNT, amount, amount, amount + 9))
+        db.execute("""INSERT INTO validator_events(tx_hash,tx_lt,tx_now,mc_seqno,event_type,stake_holder_address,amount)
+            VALUES (%s,%s,%s,%s,'stake_accepted',%s,%s)""", (tx, lt, ts, height, ACCOUNT, amount))
+
+    for path, filters, amounts in [
+        (prefix + "nominatorEvents", nominator, [10, 11, 12]),
+        (prefix + "nominatorRewards", nominator, [10, 11]),
+        (prefix + "validatorEvents", dict(validator=ACCOUNT), [1, 2, 3]),
+        (prefix + "validatorRewards", dict(validator=ACCOUNT, pool=POOL), [2, 3]),
+        ("validators/events", dict(stake_holder_address=ACCOUNT), [1, 2, 3]),
+    ]:
+        rewards = path.endswith("Rewards")
+        field = "rewards" if rewards else "events"
+        for sort in ("desc", "asc"):
+            cursor = None
+            for amount in (amounts if sort == "asc" else reversed(amounts)):
+                page = get(path, **filters, **bounds, sort=sort, cursor=cursor)
+                row, = page[field]
+                assert row["reward" if rewards else "amount"] == str(amount), (path, sort, page)
+                assert "event_index" not in row and "mc_seqno" not in row
+                if rewards:
+                    assert page["total_on_page"] == str(amount)
+                elif amount in (11, 12):
+                    assert row["tx_hash"] == key(501) and row["tx_lt"] == str(lt)
+                    assert row["type"] == ("reward" if amount == 11 else "pending_deposit_activation")
+                cursor = page["next_cursor"]
+            end = get(path, **filters, **bounds, sort=sort, cursor=cursor)
+            assert end[field] == [] and "next_cursor" not in end
+            if rewards:
+                assert end["total_on_page"] == "0"
+        get(path, **filters, **bounds, cursor=cursor, sort="desc", status=422)
+        get(path, **filters, cursor="invalid", status=422)
+    token = get("validators/events", **bounds)["next_cursor"]
+    get("validators/events", cursor=token, offset=1, status=422)
+    get(prefix + "validatorEvents", validator=ACCOUNT, cursor=token, status=422)
+
+
 def check_validator_snapshots(db, get):
     pubkey, adnl = "00" + "AB" * 31, "00" + "CD" * 31
     election, start, maximum = 2**31 + 1, 2**31 + 2, 2**32 - 1
@@ -173,6 +236,36 @@ def check_validator_snapshots(db, get):
         assert row["validator_pubkey"] == pubkey and row["adnl_addr"] is None
         assert row["created_at"] == row["severity"] == row["suggested_fine_part"] == maximum
     get("validators/complaints", validator_pubkey="123", status=422)
+
+    # The newer cycle has the same key, but a different member owns the requested ADNL and stake.
+    later, other = start + 2, "EE" * 32
+    db.execute("""INSERT INTO validator_cycles VALUES
+               (%s,%s,%s,2,2,30,30,104,%s,2,3,4,5,6,7,8,9,10,%s)""",
+               (election + 2, later, maximum, maximum, maximum))
+    for index, pk, address, holder in [(1, pubkey, other, POOL), (0, other, adnl, ACCOUNT)]:
+        db.execute("INSERT INTO validator_cycle_members VALUES (%s,%s,%s,%s,15,15,104)",
+                   (later, index, pk, address))
+        db.execute("INSERT INTO validator_election_participants VALUES (%s,%s,15,1,%s,%s,104)",
+                   (election + 2, pk, holder, address))
+    db.execute("""INSERT INTO validator_complaints VALUES
+               (%s,%s,%s,NULL,%s,%s,1,%s,10,20,1,'[]',%s,-1,75.25,true,104)""",
+               (election + 2, key(502), other, BOC, later, ACCOUNT, adnl))
+    newer, older = get("validators/cycles", return_validators=True)["cycles"]
+    assert older == c and newer["cycle_start"] == later
+    assert [v["validator_pubkey"] for v in newer["validators"]] == [other, pubkey]
+    complaint, = newer["validators"][0]["complaints"]
+    assert (complaint["cycle_start"], complaint["complaint_hash"]) == (later, key(502))
+    assert newer["validators"][1]["complaints"] == []
+    assert get("validators/cycles", return_validators=True, sort="asc")["cycles"] == [older, newer]
+    for filters in (dict(adnl_address=adnl64), dict(stake_holder_address=ACCOUNT)):
+        for details in (False, True):
+            match, = get("validators/cycles", validator_pubkey=pubkey64, limit=1,
+                         return_validators=details, **filters)["cycles"]
+            assert match["cycle_start"] == start
+            if details:
+                assert match == c
+            else:
+                assert "validators" not in match
 
 
 def block(db, height, hot):
@@ -573,6 +666,7 @@ def exercise(role, db, dsn, state):
         get("staking/nominatorPools/nominatorEvents", pool=POOL, start_utime=5, end_utime=1, status=422)
         check_complete(get)
         if role == "standalone":
+            check_staking_cursors(db, get)
             check_validator_snapshots(db, get)
             check_action_filters(db, get)
             db.execute("UPDATE actions SET end_lt=101 WHERE action_id=%s", (key(902),))
@@ -648,6 +742,7 @@ def main():
         cold.execute("UPDATE _ton_indexer_progress SET finalized_mc_seqno=101")
         with api(archive, state_dsn, recent, extra_args=["-hotcold-router-utime-margin", "1"]) as get:
             check_staking(get, [104, 103], limit=2)
+            hot_cursor = get("validators/events", limit=2)["next_cursor"]
             check_staking(get, [104, 103], start_utime=2**31 + 103)
             check_staking(get, [101, 100], limit=5)
             check_staking(get, [101, 100], limit=3)  # Full hot page crosses the timestamp margin.
@@ -675,6 +770,8 @@ def main():
             for a in mixed["actions"]:
                 assert a["accounts"] == [ACCOUNT] and len(a["transactions_full"]) == 1
             track(cold, 104)
+            tail = get("validators/events", limit=3, cursor=hot_cursor)["events"]
+            assert [row["tx_lt"] for row in tail] == ["102", "101", "100"]
             check_staking(get, [104, 103, 102, 101, 100], limit=5)
             check_rotated_initiator(get)
             check_complete(get)

@@ -2290,6 +2290,8 @@ func GetNominatorPool(c *fiber.Ctx) error {
 // @param nominator query string false "Nominator address in any form"
 // @param start_utime query integer false "Query events with timestamp at or after given timestamp." minimum(0)
 // @param end_utime query integer false "Query events with timestamp at or before given timestamp." minimum(0)
+// @param sort query string false "Event order." Enums(asc, desc) default(desc)
+// @param cursor query string false "Continue after the last event using `next_cursor` from a full page. Keep the same filters and sort."
 // @param limit query int32 false "Limit number of queried rows." minimum(1) maximum(1000) default(100)
 // @produce json
 // @success 200 {object} models.NominatorPoolEventsResponse
@@ -2318,7 +2320,8 @@ func GetNominatorPoolNominatorEvents(c *fiber.Ctx) error {
 		nominatorAddr = &value
 	}
 
-	events, err := pool.GetNominatorPoolEvents(string(*req.Pool), nominatorAddr, utimeReq, req.Limit, requestSettings)
+	events, nextCursor, err := pool.GetNominatorPoolEventsPage(string(*req.Pool), nominatorAddr, utimeReq,
+		models.LimitParams{Limit: req.Limit, Sort: req.Sort}, req.Cursor, requestSettings)
 	if err != nil {
 		return err
 	}
@@ -2338,6 +2341,7 @@ func GetNominatorPoolNominatorEvents(c *fiber.Ctx) error {
 		StartUtime:  utimeReq.StartUtime,
 		EndUtime:    utimeReq.EndUtime,
 		Events:      events,
+		NextCursor:  nextCursor,
 		AddressBook: book,
 	})
 }
@@ -2389,6 +2393,8 @@ func GetNominatorPoolNominator(c *fiber.Ctx) error {
 // @param pool query string true "Pool address in any form"
 // @param start_utime query integer false "Query rewards with timestamp at or after given timestamp." minimum(0)
 // @param end_utime query integer false "Query rewards with timestamp at or before given timestamp." minimum(0)
+// @param sort query string false "Reward order." Enums(asc, desc) default(desc)
+// @param cursor query string false "Continue after the last reward using `next_cursor` from a full page. Keep the same filters and sort."
 // @param limit query int32 false "Limit number of queried rows." minimum(1) maximum(1000) default(100)
 // @produce json
 // @success 200 {object} models.NominatorRewardsResponse
@@ -2411,7 +2417,8 @@ func GetNominatorPoolNominatorRewards(c *fiber.Ctx) error {
 		return err
 	}
 
-	rewards, err := pool.GetNominatorRewards(string(*req.Nominator), string(*req.Pool), utimeReq, req.Limit, requestSettings)
+	rewards, err := pool.GetNominatorRewardsPage(string(*req.Nominator), string(*req.Pool), utimeReq,
+		models.LimitParams{Limit: req.Limit, Sort: req.Sort}, req.Cursor, requestSettings)
 	if err != nil {
 		return err
 	}
@@ -2434,6 +2441,8 @@ func GetNominatorPoolNominatorRewards(c *fiber.Ctx) error {
 // @param type query string false "Event type"
 // @param start_utime query integer false "Query events with timestamp at or after given timestamp." minimum(0)
 // @param end_utime query integer false "Query events with timestamp at or before given timestamp." minimum(0)
+// @param sort query string false "Event order." Enums(asc, desc) default(desc)
+// @param cursor query string false "Continue after the last event using `next_cursor` from a full page. Keep the same filters and sort."
 // @param limit query int32 false "Limit number of queried rows." minimum(1) maximum(1000) default(100)
 // @produce json
 // @success 200 {object} models.NominatorPoolValidatorEventsResponse
@@ -2467,7 +2476,8 @@ func GetNominatorPoolValidatorEvents(c *fiber.Ctx) error {
 		poolAddr = &value
 	}
 
-	events, err := pool.GetNominatorPoolValidatorEvents(validatorAddr, poolAddr, req.EventType, utimeReq, req.Limit, requestSettings)
+	events, nextCursor, err := pool.GetNominatorPoolValidatorEventsPage(validatorAddr, poolAddr, req.EventType, utimeReq,
+		models.LimitParams{Limit: req.Limit, Sort: req.Sort}, req.Cursor, requestSettings)
 	if err != nil {
 		return err
 	}
@@ -2490,6 +2500,7 @@ func GetNominatorPoolValidatorEvents(c *fiber.Ctx) error {
 		StartUtime:  utimeReq.StartUtime,
 		EndUtime:    utimeReq.EndUtime,
 		Events:      events,
+		NextCursor:  nextCursor,
 		AddressBook: book,
 	})
 }
@@ -2502,6 +2513,8 @@ func GetNominatorPoolValidatorEvents(c *fiber.Ctx) error {
 // @param pool query string true "Pool address in any form"
 // @param start_utime query integer false "Query rewards with timestamp at or after given timestamp." minimum(0)
 // @param end_utime query integer false "Query rewards with timestamp at or before given timestamp." minimum(0)
+// @param sort query string false "Reward order." Enums(asc, desc) default(desc)
+// @param cursor query string false "Continue after the last reward using `next_cursor` from a full page. Keep the same filters and sort."
 // @param limit query int32 false "Limit number of queried rows." minimum(1) maximum(1000) default(100)
 // @produce json
 // @success 200 {object} models.NominatorPoolValidatorRewardsResponse
@@ -2524,7 +2537,8 @@ func GetNominatorPoolValidatorRewards(c *fiber.Ctx) error {
 		return err
 	}
 
-	rewards, err := pool.GetNominatorPoolValidatorRewards(string(*req.Validator), string(*req.Pool), utimeReq, req.Limit, requestSettings)
+	rewards, err := pool.GetNominatorPoolValidatorRewardsPage(string(*req.Validator), string(*req.Pool), utimeReq,
+		models.LimitParams{Limit: req.Limit, Sort: req.Sort}, req.Cursor, requestSettings)
 	if err != nil {
 		return err
 	}
@@ -2545,8 +2559,7 @@ func validateValidatorAddressFilters(stakeHolderAddress *models.AccountAddress, 
 	return nil
 }
 
-// Embedding a full validator set runs two extra queries per row; past ~100 rows the request blows
-// through the query deadline and dies with a 500, so reject oversized limits up front instead.
+// Bound the size of embedded participant and validator sets, including complaint voter lists.
 const maxEmbeddedSetLimit = 100
 
 func validateEmbeddedSetLimit(includeSet bool, limit *int32, paramName string) error {
@@ -2591,6 +2604,9 @@ func normalizeValidatorHashFilter(field string, value *string) error {
 // @param type query string false "Event type" Enums(stake_accepted, stake_rejected, stake_recovered)
 // @param start_utime query integer false "Query events with timestamp at or after given timestamp." minimum(0)
 // @param end_utime query integer false "Query events with timestamp at or before given timestamp." minimum(0)
+// @param sort query string false "Event order." Enums(asc, desc) default(desc)
+// @param offset query int32 false "Skip this many events." minimum(0)
+// @param cursor query string false "Continue after the last event using `next_cursor` from a full page. Keep the same filters and sort and omit `offset`."
 // @param limit query int32 false "Limit number of queried rows." minimum(1) maximum(1000) default(10)
 // @produce json
 // @success 200 {object} models.ValidatorEventsResponse
@@ -2615,7 +2631,7 @@ func GetValidatorEvents(c *fiber.Ctx) error {
 		return err
 	}
 
-	events, err := pool.QueryValidatorEvents(req, utimeReq, requestSettings)
+	events, nextCursor, err := pool.QueryValidatorEventsPage(req, utimeReq, requestSettings)
 	if err != nil {
 		return err
 	}
@@ -2634,6 +2650,7 @@ func GetValidatorEvents(c *fiber.Ctx) error {
 		StartUtime:  utimeReq.StartUtime,
 		EndUtime:    utimeReq.EndUtime,
 		Events:      events,
+		NextCursor:  nextCursor,
 		AddressBook: book,
 	})
 }
@@ -2701,6 +2718,7 @@ func GetValidatorElections(c *fiber.Ctx) error {
 // GetValidatorCycles godoc
 // @summary Get validator cycles
 // @description Cycle `min_stake`/`max_stake` are selected validators' true stake bounds. `min_stake_limit`/`max_stake_limit` are config17 election limits. When validators are returned, each validator's `max_factor` is the participant's raw declared factor (65536 = 1.0); the effective factor used to derive `stake` is min(max_factor, cycle `max_stake_factor`).
+// @description A cycle matches only if one validator satisfies all supplied member filters, even when `return_validators` is false.
 // @tags validators
 // @id getValidatorCycles
 // @param cycle_start query integer false "Validator cycle start time"

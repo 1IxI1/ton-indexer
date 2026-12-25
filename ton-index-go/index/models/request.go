@@ -325,12 +325,16 @@ type NominatorPoolNominatorRequest struct {
 	Pool      *AccountAddress `query:"pool"`
 	Nominator *AccountAddress `query:"nominator"`
 	Limit     *int32          `query:"limit"`
+	Sort      *SortType       `query:"sort"`
+	Cursor    *string         `query:"cursor"`
 }
 
 type NominatorPoolEventsRequest struct {
 	Pool      *AccountAddress `query:"pool"`
 	Nominator *AccountAddress `query:"nominator"`
 	Limit     *int32          `query:"limit"`
+	Sort      *SortType       `query:"sort"`
+	Cursor    *string         `query:"cursor"`
 }
 
 type NominatorPoolValidatorEventsRequest struct {
@@ -338,12 +342,16 @@ type NominatorPoolValidatorEventsRequest struct {
 	Pool      *AccountAddress `query:"pool"`
 	EventType *string         `query:"type"`
 	Limit     *int32          `query:"limit"`
+	Sort      *SortType       `query:"sort"`
+	Cursor    *string         `query:"cursor"`
 }
 
 type NominatorPoolValidatorRewardsRequest struct {
 	Validator *AccountAddress `query:"validator"`
 	Pool      *AccountAddress `query:"pool"`
 	Limit     *int32          `query:"limit"`
+	Sort      *SortType       `query:"sort"`
+	Cursor    *string         `query:"cursor"`
 }
 
 type ValidatorEventsRequest struct {
@@ -351,6 +359,7 @@ type ValidatorEventsRequest struct {
 	AdnlAddress        *string         `query:"adnl_address"`
 	ValidatorPubkey    *string         `query:"validator_pubkey"`
 	EventType          *string         `query:"type"`
+	Cursor             *string         `query:"cursor"`
 	LimitParams
 }
 
