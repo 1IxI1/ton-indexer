@@ -18,6 +18,10 @@ import (
 
 // JettonTransfersReader shares the finalized snapshot/payload machinery with
 // transactions, but has a typed filter and discovers positions on the receiver.
+// Recognition uses the current owners in the state snapshot. Closing either
+// wallet removes its binding, so a later scan can exclude a previously observed
+// transfer as unrecognized_wallet and advance past it. Historical balances and
+// the sender's transfer request cannot prove the receiver's owner and master.
 type JettonTransfersReader struct {
 	Pool             *pgxpool.Pool
 	Network          domain.Network
@@ -175,79 +179,67 @@ func (r *JettonTransfersReader) Open(ctx context.Context, network domain.Network
 	return &jettonSession{transactionSession: s, reader: r}, nil
 }
 
+// Count inputs before filtering by opcode: a second input with a different
+// opcode also makes the receiver ambiguous. Number the bounded page before
+// joining senders, so the lookahead proves pagination without resolving a link.
+// The outgoing lookup must detect a second match even in an older partition.
+const jettonPage = `
+	with receivers as (
+		select P.*,row_number() over (order by P.lt,P.hash) as n
+		from blocks B
+		left join lateral (
+			select * from (
+				select T.lt,T.hash,T.descr='ord' and I.tx_hash is null as missing_in,
+					count(*) over (partition by T.lt,T.hash)>1 as ambiguous,
+					T.account,T.aborted,T.compute_skipped,T.compute_success,T.action_success,
+					I.opcode,I.msg_hash,I.source,I.destination,I.bounced,I.created_lt` + transactionInputs + `
+			) inputs
+			where opcode=395134233 or missing_in
+			order by lt,hash limit ($2::int + 1)
+		) P on true` + masterchainBlock + `
+	)
+	select R.lt,R.hash,R.missing_in,R.ambiguous,R.account,R.aborted,R.compute_skipped,R.compute_success,R.action_success,
+		R.source,R.destination,R.bounced,R.created_lt,
+		O.mc_seqno,O.tx_lt,O.tx_hash,O.source,O.destination,
+		S.hash,S.account,S.aborted,S.descr,SI.tx_hash,SI.opcode,
+		J.tx_hash,J.tx_aborted,coalesce(J.source::text,''),coalesce(J.destination::text,''),
+		coalesce(J.jetton_wallet_address::text,''),coalesce(J.jetton_master_address::text,'')
+	from receivers R
+	left join lateral (
+		select mc_seqno,tx_lt,tx_hash,source,destination from messages
+		where R.n<=$2 and R.msg_hash is not null
+			and msg_hash=R.msg_hash and direction='out' and mc_seqno<=$1
+		limit 2
+	) O on true
+	left join transactions S on S.mc_block_seqno=O.mc_seqno and S.lt=O.tx_lt and S.hash=O.tx_hash
+	left join messages SI on SI.mc_seqno=S.mc_block_seqno and SI.tx_lt=S.lt and SI.tx_hash=S.hash and SI.direction='in'
+	left join jetton_transfers J on J.mc_seqno=S.mc_block_seqno and J.tx_lt=S.lt and J.tx_hash=S.hash
+	order by R.lt,R.hash`
+
 func (s *jettonSession) Discover(parent context.Context, after domain.Cursor) (*JettonDiscovery, error) {
-	scan, err := s.transactionSession.Discover(parent, after)
-	if err != nil {
-		return nil, err
-	}
-	d := &JettonDiscovery{owner: s, scan: scan}
-	if scan.status != Ready || len(scan.candidates) == 0 {
-		return d, nil
-	}
-	ctx, cancel, err := s.callContext(parent)
-	if err != nil {
-		return nil, err
-	}
-	defer cancel()
-	hashes := make([]string, 0, len(scan.candidates))
-	positions := map[models.HashType]domain.Cursor{}
-	for _, c := range scan.candidates {
-		k := keyAt(c.Position)
-		hashes = append(hashes, string(k.Hash))
-		positions[k.Hash] = c.Position
-	}
-	// LEFT joins preserve absence at every link. LIMIT 2 detects an ambiguous
-	// outgoing identity without letting duplicate source rows explode a page.
-	rows, err := s.tx.Query(ctx, `select R.hash,R.lt,R.account,R.aborted,R.compute_skipped,R.compute_success,R.action_success,
- I.source,I.destination,I.bounced,I.created_lt,
- O.mc_seqno,O.tx_lt,O.tx_hash,O.source,O.destination,
- S.hash,S.account,S.aborted,S.descr,SI.tx_hash,SI.opcode,
- J.tx_hash,J.tx_aborted,coalesce(J.source::text,''),coalesce(J.destination::text,''),
- coalesce(J.jetton_wallet_address::text,''),coalesce(J.jetton_master_address::text,'')
- from transactions R
- join messages I on I.mc_seqno=R.mc_block_seqno and I.tx_lt=R.lt and I.tx_hash=R.hash and I.direction='in'
- left join lateral (select mc_seqno,tx_lt,tx_hash,source,destination from messages
-   where msg_hash=I.msg_hash and direction='out' and mc_seqno<=R.mc_block_seqno limit 2) O on true
- left join transactions S on S.mc_block_seqno=O.mc_seqno and S.lt=O.tx_lt and S.hash=O.tx_hash
- left join messages SI on SI.mc_seqno=S.mc_block_seqno and SI.tx_lt=S.lt and SI.tx_hash=S.hash and SI.direction='in'
- left join jetton_transfers J on J.mc_seqno=S.mc_block_seqno and J.tx_lt=S.lt and J.tx_hash=S.hash
- where R.mc_block_seqno=$1 and R.hash=any($2::tonhash[]) order by R.lt,R.hash`, scan.candidates[0].Position.MCSeqno, hashes)
-	if err != nil {
-		return nil, err
-	}
-	missing := map[int]*int64{}
-	for rows.Next() {
-		var h models.HashType
-		var lt int64
-		var rw models.AccountAddress
-		var aborted, skipped, success, action, bounced *bool
-		var src, dst, osrc, odst, sa *models.AccountAddress
-		var created, olt *int64
-		var omc *int32
-		var oh, sh, si, jh *models.HashType
-		var saborted, jaborted *bool
-		var op *int32
-		var senderKind *string
-		route := jettonRoute{status: Ready}
-		err = rows.Scan(&h, &lt, &rw, &aborted, &skipped, &success, &action, &src, &dst, &bounced, &created,
-			&omc, &olt, &oh, &osrc, &odst, &sh, &sa, &saborted, &senderKind, &si, &op, &jh, &jaborted,
-			&route.source, &route.destination, &route.sourceWallet, &route.master)
-		if err != nil {
-			rows.Close()
-			return nil, err
+	d := &JettonDiscovery{owner: s}
+	missing := map[int]int64{}
+	var ambiguous bool
+	var rw, source, destination, sourceWallet, master models.AccountAddress
+	var aborted, skipped, success, action, bounced *bool
+	var src, dst, osrc, odst, sa *models.AccountAddress
+	var created, olt *int64
+	var omc *int32
+	var oh, sh, si, jh *models.HashType
+	var saborted, jaborted *bool
+	var op *int32
+	var senderKind *string
+	fields := []any{&ambiguous, &rw, &aborted, &skipped, &success, &action, &src, &dst, &bounced, &created,
+		&omc, &olt, &oh, &osrc, &odst, &sh, &sa, &saborted, &senderKind, &si, &op, &jh, &jaborted,
+		&source, &destination, &sourceWallet, &master}
+	scan, err := s.scanPage(parent, after, jettonPage, fields, func(pos domain.Cursor) error {
+		if ambiguous {
+			return fmt.Errorf("%w: ambiguous jetton message link", strict.ErrSourceNotReady)
 		}
-		pos, ok := positions[h]
-		if !ok || pos.LT != uint64(lt) {
-			rows.Close()
-			return nil, fmt.Errorf("%w: invalid receiver position", strict.ErrSourceNotReady)
+		route := jettonRoute{
+			status: Ready, position: pos, receiver: keyAt(pos), receiverWallet: rw,
+			source: source, destination: destination, sourceWallet: sourceWallet, master: master,
 		}
-		if len(d.routes) > 0 && d.routes[len(d.routes)-1].receiver.Hash == h {
-			rows.Close()
-			return nil, fmt.Errorf("%w: ambiguous jetton message link", strict.ErrSourceNotReady)
-		}
-		route.position = pos
-		route.receiver = keyAt(pos)
-		route.receiverWallet = rw
 		route.routingComplete = jh != nil && route.source != "" && route.destination != "" && route.master != "" && route.sourceWallet != ""
 		if !route.routingComplete && src != nil {
 			route.sourceWallet = *src
@@ -262,7 +254,9 @@ func (s *jettonSession) Discover(parent context.Context, after domain.Cursor) (*
 			set(Excluded, "message_address_mismatch")
 		case oh == nil:
 			set(NotReady, "missing_sender_message")
-			missing[len(d.routes)] = created
+			if created != nil {
+				missing[len(d.routes)] = *created
+			}
 		case omc == nil || olt == nil:
 			set(NotReady, "missing_sender_position")
 		case *omc < s.bounds.MinAvailableMCSeqno:
@@ -288,15 +282,20 @@ func (s *jettonSession) Discover(parent context.Context, after domain.Cursor) (*
 			route.sender = strict.TransactionKey{MCSeqno: *omc, LT: *olt, Hash: *oh}
 		}
 		d.routes = append(d.routes, route)
-	}
-	err = rows.Err()
-	rows.Close()
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if len(d.routes) != len(scan.candidates) {
-		return nil, fmt.Errorf("%w: missing receiver context", strict.ErrSourceNotReady)
+	d.scan = scan
+	if scan.status != Ready || len(d.routes) == 0 {
+		return d, nil
 	}
+	ctx, cancel, err := s.callContext(parent)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
 	if len(missing) > 0 {
 		// The split's LT is a MAXIMUM over the cold side, not a lower bound on
 		// hot shard LTs. Using it here could falsely declare a delayed shard lost.
@@ -312,7 +311,7 @@ func (s *jettonSession) Discover(parent context.Context, after domain.Cursor) (*
 			return nil, err
 		}
 		for i, created := range missing {
-			if !unknown && floor != nil && created != nil && *created < *floor {
+			if !unknown && floor != nil && created < *floor {
 				d.routes[i].status = DataLoss
 				d.routes[i].reason = "sender_before_hot_lt_floor"
 			}

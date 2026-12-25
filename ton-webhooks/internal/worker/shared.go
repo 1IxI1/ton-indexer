@@ -15,6 +15,7 @@ import (
 type routed struct {
 	indices []int
 	matched map[domain.Cursor][]models.AccountAddress
+	through domain.Cursor
 }
 type readResult struct {
 	page   source.Page
@@ -31,8 +32,11 @@ func (w *Worker) readGroup(ctx context.Context, group []item, index *addressInde
 	defer cancel()
 	out := make(map[string]readResult, len(group))
 	active := slices.Clone(group)
+	// Each routed transaction produces exactly one event. Jetton routes
+	// can still be excluded during ownership checks in Materialize.
+	txCounts := make(map[string]int)
 	for pageNo := 0; pageNo < 64 && len(active) > 0 && ctx.Err() == nil; pageNo++ {
-		pages := w.readPageGroup(ctx, active, index, limits)
+		pages := w.readPageGroup(ctx, active, index, limits, txCounts)
 		next := make([]item, 0, len(active))
 		for _, i := range active {
 			id := i.guard.SubscriptionID
@@ -54,6 +58,9 @@ func (w *Worker) readGroup(ctx context.Context, group []item, index *addressInde
 			}
 			out[id] = r
 			through := r.page.ScannedThrough
+			if through.EventType == domain.Transactions {
+				txCounts[id] += len(r.page.Candidates)
+			}
 			if r.events.Full(i.snapshot.Config) || through.BlockComplete && through.MCSeqno >= r.head ||
 				!after(through, i.progress.Cursor()) || i.progress.Advance(i.guard, through) != nil {
 				continue
@@ -73,7 +80,7 @@ func (w *Worker) readGroup(ctx context.Context, group []item, index *addressInde
 // One discovery per common cursor/MC range. Heavy payloads are materialized once for
 // the union. Any failure closes this snapshot; the scheduler retries members
 // individually with fresh snapshots instead of reusing an exhausted session.
-func (w *Worker) readPageGroup(ctx context.Context, group []item, index *addressIndex, limits source.Limits) (out map[string]readResult) {
+func (w *Worker) readPageGroup(ctx context.Context, group []item, index *addressIndex, limits source.Limits, txCounts map[string]int) (out map[string]readResult) {
 	out = make(map[string]readResult, len(group))
 	// The scheduler groups only identical cursors.
 	start := group[0].progress.Cursor()
@@ -128,10 +135,17 @@ func (w *Worker) readPageGroup(ctx context.Context, group []item, index *address
 					continue
 				}
 				routes[id].indices = append(routes[id].indices, n)
-				routes[id].matched[c.Position] = []models.AccountAddress{c.Account}
 			}
 		}
 		index.RUnlock()
+		for id, r := range routes {
+			remaining := members[id].snapshot.Config.MaxEvents - txCounts[id]
+			r.indices, r.through = d.MatchPrefix(r.indices, remaining)
+			for _, n := range r.indices {
+				// Another subscription can still select a later match in the union.
+				r.matched[candidates[n].Position] = nil
+			}
+		}
 		materialize = func(indices []int) (source.Page, error) {
 			accounts := make([]models.AccountAddress, 0, len(indices))
 			for _, n := range indices {
@@ -220,6 +234,9 @@ func (w *Worker) readPageGroup(ctx context.Context, group []item, index *address
 				selected = append(selected, c)
 			}
 			p.Candidates = selected
+			if start.EventType == domain.Transactions && after(p.ScannedThrough, r.through) {
+				p.ScannedThrough = r.through
+			}
 			if after(i.progress.Cursor(), p.ScannedThrough) {
 				p.ScannedThrough = i.progress.Cursor()
 			}

@@ -98,6 +98,19 @@ func (d *Discovery) Candidates() []TransactionCandidate {
 	return r
 }
 
+// MatchPrefix bounds one subscription's ordered transaction matches before
+// the shared Select. Only an omitted match shortens the scanned range; when
+// all matches fit, even a filtered tail belongs to the validated page.
+func (d *Discovery) MatchPrefix(indices []int, remaining int) ([]int, domain.Cursor) {
+	if remaining <= 0 {
+		return nil, d.start
+	}
+	if len(indices) <= remaining {
+		return indices, d.through
+	}
+	return indices[:remaining], d.candidates[indices[remaining-1]].Position
+}
+
 // Select narrows materialization, never the range proved by discovery. Indices
 // refer to Candidates, preserving their original order and snapshot ownership.
 func (d *Discovery) Select(indices []int) *Discovery {

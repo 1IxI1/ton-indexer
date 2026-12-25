@@ -394,11 +394,22 @@ func TestJettonRequiredContext(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				f.deletePayload(t, table, id)
 				selection, err := d.Filter(filter)
 				if err != nil {
 					t.Fatal(err)
 				}
+				var beforeClose string
+				if table == "jetton_wallets" {
+					// The 1.4 state writer removes the current binding on closure.
+					before, err := s.Materialize(f.ctx, selection)
+					storeOK(t, err)
+					events := jettonEvents(before)
+					if len(events) != 1 {
+						t.Fatal("expected a transfer before wallet closure", before)
+					}
+					beforeClose = events[0].ID
+				}
+				f.deletePayload(t, table, id)
 				old, err := s.Materialize(f.ctx, selection)
 				_ = s.Close(f.ctx)
 				if err != nil {
@@ -409,7 +420,11 @@ func TestJettonRequiredContext(t *testing.T) {
 				}
 				p := readJetton(t, f, r, start, filter)
 				if table == "jetton_wallets" {
-					if p.Status != source.Ready || len(jettonEvents(p)) != 0 || !p.ScannedThrough.BlockComplete || p.ScannedThrough.MCSeqno != c.Receiver.MC {
+					if jettonEvents(old)[0].ID != beforeClose {
+						t.Fatal("wallet closure changed the transfer in a pinned snapshot", old)
+					}
+					if p.Status != source.Ready || len(jettonEvents(p)) != 0 || !p.ScannedThrough.BlockComplete || p.ScannedThrough.MCSeqno != c.Receiver.MC ||
+						len(p.Candidates) != 1 || p.Candidates[0].Reason != "unrecognized_wallet" {
 						t.Fatal("unrecognized wallet must be excluded", p)
 					}
 					return
@@ -616,7 +631,7 @@ func TestJettonPaginationAndAtomicPage(t *testing.T) {
 }
 
 func TestJettonLinkExclusions(t *testing.T) {
-	for _, kind := range []string{"tick_tock", "sender_source", "receiver_destination", "duplicate_outgoing"} {
+	for _, kind := range []string{"tick_tock", "sender_source", "receiver_destination", "duplicate_outgoing", "mixed_incoming"} {
 		t.Run(kind, func(t *testing.T) {
 			f, c, r, filter := fullJetton(t, "standalone")
 			start := jettonStart(c.Receiver.MC)
@@ -631,10 +646,13 @@ func TestJettonLinkExclusions(t *testing.T) {
 			case "duplicate_outgoing":
 				raw := jsonWith(t, c.Row["outgoing"], map[string]any{"tx_hash": base64.StdEncoding.EncodeToString(make([]byte, 32))})
 				f.exec(t, "insert into messages select * from json_populate_record(null::messages,$1::json)", string(raw))
+			case "mixed_incoming":
+				raw := jsonWith(t, c.Row["incoming"], map[string]any{"msg_hash": base64.StdEncoding.EncodeToString(make([]byte, 32)), "opcode": 1234})
+				f.exec(t, "insert into messages select * from json_populate_record(null::messages,$1::json)", string(raw))
 			}
 			s := openJetton(t, f, r, 100)
 			p, err := s.Read(f.ctx, start, filter)
-			if kind == "duplicate_outgoing" {
+			if kind == "duplicate_outgoing" || kind == "mixed_incoming" {
 				if err == nil || p.ScannedThrough != start || len(p.Candidates) != 0 {
 					t.Fatal(p, err)
 				}

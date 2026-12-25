@@ -150,10 +150,29 @@ func rollback(ctx context.Context, tx pgx.Tx) error {
 	return err
 }
 
-// Discover visits at most one MC block and reads only routing fields. An extra
-// row proves whether this page actually finishes the block. A missing block
-// never counts as an empty block. Sessions must not be used concurrently.
-func (s *transactionSession) Discover(parent context.Context, after domain.Cursor) (*Discovery, error) {
+// Keep the MC parameter explicit on both partitioned tables for pruning.
+// The outer masterchain block key selects at most one row.
+const transactionInputs = `
+	from transactions T
+	left join messages I on I.mc_seqno=$1 and I.tx_lt=T.lt and I.tx_hash=T.hash and I.direction='in'
+	where T.mc_block_seqno=$1 and T.mc_block_seqno=B.mc_block_seqno%s`
+
+const masterchainBlock = `
+	where B.workchain=-1 and B.shard=-9223372036854775808 and B.seqno=$1 and B.mc_block_seqno=$1`
+
+const transactionPage = `
+	select P.lt,P.hash,P.missing_in,P.account,P.opcode
+	from blocks B
+	left join lateral (
+		select T.lt,T.hash,T.descr='ord' and I.tx_hash is null as missing_in,T.account,I.opcode` + transactionInputs + `
+		order by T.lt,T.hash limit ($2::int + 1)
+	) P on true` + masterchainBlock + `
+	order by P.lt,P.hash`
+
+// scanPage validates the position and incoming message even on the lookahead
+// row. The stream-specific columns follow these three fields; visit only sees
+// the first limit positions. Sessions must not be used concurrently.
+func (s *transactionSession) scanPage(parent context.Context, after domain.Cursor, query string, fields []any, visit func(domain.Cursor) error) (*Discovery, error) {
 	if err := after.Validate(); err != nil {
 		return nil, err
 	}
@@ -184,73 +203,88 @@ func (s *transactionSession) Discover(parent context.Context, after domain.Curso
 		d.reason = "cursor_before_hot_boundary"
 		return d, nil
 	}
-	var exists bool
-	err = s.tx.QueryRow(ctx, `select exists(select 1 from blocks where workchain=-1 and shard=-9223372036854775808 and seqno=$1 and mc_block_seqno=$1)`, int32(block)).Scan(&exists)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		d.status = NotReady
-		d.reason = "missing_mc_block"
-		return d, nil
-	}
-	query := `select T.lt,T.hash,T.account,M.opcode,T.descr,M.tx_hash from transactions T
-	left join messages M on M.mc_seqno=T.mc_block_seqno and M.tx_lt=T.lt and M.tx_hash=T.hash and M.direction='in'
-	where T.mc_block_seqno=$1`
-	if s.eventType == domain.JettonTransfers {
-		query += ` and (M.opcode=395134233 or (M.tx_hash is null and T.descr='ord'))`
-	}
-	args := []any{int32(block)}
+	seek := ""
+	args := []any{int32(block), s.limit}
 	if !after.BlockComplete {
-		query += ` and (T.lt,T.hash)>($2,$3::tonhash)`
+		seek = ` and (T.lt,T.hash)>($3,$4::tonhash)`
 		args = append(args, int64(after.LT), after.Hash)
 	}
-	query += fmt.Sprintf(" order by T.lt,T.hash limit $%d", len(args)+1)
-	args = append(args, s.limit+1)
-	rows, err := s.tx.Query(ctx, query, args...)
+	rows, err := s.tx.Query(ctx, fmt.Sprintf(query, seek), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	var lt int64
+	var hash [32]byte
+	var missingIn bool
+	dest := append([]any{&lt, &hash, &missingIn}, fields...)
+	var exists bool
+	previous := after
+	n := 0
 	for rows.Next() {
-		var lt int64
-		var hash [32]byte
-		var account models.AccountAddress
-		var opcode *int32
-		var kind string
-		var incomingHash *models.HashType
-		if err = rows.Scan(&lt, &hash, &account, &opcode, &kind, &incomingHash); err != nil {
+		exists = true
+		// LT is NOT NULL. Only a block with no remaining candidates yields
+		// the null-extended row of the LEFT JOIN LATERAL.
+		if rows.RawValues()[0] == nil {
+			continue
+		}
+		if err = rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		if kind == "ord" && incomingHash == nil {
+		if missingIn {
 			return nil, fmt.Errorf("%w: missing incoming message", strict.ErrSourceNotReady)
 		}
 		if lt < 0 {
 			return nil, fmt.Errorf("%w: invalid transaction position", strict.ErrSourceNotReady)
 		}
-		c := TransactionCandidate{Account: account, Position: domain.Cursor{Network: s.network, EventType: s.eventType, MCSeqno: int32(block), LT: uint64(lt)}}
-		c.Position.Hash = hash
-		if opcode != nil {
-			op := uint32(*opcode)
-			c.Opcode = &op
-		}
-		if len(d.candidates) > 0 {
-			cmp, _ := domain.Compare(d.candidates[len(d.candidates)-1].Position, c.Position)
-			if cmp >= 0 {
-				return nil, fmt.Errorf("%w: duplicate transaction/input", strict.ErrSourceNotReady)
+		pos := domain.Cursor{Network: s.network, EventType: s.eventType, MCSeqno: int32(block), LT: uint64(lt), Hash: hash}
+		if cmp, _ := domain.Compare(previous, pos); cmp >= 0 {
+			if s.eventType == domain.JettonTransfers {
+				return nil, fmt.Errorf("%w: ambiguous jetton message link", strict.ErrSourceNotReady)
 			}
+			return nil, fmt.Errorf("%w: duplicate transaction/input", strict.ErrSourceNotReady)
 		}
-		d.candidates = append(d.candidates, c)
+		n++
+		if n > s.limit {
+			continue
+		}
+		if err = visit(pos); err != nil {
+			return nil, err
+		}
+		previous = pos
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(d.candidates) > s.limit {
-		d.candidates = d.candidates[:s.limit]
-		d.through = d.candidates[len(d.candidates)-1].Position
-	} else {
+	switch {
+	case !exists:
+		d.status, d.reason = NotReady, "missing_mc_block"
+	case n > s.limit:
+		d.through = previous
+	default:
 		d.through = domain.Cursor{Network: s.network, EventType: s.eventType, MCSeqno: int32(block), BlockComplete: true}
 	}
+	return d, nil
+}
+
+// Discover visits at most one MC block and reads only routing fields.
+func (s *transactionSession) Discover(parent context.Context, after domain.Cursor) (*Discovery, error) {
+	var account models.AccountAddress
+	var opcode *int32
+	var candidates []TransactionCandidate
+	d, err := s.scanPage(parent, after, transactionPage, []any{&account, &opcode}, func(pos domain.Cursor) error {
+		c := TransactionCandidate{Account: account, Position: pos}
+		if opcode != nil {
+			op := uint32(*opcode)
+			c.Opcode = &op
+		}
+		candidates = append(candidates, c)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	d.candidates = candidates
 	return d, nil
 }
 
@@ -286,24 +320,23 @@ func (s *transactionSession) Materialize(parent context.Context, d *Discovery, f
 	for _, op := range filter.Opcodes {
 		opcodes[op] = true
 	}
-	keys := []strict.TransactionKey{}
-	selected := []TransactionCandidate{}
+	var keys []strict.TransactionKey
+	var candidates []Candidate
 	for _, c := range d.candidates {
 		if !accounts[c.Account] || (len(opcodes) > 0 && (c.Opcode == nil || !opcodes[*c.Opcode])) {
 			continue
 		}
 		keys = append(keys, keyAt(c.Position))
-		selected = append(selected, c)
+		candidates = append(candidates, Candidate{Position: c.Position, Disposition: Ready})
 	}
 	txs, err := s.loadTransactions(ctx, keys)
 	if err != nil {
 		return sourceFailure(page, err)
 	}
-	var candidates []Candidate
-	for _, c := range selected {
-		t := txs[keyAt(c.Position).Hash]
-		event := &TransactionEvent{ID: "tx:" + string(s.network) + ":" + string(t.Hash), Type: "transaction", MCSeqno: t.McSeqno, MatchedAddresses: []models.AccountAddress{t.Account}, Transaction: t}
-		candidates = append(candidates, Candidate{Position: c.Position, Disposition: Ready, Transaction: t, Event: event})
+	for i, key := range keys {
+		t := txs[key.Hash]
+		candidates[i].Transaction = t
+		candidates[i].Event = &TransactionEvent{ID: "tx:" + string(s.network) + ":" + string(t.Hash), Type: "transaction", MCSeqno: t.McSeqno, MatchedAddresses: []models.AccountAddress{t.Account}, Transaction: t}
 	}
 	return s.finishPage(ctx, d, candidates)
 }
