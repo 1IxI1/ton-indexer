@@ -187,6 +187,10 @@ func transactionsQueryParts(req models.TransactionsRequest, sortOrder string) tx
 			filter_list = append(filter_list, filterByArray("T.account", v))
 		}
 	}
+	if v := req.ExcludeAccount; len(v) > 0 {
+		args = append(args, tonaddrArrayParam(v))
+		filter_list = append(filter_list, fmt.Sprintf("NOT (T.account = ANY($%d::tonaddr[]))", len(args)))
+	}
 	if v := req.Lt; v != nil {
 		filter_list = append(filter_list, fmt.Sprintf("T.lt = %d", *v))
 	}

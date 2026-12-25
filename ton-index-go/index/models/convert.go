@@ -424,18 +424,18 @@ func UtimeTypeConverter(value string) reflect.Value {
 }
 
 func OpcodeTypeConverter(value string) reflect.Value {
-	hasHexPrefix := strings.HasPrefix(value, "0x") || strings.HasPrefix(value, "0X")
-	if hasHexPrefix {
+	if strings.HasPrefix(value, "0x") || strings.HasPrefix(value, "0X") {
 		value = value[2:]
+	} else if !strings.ContainsAny(value, "abcdefABCDEF") {
+		// Only unambiguous legacy hex values can omit the prefix.
+		res, err := strconv.ParseInt(value, 10, 32)
+		if err != nil {
+			return reflect.Value{}
+		}
+		return reflect.ValueOf(OpcodeType(res))
 	}
 	if res, err := strconv.ParseUint(value, 16, 32); err == nil {
-		return reflect.ValueOf(OpcodeType(int32(uint32(res))))
-	}
-	if hasHexPrefix {
-		return reflect.Value{}
-	}
-	if res, err := strconv.ParseInt(value, 10, 32); err == nil {
-		return reflect.ValueOf(OpcodeType(res))
+		return reflect.ValueOf(OpcodeType(int32(res)))
 	}
 	return reflect.Value{}
 }

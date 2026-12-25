@@ -26,6 +26,8 @@ const (
 	maxMarkerBatchBOCSize   = 16 * 1024 * 1024
 )
 
+var errMarkerBOCTooLarge = fmt.Errorf("ton-marker BOC exceeds %d bytes", maxMarkerEncodedBOCSize)
+
 // check if library is loaded and initialized
 var isLibraryInitialized bool
 
@@ -56,7 +58,7 @@ func MarkerRequest(opcodesList []uint32, bocBase64List []string) ([]string, []st
 	totalBOCSize := 0
 	for _, boc := range bocBase64List {
 		if len(boc) > maxMarkerEncodedBOCSize {
-			return nil, nil, fmt.Errorf("ton-marker BOC exceeds %d bytes", maxMarkerEncodedBOCSize)
+			return nil, nil, errMarkerBOCTooLarge
 		}
 		if len(boc) > maxMarkerBatchBOCSize-totalBOCSize {
 			return nil, nil, fmt.Errorf("ton-marker batch BOCs exceed %d bytes", maxMarkerBatchBOCSize)
@@ -268,22 +270,28 @@ func collectSingleMessageRefs(msg *models.Message, refs *messagesRefs) {
 	}
 }
 
-func (refs *messagesRefs) inputs() ([]uint32, []string) {
+func (refs *messagesRefs) inputs() ([]uint32, []string, error) {
 	opcodes := make([]uint32, 0, len(refs.opcodeRefs))
 	for opcode := range refs.opcodeRefs {
 		opcodes = append(opcodes, opcode)
 	}
 
+	var sizeErr error
 	bodies := make([]string, 0, len(refs.bodyRefs))
 	for body := range refs.bodyRefs {
+		// A body that cannot fit in any request must not suppress the rest of the page.
+		if len(body) > maxMarkerEncodedBOCSize {
+			sizeErr = errMarkerBOCTooLarge
+			continue
+		}
 		bodies = append(bodies, body)
 	}
 
-	return opcodes, bodies
+	return opcodes, bodies, sizeErr
 }
 
 func markWithRefs(refs *messagesRefs) error {
-	opcodes, bodies := refs.inputs()
+	opcodes, bodies, sizeErr := refs.inputs()
 	for len(opcodes) > 0 || len(bodies) > 0 {
 		opCount := min(len(opcodes), maxMarkerOpcodeRequests)
 		bodyCount, size := 0, 0
@@ -299,7 +307,7 @@ func markWithRefs(refs *messagesRefs) error {
 		}
 		opcodes, bodies = opcodes[opCount:], bodies[bodyCount:]
 	}
-	return nil
+	return sizeErr
 }
 
 func markBatch(refs *messagesRefs, opcodes []uint32, bodies []string) error {

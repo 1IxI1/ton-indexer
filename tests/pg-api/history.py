@@ -356,6 +356,7 @@ def check_complete(get):
     block, = get("blocks", root_hash=key(103))["blocks"]
     assert block["seqno"] == 103 and block["validator_list_hash_short"] == -(2**31)
     assert get("transactions", hash=key(103))["transactions"][0]["mc_block_seqno"] == 103
+    assert not get("transactions", hash=key(103), exclude_account=ACCOUNT)["transactions"]
     assert get("transactionsByMasterchainBlock", seqno=102)["transactions"][0]["hash"] == key(102)
     assert get("masterchainBlockShardState", seqno=104)["blocks"][0]["seqno"] == 104
     page = get("transactions", sort="asc", limit=5)

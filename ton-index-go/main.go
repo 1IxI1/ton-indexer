@@ -274,14 +274,14 @@ func GetShardsDiff(c *fiber.Ctx) error {
 // @param	seqno query int32 false "Block block seqno. Must be sent with *workchain* and *shard*."
 // @param	mc_seqno query int32 false "Masterchain block seqno."
 // @param 	account	query []string false "List of account addresses to get transactions. Can be sent in hex, base64 or base64url form." collectionFormat(multi)
-// @param exclude_account query []string false "Exclude transactions on specified account addresses." collectionFormat(multi)
+// @param exclude_account query []string false "Exclude these accounts before pagination, even if also listed in *account*." collectionFormat(multi)
 // @param hash query string false "Transaction hash."
 // @param lt query int64 false "Transaction lt."
 // @param start_utime query int32 false "Query transactions with generation UTC timestamp **after** given timestamp." minimum(0)
 // @param end_utime query int32 false "Query transactions with generation UTC timestamp **before** given timestamp." minimum(0)
 // @param start_lt query int64 false "Query transactions with `lt >= start_lt`." minimum(0)
 // @param end_lt query int64 false "Query transactions with `lt <= end_lt`." minimum(0)
-// @param limit query int32 false "Limit number of queried rows. Use with *offset* to batch read." minimum(1) maximum(1000) default(10)
+// @param limit query int32 false "Maximum rows per page. If omitted, uses the server's `-default-limit` (100 by default). Set *limit* explicitly when paging with *offset*." minimum(1) maximum(1000)
 // @param offset query int32 false "Skip first N rows. Use with *limit* to batch read." minimum(0) default(0)
 // @param sort query string false "Sort transactions by lt." Enums(asc, desc) default(desc)
 // @router			/api/v3/transactions [get]
@@ -398,7 +398,7 @@ func GetAdjacentTransactions(c *fiber.Ctx) error {
 // @success		200	{object}	models.TransactionsResponse
 // @failure		400	{object}	models.RequestError
 // @param	seqno query int32 true "Masterchain block seqno."
-// @param limit query int32 false "Limit number of queried rows. Use with *offset* to batch read." minimum(1) maximum(1000) default(10)
+// @param limit query int32 false "Maximum rows per page. If omitted, uses the server's `-default-limit` (100 by default). Set *limit* explicitly when paging with *offset*." minimum(1) maximum(1000)
 // @param offset query int32 false "Skip first N rows. Use with *limit* to batch read." minimum(0) default(0)
 // @param sort query string false "Sort transactions by lt." Enums(asc, desc) default(desc)
 // @router			/api/v3/transactionsByMasterchainBlock [get]
@@ -432,8 +432,7 @@ func GetTransactionsByMasterchainBlock(c *fiber.Ctx) error {
 
 // @summary Get transactions by message
 //
-//	@description Get transactions whose inbound/outbound message has the specified hash. \
-//	This endpoint returns list of Transaction objectssince collisions of message hashes can occur.
+//	@description Get transactions whose inbound or outbound message matches the filters. Multiple transactions can share a message hash.
 //
 // @id api_v3_get_transactions_by_message
 // @tags blockchain
@@ -443,9 +442,9 @@ func GetTransactionsByMasterchainBlock(c *fiber.Ctx) error {
 // @failure		400	{object}	models.RequestError
 // @param msg_hash query string false "Message hash. Acceptable in hex, base64 and base64url forms."
 // @param body_hash query string false "Hash of message body."
-// @param opcode query string false "Opcode of message in hex or signed 32-bit decimal form."
+// @param opcode query string false "Signed 32-bit decimal or hex opcode. Digits alone are decimal: `20481` equals `0x00005001`. Use `0x` for hex; the prefix is optional for values containing A-F or a-f."
 // @param direction query string false "Direction of message." Enums(in, out)
-// @param limit query int32 false "Limit number of queried rows. Use with *offset* to batch read." minimum(1) maximum(1000) default(10)
+// @param limit query int32 false "Maximum rows per page. If omitted, uses the server's `-default-limit` (100 by default). Set *limit* explicitly when paging with *offset*." minimum(1) maximum(1000)
 // @param offset query int32 false "Skip first N rows. Use with *limit* to batch read." minimum(0) default(0)
 // // @param sort query string false "Sort transactions by lt." Enums(asc, desc) default(desc)
 // @router			/api/v3/transactionsByMessage [get]
@@ -491,7 +490,7 @@ func GetTransactionsByMessage(c *fiber.Ctx) error {
 // @param body_hash query string false "Hash of message body."
 // @param source query string false "The source account address. Can be sent in hex, base64 or base64url form. Use value `null` to get external messages."
 // @param destination query string false "The destination account address. Can be sent in hex, base64 or base64url form. Use value `null` to get log messages."
-// @param opcode query string false "Opcode of message in hex or signed 32-bit decimal form."
+// @param opcode query string false "Signed 32-bit decimal or hex opcode. Digits alone are decimal: `20481` equals `0x00005001`. Use `0x` for hex; the prefix is optional for values containing A-F or a-f."
 // @param start_utime query int32 false "Query messages with `created_at >= start_utime`." minimum(0)
 // @param end_utime query int32 false "Query messages with `created_at >= start_utime`." minimum(0)
 // @param start_lt query int64 false "Query messages with `created_lt >= start_lt`." minimum(0)

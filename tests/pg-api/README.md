@@ -89,6 +89,7 @@ From a [configured build](../../docs/runbooks/standard-deployment.md) run
 ```sh
 cmake --build build --target ton-index-go test-archive-history
 python3 tests/pg-api/history.py
+python3 tests/pg-api/transactions.py
 python3 tests/pg-api/state.py
 ```
 
@@ -101,6 +102,11 @@ after committing 102, then runs the tracker again without another block.
 It also checks grouped messages spanning two heights, empty cells, nullable
 states, large fees, hot partition removal, archive fallback at a different
 frontier, and rejection of incompatible database roles.
+
+`transactions.py` checks account exclusions, decimal and hex opcode filters,
+the first two pages at the stock and overridden `-default-limit`, and an
+explicit page size. It compares messages on single-block and multi-block
+pages and checks partition pruning with `EXPLAIN`.
 
 The four staking event and reward endpoints and `validators/events` apply
 the selected database's finalized height before pagination. The test checks

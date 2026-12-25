@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -47,6 +49,54 @@ func TestMarkMessagesAcrossBatches(t *testing.T) {
 	}
 	for i, msg := range msgs {
 		checkComment(t, msg.MessageContent.Decoded, i)
+	}
+}
+
+func TestMarkMessagesPageSize(t *testing.T) {
+	// Three messages per transaction, on one page of 750 or three pages of 250.
+	const page = 250 * 3
+	whole := make([]*models.Message, 3*page)
+	paged := make([]*models.Message, len(whole))
+	for i := range whole {
+		op := models.OpcodeType(i)
+		if i%page == 0 {
+			op = 0x5253564b
+		}
+		body := commentBody(i)
+		whole[i] = &models.Message{Opcode: &op, MessageContent: &models.MessageContent{Body: body}}
+		paged[i] = &models.Message{Opcode: &op, MessageContent: &models.MessageContent{Body: body}}
+	}
+	if err := MarkMessagesByPtr(whole); err != nil {
+		t.Fatal(err)
+	}
+	for part := range slices.Chunk(paged, page) {
+		if err := MarkMessagesByPtr(part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, msg := range whole {
+		checkComment(t, msg.MessageContent.Decoded, i)
+		if !reflect.DeepEqual(msg, paged[i]) {
+			t.Fatalf("different decoding at index %d", i)
+		}
+	}
+}
+
+func TestMarkMessagesIsolatesOversizedBody(t *testing.T) {
+	oversized := models.BytesType(strings.Repeat("!", maxMarkerEncodedBOCSize+1))
+	op := models.OpcodeType(0x5253564b)
+	msgs := []models.Message{
+		{MessageContent: &models.MessageContent{Body: commentBody(42)}},
+		{Opcode: &op, MessageContent: &models.MessageContent{Body: &oversized}},
+		{MessageContent: &models.MessageContent{Body: commentBody(42)}},
+	}
+	if err := MarkMessages(msgs); err != errMarkerBOCTooLarge {
+		t.Fatalf("expected a BOC size error, got %v", err)
+	}
+	checkComment(t, msgs[0].MessageContent.Decoded, 42)
+	checkComment(t, msgs[2].MessageContent.Decoded, 42)
+	if name := msgs[1].DecodedOpcode; name == nil || *name != "reserve_keys" || msgs[1].MessageContent.Decoded != nil {
+		t.Fatal("only the oversized body should have been skipped")
 	}
 }
 

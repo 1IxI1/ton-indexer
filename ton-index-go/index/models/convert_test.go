@@ -86,6 +86,31 @@ func TestOpcodeTypeConverterUsesSignedDatabaseRepresentation(t *testing.T) {
 		expectedJS string
 	}{
 		{
+			name:       "decimal digits",
+			input:      "20481",
+			expected:   20481,
+			expectedJS: "0x00005001",
+		},
+		{
+			name:       "equivalent prefixed hex",
+			input:      "0x00005001",
+			expected:   20481,
+			expectedJS: "0x00005001",
+		},
+		{
+			name:       "leading zeros are decimal",
+			input:      "00005001",
+			expected:   5001,
+			expectedJS: "0x00001389",
+		},
+		{
+			name:       "legacy unprefixed hex",
+			input:      "f14B54f3",
+			expected:   signedOpcode(0xf14b54f3),
+			expectedDB: true,
+			expectedJS: "0xf14b54f3",
+		},
+		{
 			name:       "positive hex",
 			input:      "0x7fffffff",
 			expected:   OpcodeType(2147483647),
@@ -146,7 +171,7 @@ func TestOpcodeTypeConverterUsesSignedDatabaseRepresentation(t *testing.T) {
 }
 
 func TestOpcodeTypeConverterRejectsOutOfRangeValues(t *testing.T) {
-	tests := []string{"0x100000000", "4294967296", "-2147483649", "not-an-opcode"}
+	tests := []string{"0x100000000", "2147483648", "4294967296", "-2147483649", "0x-1", "0X", "not-an-opcode"}
 
 	for _, input := range tests {
 		t.Run(input, func(t *testing.T) {
