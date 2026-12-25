@@ -14,10 +14,13 @@ import (
 	"github.com/toncenter/ton-indexer/ton-index-go/index/rowdata"
 )
 
-// blocksQueryParts holds the shared pieces of a blocks listing query
+var blocksSelect = "select " + parse.BlockColumns("blocks") + " from blocks"
+
+// blocksQueryParts holds the shared pieces of a blocks listing query.
 type blocksQueryParts struct {
 	filterList []string
 	orderBy    string
+	mcSeqno    *int32
 }
 
 func buildBlocksParts(req models.BlocksRequest, sortOrder string) blocksQueryParts {
@@ -40,8 +43,13 @@ func buildBlocksParts(req models.BlocksRequest, sortOrder string) blocksQueryPar
 	if v := req.FileHash; v != nil {
 		filter_list = append(filter_list, fmt.Sprintf("file_hash = '%s'", v.FilterString()))
 	}
-	if v := req.McSeqno; v != nil {
-		filter_list = append(filter_list, fmt.Sprintf("mc_block_seqno = %d", *v))
+	// A masterchain block's own seqno also identifies its history partition.
+	mcSeqno := req.McSeqno
+	if mcSeqno == nil && req.Workchain != nil && *req.Workchain == -1 {
+		mcSeqno = req.Seqno
+	}
+	if mcSeqno != nil {
+		filter_list = append(filter_list, fmt.Sprintf("mc_block_seqno = %d", *mcSeqno))
 	}
 	if v := utime_req.StartUtime; v != nil {
 		filter_list = append(filter_list, fmt.Sprintf("gen_utime >= %d", *v))
@@ -61,7 +69,7 @@ func buildBlocksParts(req models.BlocksRequest, sortOrder string) blocksQueryPar
 		orderBy = fmt.Sprintf(" order by gen_utime %s, -workchain %s, shard %s, seqno %s",
 			sortOrder, sortOrder, sortOrder, sortOrder)
 	}
-	return blocksQueryParts{filterList: filter_list, orderBy: orderBy}
+	return blocksQueryParts{filterList: filter_list, orderBy: orderBy, mcSeqno: mcSeqno}
 }
 
 func buildBlocksOffsetQuery(p blocksQueryParts, offset, limit int) string {
@@ -70,37 +78,36 @@ func buildBlocksOffsetQuery(p blocksQueryParts, offset, limit int) string {
 		filter_query = ` where ` + strings.Join(p.filterList, " and ")
 	}
 	limit_query := fmt.Sprintf(" limit %d offset %d", max(1, limit), max(0, offset))
-	return `select ` + parse.BlockColumns("blocks") + ` from blocks` + filter_query + p.orderBy + limit_query
+	return blocksSelect + filter_query + p.orderBy + limit_query
 }
 
-// query implementation functions
-func queryBlocksImpl(query string, conn *pgxpool.Conn, settings models.RequestSettings) ([]models.Block, error) {
-	// blocks
+func queryBlocksImpl(query string, conn SQLQueryer, settings models.RequestSettings, args ...any) ([]models.Block, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), settings.Timeout)
+	defer cancel()
+	rows, err := conn.Query(ctx, query, args...)
+	if err != nil {
+		return nil, models.IndexError{Code: 500, Message: err.Error()}
+	}
+	defer rows.Close()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("query timeout %v", settings.Timeout)
+	}
+
 	blks := []models.Block{}
-	{
-		ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-		defer cancel_ctx()
-		rows, err := conn.Query(ctx, query)
+	for rows.Next() {
+		// BlockColumns starts with workchain (NOT NULL). A NULL marks a
+		// shard_state reference without a matching block in the LEFT JOIN.
+		if rows.RawValues()[0] == nil {
+			return nil, models.IndexError{Code: 503, Message: "incomplete shard state: referenced block is missing"}
+		}
+		blk, err := parse.ScanBlock(rows)
 		if err != nil {
 			return nil, models.IndexError{Code: 500, Message: err.Error()}
 		}
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("query timeout %v", settings.Timeout)
-		default:
-		}
-		defer rows.Close()
-
-		for rows.Next() {
-			if blk, err := parse.ScanBlock(rows); err == nil {
-				blks = append(blks, *blk)
-			} else {
-				return nil, models.IndexError{Code: 500, Message: err.Error()}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
+		blks = append(blks, *blk)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 	return blks, nil
 }
@@ -112,7 +119,8 @@ func queryBlockExists(seqno int32, conn *pgxpool.Conn, settings models.RequestSe
 		select 1 from blocks
 		where workchain = -1
 		  and shard = -9223372036854775808
-		  and seqno = $1 and mc_block_seqno <= ` + rowdata.FinalizedMC + `
+		  and seqno = $1 and mc_block_seqno = $1
+		  and mc_block_seqno <= ` + rowdata.FinalizedMC + `
 	)`
 	var exists bool
 	if err := conn.QueryRow(ctx, query, seqno).Scan(&exists); err != nil {
@@ -121,7 +129,7 @@ func queryBlockExists(seqno int32, conn *pgxpool.Conn, settings models.RequestSe
 	return exists, nil
 }
 
-// Blocks route by gen_utime only; start_lt/end_lt stay plain block filters.
+// Block ranges route by gen_utime only; start_lt/end_lt stay plain block filters.
 func blocksRouteWindow(req models.BlocksRequest, sortOrder string) routeWindow {
 	utime_req := req.GetUtimeParams()
 	return routeWindow{
@@ -166,8 +174,32 @@ func queryBlocksRouted(
 	return res, err
 }
 
-// Exported methods
+var (
+	masterchainSelect      = blocksSelect + " where workchain = -1 and seqno = mc_block_seqno"
+	firstMasterchainQuery  = masterchainSelect + " and mc_block_seqno <= " + rowdata.FinalizedMC + " order by seqno asc limit 1"
+	lastMasterchainQuery   = masterchainSelect + " and mc_block_seqno = " + rowdata.FinalizedMC + " order by seqno desc limit 1"
+	masterchainBoundsQuery = "(" + firstMasterchainQuery + ") union all (" + lastMasterchainQuery + ") order by seqno"
+	errNoFinalizedBlock    = models.IndexError{Code: 404, Message: "no finalized masterchain block"}
+)
+
+func queryMasterchainBounds(conn SQLQueryer, settings models.RequestSettings) (*models.MasterchainInfo, error) {
+	blocks, err := queryBlocksImpl(masterchainBoundsQuery, conn, settings)
+	if err != nil {
+		return nil, err
+	}
+	// UNION ALL returns both endpoints even when they are the same block.
+	// A lone first block means the exact finalized height is missing.
+	if len(blocks) != 2 {
+		return nil, errNoFinalizedBlock
+	}
+	return &models.MasterchainInfo{First: &blocks[0], Last: &blocks[1]}, nil
+}
+
 func (db *DbClient) QueryMasterchainInfo(settings models.RequestSettings) (*models.MasterchainInfo, error) {
+	if db.HotPool == nil {
+		return queryMasterchainBounds(db.Pool, settings)
+	}
+
 	fc, release, err := db.historySnapshot(settings)
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
@@ -177,18 +209,14 @@ func (db *DbClient) QueryMasterchainInfo(settings models.RequestSettings) (*mode
 	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
 	defer cancel_ctx()
 
-	masterchain := "select " + parse.BlockColumns("blocks") + " from blocks where workchain = -1 and seqno = mc_block_seqno"
-	lastQuery := masterchain + " and mc_block_seqno = " + rowdata.FinalizedMC
-	firstQuery := masterchain + " and mc_block_seqno <= " + rowdata.FinalizedMC + " order by seqno asc limit 1"
-
-	// newest masterchain block lives on hot, oldest on cold (standalone: same pool)
+	// Hot and cold publish independent finalized heights.
 	hotConn, err := fc.hot()
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
-	last, err := parse.ScanBlock(hotConn.QueryRow(ctx, lastQuery))
+	last, err := parse.ScanBlock(hotConn.QueryRow(ctx, lastMasterchainQuery))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, models.IndexError{Code: 404, Message: "no finalized masterchain block"}
+		return nil, errNoFinalizedBlock
 	}
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
@@ -198,9 +226,9 @@ func (db *DbClient) QueryMasterchainInfo(settings models.RequestSettings) (*mode
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
-	first, err := parse.ScanBlock(coldConn.QueryRow(ctx, firstQuery))
+	first, err := parse.ScanBlock(coldConn.QueryRow(ctx, firstMasterchainQuery))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, models.IndexError{Code: 404, Message: "no finalized masterchain block"}
+		return nil, errNoFinalizedBlock
 	}
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
@@ -255,8 +283,8 @@ func (db *DbClient) QueryBlocks(
 	}
 
 	// A specific masterchain round lives wholly in one partition.
-	if req.McSeqno != nil {
-		conn, cerr := fc.connForSeqno(uint64(*req.McSeqno))
+	if parts.mcSeqno != nil {
+		conn, cerr := fc.connForSeqno(uint64(*parts.mcSeqno))
 		if cerr != nil {
 			return nil, models.IndexError{Code: 500, Message: cerr.Error()}
 		}
@@ -266,16 +294,18 @@ func (db *DbClient) QueryBlocks(
 	return queryBlocksRouted(fc, req, parts, effSort, offset, int(limit), fetch)
 }
 
+// An unchanged tip may precede the first retained round. Keep unmatched
+// references visible so a partial state cannot look like a complete one.
+var shardStateQuery = `select ` + parse.BlockColumns("B") + ` from shard_state as S left join blocks as B
+		on S.workchain = B.workchain and S.shard = B.shard and S.seqno = B.seqno
+		and B.mc_block_seqno <= $1
+		where S.mc_seqno = $1 and S.mc_seqno <= ` + rowdata.FinalizedMC + `
+		order by S.mc_seqno, S.workchain, S.shard, S.seqno`
+
 func (db *DbClient) QueryShards(
 	req models.ShardsRequest,
 	settings models.RequestSettings,
 ) ([]models.Block, error) {
-	query := fmt.Sprintf(`select %s from shard_state as S join blocks as B
-		on S.workchain = B.workchain and S.shard = B.shard and S.seqno = B.seqno
-		where S.mc_seqno = %d and S.mc_seqno <= `+rowdata.FinalizedMC+` and B.mc_block_seqno <= S.mc_seqno
-		order by S.mc_seqno, S.workchain, S.shard, S.seqno`, parse.BlockColumns("B"), req.Seqno)
-
-	// a masterchain round and its shards live wholly in one partition
 	fc, release, err := db.acquireFedForRequest(settings)
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
@@ -285,5 +315,5 @@ func (db *DbClient) QueryShards(
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
-	return queryBlocksImpl(query, conn, settings)
+	return queryBlocksImpl(shardStateQuery, conn, settings, req.Seqno)
 }
