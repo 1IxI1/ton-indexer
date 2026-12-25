@@ -26,8 +26,9 @@ def exercise(binary, migrate, env, psql, prefix, external, role):
     def sql(query):
         return subprocess.check_output(command + ["-c", query], env=db, text=True, timeout=10).strip()
 
-    def run(mode):
-        subprocess.run([binary, mode], env=db, check=True, timeout=30)
+    def run(mode, *span):
+        args = ["", *map(str, span)] if span else []
+        subprocess.run([binary, mode, *args], env=db, check=True, timeout=30)
 
     def reset():
         sql(f"""TRUNCATE {','.join(tables)}, commits;
@@ -66,6 +67,53 @@ def exercise(binary, migrate, env, psql, prefix, external, role):
     reset()
     run("read-error")
     check_empty()
+    run("commands")
+    check_empty()
+
+    def check_redeployed():
+        assert sql("SELECT value FROM _ton_state_watermark") == "103"
+        # Default API pagination and the id tie-breaker for equal balances.
+        assert sql("SELECT lower(right(address::text,1)) FROM jetton_wallets ORDER BY id LIMIT 1") == "a"
+        assert sql("""SELECT lower(right(address::text,1)),source_mc_seqno,last_transaction_lt,balance
+                      FROM jetton_wallets ORDER BY id""").splitlines() == [
+            "a|103|30|0", "b|102|20|102", "1|103|30|103", "2|103|30|103", "3|103|30|103", "4|103|30|103"]
+
+    for mode in ("wallets-single", "wallets"):
+        reset()
+        run(mode, 101, 102)
+        assert sql("SELECT value FROM _ton_state_watermark") == "102"
+        assert sql("""SELECT lower(right(a.account::text,1)),a.account_status,w.balance
+                      FROM latest_account_states a LEFT JOIN jetton_wallets w ON w.address=a.account
+                      ORDER BY a.account""").splitlines() == [
+            "2|frozen|", "3|uninit|", "4|active|", "a|active|101", "b|active|102"]
+        assert sql("SELECT count(*) FROM jetton_wallets") == "2"
+        run("wallets", 103, 103)
+        check_redeployed()
+    reset()
+    run("wallets", 101, 103)
+    check_redeployed()
+    reset()
+    run("wallets", 101, 101)
+    run("wallets", 102, 103)  # close and reopen a previously committed row in one range
+    check_redeployed()
+
+    reset()
+    sql("""INSERT INTO jetton_wallets(address,source_mc_seqno,last_transaction_lt,balance)
+           VALUES (('0:' || repeat('1',64))::tonaddr,100,40,777)""")
+    run("wallets", 101, 102)
+    assert sql("SELECT last_transaction_lt,balance FROM jetton_wallets WHERE address::text LIKE '0:111%'") == "40|777"
+
+    reset()
+    run("markets-first", 101, 102)
+    sellers = """SELECT right(address::text,1),source_mc_seqno FROM nft_items
+                 WHERE real_owner IN (('0:' || repeat('a',64))::tonaddr,('0:' || repeat('b',64))::tonaddr)
+                 ORDER BY address"""
+    assert sql(sellers) == "1|102\n2|102"
+    run("markets-first", 103, 104)
+    assert not sql(sellers)
+    assert sql("SELECT mc,owners FROM commits ORDER BY mc").splitlines() == [
+        "101|", "102|abc", "103|dec", "104|dec"]
+    assert sql("SELECT source_mc_seqno FROM nft_items ORDER BY address") == "103\n103\n102"
 
     expected = None
     modes = ["single", "batch", "random", "stream"]

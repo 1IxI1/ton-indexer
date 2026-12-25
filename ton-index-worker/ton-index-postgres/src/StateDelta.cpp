@@ -8,17 +8,36 @@
 #include "td/utils/HashSet.h"
 
 #include <algorithm>
+#include <array>
+#include <type_traits>
 #include <unordered_map>
 
 namespace state {
 namespace {
 using namespace td::actor;
 using Address = block::StdAddress;
+using Interface = schema::BlockchainInterfaceV2;
+constexpr auto interface_count = std::variant_size_v<Interface>;
+
+// The mask lives only in this connection's change set. Use the same variant
+// indices when folding detections and when generating the per-table filters.
+static_assert(interface_count < 31);
+template <typename T, std::size_t I = 0>
+constexpr std::uint32_t bit() {
+  if constexpr (std::is_same_v<T, std::variant_alternative_t<I, Interface>>) {
+    return 1u << I;
+  } else {
+    return bit<T, I + 1>();
+  }
+}
+constexpr auto dns_entry_bit = 1u << interface_count;
 
 struct Change {
-  std::uint32_t seqno;
+  std::uint32_t seqno = 0;
+  std::uint32_t first_change = 0;
+  std::array<std::uint32_t, interface_count> first_seen{};
   const schema::AccountState* account;
-  const std::vector<schema::BlockchainInterfaceV2>* interfaces;
+  const std::vector<Interface>* interfaces;
   bool clear_dns = false;
   const schema::DnsWalletWrite* writer = nullptr;
   std::uint32_t writer_seqno = 0;
@@ -64,6 +83,7 @@ void fold(Delta& delta) {
         throw std::runtime_error("Missing interface detection at MC " + std::to_string(seqno));
       }
       auto& change = changes[address];
+      if (!change.first_change) change.first_change = seqno;
       change.seqno = seqno;
       change.account = account;
       change.interfaces = &found->second;
@@ -77,13 +97,27 @@ void fold(Delta& delta) {
         if (code.configs.empty() || code.configs.back() != config) code.configs.push_back(config);
       }
       bool dns = false;
-      for (const auto& iface : *change.interfaces) {
-        // An optional DNS getter can fail without changing the wallet writer.
-        if (const auto* item = std::get_if<schema::NFTItemDataV2>(&iface)) {
-          dns |= NftItemDetectorR::is_dns_collection(item->collection_address);
+      // Only a final active state can supply interfaces. Both an unknown
+      // probe and a confirmed closure end the previous known token value;
+      // the account itself remains visible unless it is nonexist.
+      decltype(change.first_seen) seen{};
+      if (account->account_status == "active" && !change.interfaces->empty()) {
+        const auto probe = parsed->token_detection_.find(address);
+        for (const auto& iface : *change.interfaces) {
+          if (probe != parsed->token_detection_.end()) {
+            if (std::holds_alternative<schema::JettonWalletDataV2>(iface) && probe->second.jetton_wallet != true) continue;
+            if (std::holds_alternative<schema::NFTItemDataV2>(iface) && probe->second.nft_item != true) continue;
+          }
+          const auto prior = change.first_seen[iface.index()];
+          seen[iface.index()] = prior ? prior : seqno;
+          // An optional DNS getter can fail without changing the wallet writer.
+          if (const auto* item = std::get_if<schema::NFTItemDataV2>(&iface)) {
+            dns |= NftItemDetectorR::is_dns_collection(item->collection_address);
+          }
         }
       }
-      if (!dns || destroyed.contains(address) || account->account_status == "nonexist") {
+      change.first_seen = seen;
+      if (!dns || destroyed.contains(address)) {
         change.clear_dns = true;
         change.writer = nullptr;
       }
@@ -95,7 +129,7 @@ void fold(Delta& delta) {
       if (!states.contains(address)) throw std::runtime_error("DNS write without account state");
       auto& change = changes.at(address);
       auto reset = destroyed.find(address);
-      if (change.account->account_status == "nonexist" ||
+      if (change.account->account_status != "active" ||
           (reset != destroyed.end() && write->transaction_lt <= reset->second)) continue;
       if (!change.writer || change.writer->transaction_lt < write->transaction_lt) {
         change.writer = write;
@@ -195,25 +229,64 @@ Task<AccountRows> prepare_part(std::shared_ptr<const Delta> delta, std::size_t p
 
 struct VersionedTable {
   const char* name;
+  std::uint32_t mask;
+  bool paged = false;
   const char* key = "address";
+  const char* target = nullptr;
 };
 
 constexpr VersionedTable versioned_tables[] = {
-    {"latest_account_states", "account"}, {"jetton_masters"}, {"jetton_wallets"}, {"nft_collections"},
-    {"nft_items"}, {"getgems_nft_sales"}, {"getgems_nft_auctions"}, {"multisig"}, {"multisig_orders"},
-    {"vesting_contracts"}, {"telemint_nft_items"}, {"dex_pools"}, {"nominator_pools"},
-    {"dns_entries", "nft_item_address"}, {"vesting_whitelist", "vesting_contract_address"}};
+    {"jetton_masters", bit<schema::JettonMasterDataV2>(), true},
+    {"jetton_wallets", bit<schema::JettonWalletDataV2>(), true},
+    {"nft_collections", bit<schema::NFTCollectionDataV2>(), true},
+    {"nft_items", bit<schema::NFTItemDataV2>(), true},
+    {"getgems_nft_sales", bit<schema::GetGemsNftFixPriceSaleData>() | bit<schema::GetGemsNftFixPriceSaleV4Data>(),
+     false, "address", "nft_address"},
+    {"getgems_nft_auctions", bit<schema::GetGemsNftAuctionData>(), false, "address", "nft_addr"},
+    {"multisig", bit<schema::MultisigContractData>(), true},
+    {"multisig_orders", bit<schema::MultisigOrderData>(), true},
+    {"vesting_contracts", bit<schema::VestingData>(), true},
+    {"telemint_nft_items", bit<schema::TelemintData>()},
+    {"dex_pools", bit<schema::DedustPoolData>()},
+    {"nominator_pools", bit<schema::NominatorPoolData>()},
+    {"dns_entries", dns_entry_bit, false, "nft_item_address"}};
 
 std::string prune_sql() {
-  // Each DELETE touches a different table and reads the same set of changed addresses.
-  std::string sql;
-  for (const auto& [table, key] : versioned_tables) {
-    sql += sql.empty() ? "WITH " : ", ";
-    sql += std::string("prune_") + table + " AS (DELETE FROM " + table +
-           " t USING pg_temp.state_changes c WHERE t." + key + "=c.address AND t.source_mc_seqno<c.seqno)";
+  // All final interface rows are staged. Preserve an existing pagination ID
+  // only if the interface survived every observation of this address.
+  std::string sql = R"SQL(
+    WITH prune_accounts AS (
+      DELETE FROM latest_account_states t USING pg_temp.state_changes c
+      WHERE c.removed AND t.account=c.address AND t.source_mc_seqno<c.seqno AND t.last_trans_lt<=c.lt
+    ), prune_writers AS (
+      DELETE FROM dns_wallet_writers d USING pg_temp.state_changes c
+      WHERE c.clear_dns AND d.nft_item_address=c.address AND d.source_mc_seqno<c.seqno AND d.write_lt<=c.lt
+    ), prune_whitelist AS (
+      DELETE FROM vesting_whitelist w USING pg_temp.state_changes c
+      WHERE w.vesting_contract_address=c.address AND w.source_mc_seqno<c.seqno
+        AND NOT EXISTS (SELECT FROM vesting_contracts v WHERE v.address=c.address
+                        AND (v.source_mc_seqno>c.seqno OR v.last_transaction_lt>c.lt))
+    )
+  )SQL";
+  for (const auto& table : versioned_tables) {
+    sql += std::string(", prune_") + table.name + " AS (DELETE FROM " + table.name +
+           " t USING pg_temp.state_changes c WHERE (c.kept & " + std::to_string(table.mask) + ")=0"
+           " AND t." + table.key + "=c.address AND t.source_mc_seqno<c.seqno"
+           " AND (t.last_transaction_lt IS NULL OR t.last_transaction_lt<=c.lt)";
+    if (table.target) sql += std::string(" RETURNING t.") + table.target;
+    sql += ")";
   }
-  return sql + " DELETE FROM dns_wallet_writers d USING pg_temp.state_changes c "
-               "WHERE d.nft_item_address=c.address AND c.clear_dns";
+  // Save old targets of disappearing and redirected markets in the same
+  // statement. New targets are already available in the staging tables.
+  return sql + R"SQL(
+    INSERT INTO pg_temp.affected_items
+      SELECT nft_address FROM prune_getgems_nft_sales
+      UNION ALL SELECT nft_addr FROM prune_getgems_nft_auctions
+      UNION ALL SELECT s.nft_address FROM getgems_nft_sales s JOIN pg_temp.stage_getgems_nft_sales n USING (address)
+        WHERE s.nft_address IS DISTINCT FROM n.nft_address
+      UNION ALL SELECT a.nft_addr FROM getgems_nft_auctions a JOIN pg_temp.stage_getgems_nft_auctions n USING (address)
+        WHERE a.nft_addr IS DISTINCT FROM n.nft_addr
+  )SQL";
 }
 
 void prepare_changes(PreparedCopyBatch& batch, const Delta& delta) {
@@ -221,49 +294,56 @@ void prepare_changes(PreparedCopyBatch& batch, const Delta& delta) {
   std::vector<InterfaceRow> interfaces;
   PopulateTableStream writers(batch, "dns_wallet_writers",
       {"nft_item_address", "writer", "write_lt", "write_tx_hash", "write_op", "source_mc_seqno"}, 1000);
-  writers.setConflictDoUpdate({"nft_item_address"}, "dns_wallet_writers.source_mc_seqno <= EXCLUDED.source_mc_seqno");
+  writers.setConflictDoUpdate({"nft_item_address"}, "dns_wallet_writers.source_mc_seqno <= EXCLUDED.source_mc_seqno "
+                                                   "AND dns_wallet_writers.write_lt <= EXCLUDED.write_lt");
   for (const auto& change : delta.changes) {
     const auto& address = change.account->account;
-    changed.write(std::make_tuple(address, change.seqno, change.clear_dns));
-    if (change.account->account_status == "nonexist") continue;
+    std::uint32_t kept = 0;
     for (const auto& iface : *change.interfaces) {
+      const auto first = change.first_seen[iface.index()];
+      if (!first) continue;
+      if (first == change.first_change) kept |= 1u << iface.index();
+      if (const auto* item = std::get_if<schema::NFTItemDataV2>(&iface); item && item->dns_entry) {
+        kept |= dns_entry_bit;
+      }
       std::visit([&](const auto& value) {
         if (value.address != address) throw std::runtime_error("Mismatched state interface address");
-        interfaces.push_back({change.seqno, value});
+        if (value.last_transaction_lt != change.account->last_trans_lt) {
+          throw std::runtime_error("Mismatched state interface LT");
+        }
+        interfaces.push_back({change.seqno, value, first});
       }, iface);
     }
+    // StateRows only emits Telemint alongside a detected NFT.
+    if (!(kept & bit<schema::NFTItemDataV2>())) kept &= ~bit<schema::TelemintData>();
+    changed.write(std::make_tuple(address, change.seqno, kept, change.account->last_trans_lt,
+                                  change.clear_dns, change.account->account_status == "nonexist"));
     if (const auto* w = change.writer) {
       const std::string op = w->op == 0x1a0b9d51 ? "edit_content" : "change_dns_record";
       writers.insert_row(std::make_tuple(address, w->writer, w->transaction_lt, w->transaction_hash, op, change.writer_seqno));
     }
   }
 
-  auto sql = [&](std::string query) { batch.commands.push_back({std::move(query), {}}); };
-  batch.append("pg_temp.state_changes", "address,seqno,clear_dns", "", changed.take());
+  batch.append("pg_temp.state_changes", "address,seqno,kept,lt,clear_dns,removed", "", changed.take());
 
-  // Remember old links before upserts. A market can disappear or switch
-  // to another NFT without either item itself changing in the range.
-  const std::string links = R"SQL(
-      INSERT INTO pg_temp.affected_items
-      SELECT s.nft_address FROM pg_temp.state_changes c JOIN getgems_nft_sales s USING (address)
-      UNION ALL
-      SELECT a.nft_addr FROM pg_temp.state_changes c JOIN getgems_nft_auctions a USING (address)
-  )SQL";
-  sql(links);
-  append_interfaces(batch, interfaces, true);
-  // Only the surviving rows were refreshed to the address's own height.
-  // This also drops stale interfaces after destruction and recreation,
-  // without DELETE+INSERT of surviving rows (and their pagination IDs).
+  // Live COPYs only populate private, pre-created session tables. Load
+  // them all before pruning, retaining the relative order of the upserts.
+  const auto start = batch.commands.size();
+  if (!interfaces.empty()) append_interfaces(batch, interfaces, true);
+  const auto upserts = std::stable_partition(batch.commands.begin() + start, batch.commands.end(),
+                                             [](const auto& cmd) { return cmd.chunks != nullptr; });
   static const auto prune = prune_sql();
-  sql(prune);
+  batch.commands.insert(upserts, PreparedCopyBatch::Command{prune, {}});
   writers.finish();
 
-  sql(links);
   // source_mc_seqno versions the NFT contract. Recomputing a derived owner
   // must not turn a market change into a new version of that contract.
-  sql(R"SQL(
+  batch.commands.push_back({R"SQL(
     WITH touched AS (
-      SELECT address FROM pg_temp.affected_items UNION SELECT address FROM pg_temp.state_changes
+      SELECT address FROM pg_temp.affected_items
+      UNION SELECT address FROM pg_temp.stage_nft_items
+      UNION SELECT nft_address FROM pg_temp.stage_getgems_nft_sales
+      UNION SELECT nft_addr FROM pg_temp.stage_getgems_nft_auctions
     ), owners AS (
       SELECT n.address, COALESCE(s.nft_owner_address, a.nft_owner, n.owner_address) AS owner
       FROM touched t JOIN nft_items n USING (address)
@@ -272,20 +352,24 @@ void prepare_changes(PreparedCopyBatch& batch, const Delta& delta) {
     )
     UPDATE nft_items n SET real_owner=o.owner FROM owners o
     WHERE n.address=o.address AND n.real_owner IS DISTINCT FROM o.owner
-  )SQL");
+  )SQL", {}});
 }
 }  // namespace
 
 std::string init_session_sql() {
   std::string sql = R"SQL(DO $init$ BEGIN
-    CREATE TEMP TABLE state_changes (address tonaddr PRIMARY KEY, seqno int, clear_dns bool) ON COMMIT DELETE ROWS;
+    CREATE TEMP TABLE state_changes (address tonaddr PRIMARY KEY, seqno int, kept int, lt bigint,
+                                     clear_dns bool, removed bool) ON COMMIT DELETE ROWS;
     CREATE TEMP TABLE affected_items (address tonaddr) ON COMMIT DELETE ROWS;
   )SQL";
-  auto stage = [&](const std::string& table) {
-    sql += "CREATE TEMP TABLE stage_" + table + " ON COMMIT DELETE ROWS AS SELECT * FROM " + table + " WITH NO DATA;\n";
+  auto stage = [&](const std::string& table, bool paged = false) {
+    sql += "CREATE TEMP TABLE stage_" + table + " ON COMMIT DELETE ROWS AS SELECT *";
+    if (paged) sql += ", NULL::int AS first_seen";
+    sql += " FROM " + table + " WITH NO DATA;\n";
   };
-  for (const auto& table : versioned_tables) stage(table.name);
-  for (const auto* table : {"account_codes", "contract_methods", "dns_wallet_writers"}) stage(table);
+  for (const auto& table : versioned_tables) stage(table.name, table.paged);
+  for (const auto* table : {"account_codes", "contract_methods", "latest_account_states", "dns_wallet_writers",
+                            "vesting_whitelist"}) stage(table);
   return sql + "END $init$";
 }
 

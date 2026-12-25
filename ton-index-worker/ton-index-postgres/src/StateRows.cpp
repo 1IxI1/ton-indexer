@@ -54,15 +54,60 @@ std::string nominators(const std::vector<schema::NominatorPoolNominator>& list) 
   return json.string_builder().as_cslice().str();
 }
 
-// The scanner may replay a checkpoint or repair the same snapshot. A
-// delayed batch must never roll a row back to an older MC boundary.
-class StateTable : public PopulateTableStream {
+// The scanner may replay a checkpoint or repair the same snapshot. Live
+// tables with pagination IDs also need an ordering key local to staging.
+class StateTable {
  public:
   StateTable(PreparedCopyBatch& batch, std::string table, std::initializer_list<std::string_view> columns,
              std::string_view key = "address")
-      : PopulateTableStream(batch, table, columns, 1000) {
-    setConflictDoUpdate({key}, table + ".source_mc_seqno <= EXCLUDED.source_mc_seqno");
+      : batch_(batch), table_(std::move(table)), columns_(pqxx::separated_list(", ", columns)),
+        count_(columns.size()) {
+    conflict_ = " ON CONFLICT (" + std::string(key) + ") DO UPDATE SET ";
+    std::string_view separator;
+    for (auto col : columns) {
+      if (col == key) continue;
+      conflict_.append(separator).append(col).append(" = EXCLUDED.").append(col);
+      separator = ", ";
+    }
+    conflict_ += " WHERE " + table_ + ".source_mc_seqno <= EXCLUDED.source_mc_seqno";
+    if (batch_.session_staging) {
+      conflict_ += " AND (" + table_ + ".last_transaction_lt IS NULL OR " +
+                   table_ + ".last_transaction_lt <= EXCLUDED.last_transaction_lt)";
+    }
   }
+
+  template <typename... Fields>
+  void insert_row(const std::tuple<Fields...>& row, std::uint32_t first_seen = 0) {
+    if (sizeof...(Fields) != count_) throw std::runtime_error("Incorrect state row size for " + table_);
+    if (first_seen) {
+      ordered_ = true;
+      std::apply([&](const auto&... fields) { rows_.write(std::tie(first_seen, fields...)); }, row);
+    } else {
+      rows_.write(row);
+    }
+  }
+
+  void finish() {
+    auto data = rows_.take();
+    if (!data.chunks) return;
+    if (!ordered_) {
+      batch_.append(table_, columns_, conflict_, std::move(data));
+      return;
+    }
+    // Let PostgreSQL allocate BIGSERIAL in the same relative order as
+    // single-MC commits, independently of hash map iteration and COPY order.
+    const auto stage = "pg_temp.stage_" + table_;
+    batch_.append(stage, "first_seen, " + columns_, "", std::move(data));
+    batch_.commands.push_back({"INSERT INTO " + table_ + " (" + columns_ + ") SELECT " + columns_ +
+                               " FROM " + stage + " ORDER BY first_seen, address" + conflict_, {}});
+  }
+
+ private:
+  PreparedCopyBatch& batch_;
+  std::string table_, columns_, conflict_;
+  std::size_t count_;
+  bool ordered_ = false;
+  CopyTextRows rows_;
 };
 
 }  // namespace
@@ -88,7 +133,9 @@ void append_accounts(PreparedCopyBatch& batch, std::vector<AccountRows> parts) {
   PopulateTableStream accounts(batch, "latest_account_states", {
       "source_mc_seqno", "account", "hash", "balance", "balance_extra_currencies", "account_status",
       "last_trans_hash", "last_trans_lt", "frozen_hash", "data_hash", "code_hash", "data_boc"}, 1000);
-  accounts.setConflictDoUpdate({"account"}, "latest_account_states.source_mc_seqno <= EXCLUDED.source_mc_seqno",
+  std::string condition = "latest_account_states.source_mc_seqno <= EXCLUDED.source_mc_seqno";
+  if (batch.session_staging) condition += " AND latest_account_states.last_trans_lt <= EXCLUDED.last_trans_lt";
+  accounts.setConflictDoUpdate({"account"}, condition,
       {{"data_boc", "CASE WHEN latest_account_states.data_hash = EXCLUDED.data_hash AND "
                      "latest_account_states.data_boc IS NOT NULL THEN latest_account_states.data_boc "
                      "ELSE EXCLUDED.data_boc END"}});
@@ -133,16 +180,16 @@ void prepare_nfts(PreparedCopyBatch& batch, const std::vector<InterfaceRow>& val
   std::unordered_set<block::StdAddress> touched;
   const auto sale = [&](std::uint32_t seqno, const auto& s, std::optional<std::uint32_t> sold,
                         std::optional<std::uint64_t> query, std::optional<std::string> prices) {
-    touched.insert(s.nft_address);
+    if (!live) touched.insert(s.nft_address);
     sales.insert_row(std::make_tuple(seqno, s.address, s.is_complete, s.created_at, s.marketplace_address,
         s.nft_address, s.nft_owner_address, s.full_price, s.marketplace_fee_address, s.marketplace_fee,
         s.royalty_address, s.royalty_amount, sold, query, prices, s.last_transaction_lt, s.code_hash, s.data_hash));
   };
-  for (const auto& [seqno, value] : values) {
+  for (const auto& [seqno, value, first_seen] : values) {
     if (const auto* n = std::get_if<schema::NFTItemDataV2>(&value)) {
-      touched.insert(n->address);
+      if (!live) touched.insert(n->address);
       items.insert_row(std::make_tuple(seqno, n->address, n->init, n->index, n->collection_address, n->owner_address,
-          content(n->content), n->last_transaction_lt, n->code_hash, n->data_hash, n->owner_address));
+          content(n->content), n->last_transaction_lt, n->code_hash, n->data_hash, n->owner_address), first_seen);
       if (n->dns_entry) {
         const auto& d = *n->dns_entry;
         dns.insert_row(std::make_tuple(seqno, n->address, n->owner_address, d.domain, d.next_resolver, d.wallet,
@@ -154,7 +201,7 @@ void prepare_nfts(PreparedCopyBatch& batch, const std::vector<InterfaceRow>& val
     } else if (const auto* s = std::get_if<schema::GetGemsNftFixPriceSaleV4Data>(&value)) {
       sale(seqno, *s, s->sold_at, s->sold_query_id, s->jetton_price_dict.empty() ? std::nullopt : content(s->jetton_price_dict));
     } else if (const auto* a = std::get_if<schema::GetGemsNftAuctionData>(&value)) {
-      touched.insert(a->nft_addr);
+      if (!live) touched.insert(a->nft_addr);
       auctions.insert_row(std::make_tuple(seqno, a->address, a->end, a->end_time, a->mp_addr, a->nft_addr,
           a->nft_owner, a->last_bid, a->last_member, a->min_step, a->mp_fee_addr, a->mp_fee_factor, a->mp_fee_base,
           a->royalty_fee_addr, a->royalty_fee_factor, a->royalty_fee_base, a->max_bid, a->min_bid, a->created_at,
@@ -205,23 +252,25 @@ void prepare_vesting(PreparedCopyBatch& batch, const std::vector<InterfaceRow>& 
       "code_hash", "data_hash"});
   CopyTextRows whitelist;
   bool found = false;
-  for (const auto& [seqno, value] : values) {
+  for (const auto& [seqno, value, first_seen] : values) {
     const auto* v = std::get_if<schema::VestingData>(&value);
     if (!v) continue;
     found = true;
     vesting.insert_row(std::make_tuple(seqno, v->address, v->vesting_start_time, v->vesting_total_duration,
         v->unlock_period, v->cliff_duration, v->vesting_total_amount, v->vesting_sender_address, v->owner_address,
-        v->last_transaction_lt, v->code_hash, v->data_hash));
+        v->last_transaction_lt, v->code_hash, v->data_hash), first_seen);
     for (const auto& wallet : v->whitelist) whitelist.write(std::make_tuple(seqno, v->address, wallet));
   }
   if (!found) return;
   vesting.finish();
-  // Replace the complete list, including an empty one, only for contracts
-  // accepted by the height check above.
-  batch.commands.push_back({R"SQL(
-    DELETE FROM vesting_whitelist w USING pg_temp.stage_vesting_contracts s, vesting_contracts v
-    WHERE w.vesting_contract_address = s.address AND v.address = s.address AND v.source_mc_seqno = s.source_mc_seqno
-  )SQL", {}});
+  // Live pruning already clears the entire previous list, including when
+  // the contract disappears. The scanner can replay the same snapshot.
+  if (!batch.session_staging) {
+    batch.commands.push_back({R"SQL(
+      DELETE FROM vesting_whitelist w USING pg_temp.stage_vesting_contracts s, vesting_contracts v
+      WHERE w.vesting_contract_address = s.address AND v.address = s.address AND v.source_mc_seqno = s.source_mc_seqno
+    )SQL", {}});
+  }
   auto rows = whitelist.take().chunks;
   if (!rows) return;
   if (!batch.session_staging) {
@@ -270,26 +319,27 @@ void prepare_interfaces(PreparedCopyBatch& batch, const std::vector<InterfaceRow
       "last_transaction_lt", "code_hash", "data_hash"});
 
   std::unordered_set<block::StdAddress> nft_addresses;
-  for (const auto& [seqno, value] : values) {
-    if (auto* item = std::get_if<schema::NFTItemDataV2>(&value)) nft_addresses.insert(item->address);
+  for (const auto& row : values) {
+    if (auto* item = std::get_if<schema::NFTItemDataV2>(&row.value)) nft_addresses.insert(item->address);
   }
-  for (const auto& [seqno, value] : values) {
+  for (const auto& [seqno, value, first_seen] : values) {
     if (auto* m = std::get_if<schema::JettonMasterDataV2>(&value)) {
       masters.insert_row(std::make_tuple(seqno, m->address, m->total_supply, m->mintable, m->admin_address,
-          content(m->jetton_content), m->jetton_wallet_code_hash, m->last_transaction_lt, m->code_hash, m->data_hash));
+          content(m->jetton_content), m->jetton_wallet_code_hash, m->last_transaction_lt, m->code_hash, m->data_hash),
+          first_seen);
     } else if (auto* w = std::get_if<schema::JettonWalletDataV2>(&value)) {
       wallets.insert_row(std::make_tuple(seqno, w->address, w->balance, w->owner, w->jetton,
-          w->last_transaction_lt, w->code_hash, w->data_hash));
+          w->last_transaction_lt, w->code_hash, w->data_hash), first_seen);
     } else if (auto* c = std::get_if<schema::NFTCollectionDataV2>(&value)) {
       collections.insert_row(std::make_tuple(seqno, c->address, c->next_item_index, c->owner_address,
-          content(c->collection_content), c->last_transaction_lt, c->code_hash, c->data_hash));
+          content(c->collection_content), c->last_transaction_lt, c->code_hash, c->data_hash), first_seen);
     } else if (auto* m = std::get_if<schema::MultisigContractData>(&value)) {
       multisig.insert_row(std::make_tuple(seqno, m->address, m->next_order_seqno, m->threshold, m->signers,
-          m->proposers, m->last_transaction_lt, m->code_hash, m->data_hash));
+          m->proposers, m->last_transaction_lt, m->code_hash, m->data_hash), first_seen);
     } else if (auto* o = std::get_if<schema::MultisigOrderData>(&value)) {
       orders.insert_row(std::make_tuple(seqno, o->address, o->multisig_address, o->order_seqno, o->threshold,
           o->sent_for_execution, o->approvals_mask, o->approvals_num, o->expiration_date, boc(o->order), o->signers,
-          o->last_transaction_lt, o->code_hash, o->data_hash));
+          o->last_transaction_lt, o->code_hash, o->data_hash), first_seen);
     } else if (auto* p = std::get_if<schema::NominatorPoolData>(&value)) {
       pools.insert_row(std::make_tuple(seqno, p->address, p->state, p->nominators_count, p->stake_amount_sent,
           p->validator_amount, p->validator_address, p->validator_reward_share, p->max_nominators_count,

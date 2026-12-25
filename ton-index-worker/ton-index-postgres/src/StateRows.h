@@ -42,6 +42,8 @@ void append_accounts(PreparedCopyBatch& batch, std::vector<AccountRows> parts);
 struct InterfaceRow {
   std::uint32_t seqno;
   Value value;
+  // First MC of this uninterrupted interface lifetime in a live range.
+  std::uint32_t first_seen = 0;
 };
 
 // The account's own height is retained even when its last update precedes the end of the range.

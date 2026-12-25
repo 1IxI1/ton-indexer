@@ -1,13 +1,17 @@
 #include "StateWriter.h"
+#include "StateDelta.h"
+#include "AccountStateHistory.h"
 #include "DbScanner.h"
 #include "ActionDetector.h"
 #include "BlockInterfacesDetector.h"
+#include "cell-reader.h"
 #include "smc-fixture.h"
 #include "td/utils/base64.h"
 #include "vm/boc.h"
 #include "vm/cells/ExtCell.h"
 #include "vm/cp0.h"
 
+#include <algorithm>
 #include <atomic>
 #include <iostream>
 #include <random>
@@ -68,7 +72,7 @@ td::Ref<vm::Cell> large_data(std::shared_ptr<Reads> reads = {}) {
   return level.front();
 }
 
-ParsedBlockPtr fixture(unsigned seqno) {
+ParsedBlockPtr fixture(unsigned seqno, bool markets_first = false) {
   auto b = std::make_shared<ParsedBlock>();
   auto account = [&](char id, bool removed = false) {
     schema::AccountState a{};
@@ -126,6 +130,15 @@ ParsedBlockPtr fixture(unsigned seqno) {
     s.marketplace_address = s.marketplace_fee_address = s.royalty_address = address('e');
     add(s);
   };
+  auto auction = [&] {
+    account('4');
+    schema::GetGemsNftAuctionData a{};
+    a.address = address('4');
+    a.nft_addr = address('2');
+    a.nft_owner = address('b');
+    a.mp_addr = a.mp_fee_addr = a.royalty_fee_addr = address('f');
+    add(a);
+  };
   auto dns = [&](char id, char author, unsigned lt) {
     b->events_.emplace_back(schema::DnsWalletWrite{hash(lt), lt, address(id),
                                                   "0:" + std::string(64, author), id == '2' ? 0x1a0b9d51u : 0x4eb1f0f9u});
@@ -138,7 +151,23 @@ ParsedBlockPtr fixture(unsigned seqno) {
     if (!empty) v.whitelist.push_back(address('a'));
     add(v);
   };
-  if (seqno == 101) {
+  if (markets_first) {
+    if (seqno == 101) {
+      sale('1');
+      auction();
+    } else if (seqno == 102) {
+      nft('1', '3');
+      nft('2', '4');
+      nft('6', 'c');
+    } else if (seqno == 103) {
+      nft('1', 'd');
+      nft('2', 'e');
+    } else if (seqno == 104) {
+      // The markets still point to the transferred items.
+      sale('1');
+      auction();
+    }
+  } else if (seqno == 101) {
     nft('1', '3');
     nft('2', '4');
     dns('1', 'c', 1009);
@@ -151,13 +180,7 @@ ParsedBlockPtr fixture(unsigned seqno) {
     account('8');
   } else if (seqno == 102) {
     sale('1');
-    account('4');
-    schema::GetGemsNftAuctionData a{};
-    a.address = address('4');
-    a.nft_addr = address('2');
-    a.nft_owner = address('b');
-    a.mp_addr = a.mp_fee_addr = a.royalty_fee_addr = address('f');
-    add(a);
+    auction();
     account('8', true);
     account('6', true);
     vest('9', true);
@@ -192,6 +215,119 @@ ParsedBlockPtr fixture(unsigned seqno) {
   }
   // 106 has no changes.
   return b;
+}
+
+ParsedBlockPtr wallets(unsigned seqno) {
+  auto b = std::make_shared<ParsedBlock>();
+  auto reader = std::make_shared<TestCellDbReader>();
+  b->cell_db_reader_ = reader;
+  auto& mc = b->blocks_.emplace_back();
+  mc.workchain = -1;
+  mc.mc_block_workchain = -1;
+  mc.seqno = seqno;
+  mc.mc_block_seqno = seqno;
+  auto& shard = b->blocks_.emplace_back();
+  shard.workchain = 0;
+  shard.mc_block_workchain = -1;
+  shard.mc_block_seqno = seqno;
+  auto code = test_method_dispatcher(97026, vm::CellBuilder().store_long(0x70, 8).finalize());
+  auto add = [&](char id, schema::AccountStatus status, bool unknown = false) {
+    auto& a = b->account_states_.emplace_back();
+    a.account = address(id);
+    a.account_status = status == schema::active ? "active" : status == schema::nonexist ? "nonexist" :
+                       status == schema::frozen ? "frozen" : "uninit";
+    a.hash = a.last_trans_hash = hash(seqno + id);
+    a.last_trans_lt = (seqno - 100) * 10;
+    a.balance.grams = td::make_refint(0);
+    auto& tx = shard.transactions.emplace_back();
+    tx.account = a.account;
+    tx.mc_seqno = seqno;
+    tx.lt = a.last_trans_lt;
+    tx.account_state_hash_after = a.hash;
+    tx.orig_status = schema::active;
+    tx.end_status = status;
+    auto& interfaces = b->account_interfaces_[a.account];
+    if (status != schema::active) {
+      auto before = test_active_account(a.account, code);
+      reader->add(before);
+      tx.account_state_hash_before = before->get_hash().bits();
+      if (status == schema::frozen) a.frozen_hash = hash(42);
+      return;
+    }
+    a.code = code;
+    a.data = vm::CellBuilder().store_long(seqno, 32).finalize();
+    a.code_hash = a.code->get_hash().bits();
+    a.data_hash = a.data->get_hash().bits();
+    auto& probe = b->token_detection_[a.account].jetton_wallet;
+    if (!unknown) probe = true;
+    schema::JettonWalletDataV2 w{};
+    w.address = a.account;
+    w.owner = w.jetton = address('f');
+    w.balance = td::make_refint(id == 'a' && seqno == 103 ? 0 : seqno);
+    w.code_hash = *a.code_hash;
+    w.data_hash = *a.data_hash;
+    // A failed probe must not republish a previous payload.
+    w.last_transaction_lt = unknown ? 10 : a.last_trans_lt;
+    interfaces.emplace_back(std::move(w));
+  };
+  if (seqno == 102) {
+    add('1', schema::nonexist);
+    add('2', schema::frozen);
+    add('3', schema::uninit);
+    add('4', schema::active, true);
+    add('b', schema::active);
+  } else {
+    for (char id : {'a', '4', '3', '2', '1'}) add(id, schema::active);
+  }
+  auto history = account_history::collect_states(seqno, *b).move_as_ok();
+  CHECK(history.jetton_wallets.size() == 5);
+  for (const auto& w : history.jetton_wallets) {
+    if (seqno != 102 || w.account == address('b')) {
+      CHECK(w.existing == true);
+    } else if (w.account == address('4')) {
+      CHECK(!w.existing.has_value());
+    } else {
+      CHECK(w.existing == false);
+    }
+  }
+  return b;
+}
+
+Task<td::Unit> check_batch_commands(state::WriterOptions options) {
+  for (unsigned count : {1, 100, 500}) {
+    const bool nfts = count == 500;
+    auto block = std::make_shared<ParsedBlock>();
+    for (unsigned i = 0; i < count; ++i) {
+      auto& a = block->account_states_.emplace_back();
+      a.account = Address(0, hash(i));
+      a.hash = a.last_trans_hash = hash(i);
+      a.account_status = nfts ? "active" : "nonexist";
+      a.balance.grams = td::make_refint(0);
+      a.last_trans_lt = 20;
+      auto& interfaces = block->account_interfaces_[a.account];
+      if (nfts) {
+        schema::NFTItemDataV2 item{};
+        item.address = a.account;
+        item.code_hash = item.data_hash = hash(1);
+        item.owner_address = address('f');
+        item.last_transaction_lt = a.last_trans_lt;
+        interfaces.emplace_back(std::move(item));
+      }
+    }
+    state::Blocks blocks;
+    blocks.emplace(101, std::move(block));
+    auto batch = co_await state::prepare_delta(std::move(blocks), options);
+    // One change set, one prune, one owner reconciliation. NFTs additionally
+    // use one COPY/upsert pair each for accounts and items.
+    CHECK(batch.commands.size() == (nfts ? 7 : 3));
+    const auto& changes = batch.commands[nfts ? 2 : 0];
+    CHECK(changes.sql.starts_with("COPY pg_temp.state_changes ") && changes.chunks);
+    unsigned rows = 0;
+    for (const auto& chunk : *changes.chunks) rows += std::count(chunk.begin(), chunk.end(), '\n');
+    CHECK(rows == count);
+    CHECK(batch.commands.back().sql.find("UPDATE nft_items") != std::string::npos);
+  }
+  co_return td::Unit{};
 }
 
 template <typename Processor, typename... Args>
@@ -247,7 +383,9 @@ class Test final : public Actor {
       options.max_changes = 2;
     }
     auto writer = create_actor<StateWriter>("StateWriter", options, state::Head{from_ - 1, epoch_});
-    if (mode_ == "prefetch" || mode_ == "depth" || mode_ == "read-error") {
+    if (mode_ == "commands") {
+      co_await check_batch_commands(options);
+    } else if (mode_ == "prefetch" || mode_ == "depth" || mode_ == "read-error") {
       auto reads = std::make_shared<Reads>();
       reads->fail = mode_ == "read-error";
       auto block = fixture(101);
@@ -306,13 +444,20 @@ class Test final : public Actor {
       CHECK((co_await std::move(later).wrap()).is_error());
     } else {
       state::Blocks blocks;
-      if (path_.empty()) {
-        for (auto i = from_; i <= to_; ++i) blocks.emplace(i, fixture(i));
+      if (mode_ == "wallets" || mode_ == "wallets-single") {
+        for (auto i = from_; i <= to_; ++i) blocks.emplace(i, wallets(i));
+        if (from_ == 103) {
+          // A restarted writer must also ignore an old delivery after deletion.
+          CHECK(co_await ask(writer, &StateWriter::push, 101u, wallets(101)));
+        }
+      } else if (path_.empty()) {
+        for (auto i = from_; i <= to_; ++i) blocks.emplace(i, fixture(i, mode_ == "markets-first"));
       } else {
         blocks = co_await read_node(path_, from_, to_);
       }
       std::mt19937 random(42);
-      const bool single = mode_ == "single" || mode_ == "reconnect";
+      const bool single = mode_ == "single" || mode_ == "reconnect" ||
+                          mode_ == "wallets-single" || mode_ == "markets-first";
       for (auto next = from_; next <= to_;) {
         const unsigned length = single ? 1 : mode_ == "random" ? 1 + random() % 7 : 64;
         const unsigned high = std::min(to_, next + length - 1);
