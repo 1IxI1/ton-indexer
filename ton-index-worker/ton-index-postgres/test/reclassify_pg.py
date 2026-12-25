@@ -101,8 +101,8 @@ def enqueue(db, *args, cold=None, expected=0):
     return run(worker, "--pg", db, *options, *args, expected=expected)
 
 
-def drain(db, cold=None, mode="", expected=0):
-    env = dict(os.environ, MCH_TEST_FIXTURE="1", TEST_REPLAY=mode)
+def drain(db, cold=None, mode="", expected=0, oldest=1):
+    env = dict(os.environ, MCH_TEST_FIXTURE="1", TEST_REPLAY=mode, TEST_ARCHIVE_FROM=str(oldest))
     result = run(binary, db, *([cold] if cold else []), env=env, expected=expected)
     if expected:
         return result.stderr
@@ -111,6 +111,136 @@ def drain(db, cold=None, mode="", expected=0):
 
 def retry(db):
     sql(db, "UPDATE _classifier_tasks SET start_after=NULL WHERE claimed_at IS NULL")
+
+
+def batch_repairs(db):
+    # Statement triggers observe the claim, writes, acknowledgements and empty poll
+    # on the worker's own backend. Rolled-back writes leave no audit rows.
+    sql(db, f"""
+        INSERT INTO _ton_indexer_progress(id,finalized_mc_seqno) VALUES(1,354);
+        INSERT INTO blocks(workchain,shard,seqno,mc_block_seqno,global_id,root_hash,file_hash,
+                           tx_count,gen_utime,start_lt,end_lt)
+            SELECT -1,0,k,k,-239,'{a}','{a}',2,1,1,2 FROM generate_series(100,355) AS s(k);
+        INSERT INTO traces(trace_id,root_account,mc_seqno_start,mc_seqno_end,tx_count,msg_count,
+                           start_lt,end_lt,start_utime,end_utime)
+            SELECT lpad(to_hex(k),64,'0')::tonhash,'0:{'B'*64}',k-1,k,2,1,1,2,1,2
+            FROM generate_series(100,355) AS s(k);
+        CREATE TABLE writes(rel text, op text, pid int, xid bigint);
+        CREATE FUNCTION record_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO writes VALUES(TG_TABLE_NAME,TG_OP,pg_backend_pid(),txid_current());
+            RETURN NULL;
+        END $$;
+        CREATE TRIGGER record_task AFTER UPDATE OR DELETE ON _classifier_tasks
+            FOR EACH STATEMENT EXECUTE FUNCTION record_write();
+        CREATE TRIGGER record_action AFTER INSERT OR DELETE ON actions
+            FOR EACH STATEMENT EXECUTE FUNCTION record_write();
+        CREATE TRIGGER record_link AFTER INSERT OR DELETE ON action_accounts
+            FOR EACH STATEMENT EXECUTE FUNCTION record_write();
+    """)
+    enqueue(db, "--mch-repair-range", "100", "355")
+    report = drain(db)
+    assert report["completed"] == report["changed_traces"] == 255, report
+    assert report["remaining"] == report["deferred"] == 1
+    assert sql(db, "SELECT mc_seqno FROM _classifier_tasks WHERE claimed_at IS NULL AND start_after>now()") == "355"
+    assert sql(db, """SELECT count(DISTINCT pid),count(DISTINCT xid) FILTER (WHERE rel='actions' AND op='INSERT')
+                      FROM writes""") == "1|255"
+    assert sql(db, "SELECT max(trace_mc_seqno_end) FROM actions") == "354"
+    sql(db, "UPDATE _ton_indexer_progress SET finalized_mc_seqno=355")
+    retry(db)
+    assert drain(db)["completed"] == 1
+
+    # Recheck F under the write lock. If the last block becomes unavailable
+    # after planning, its neighbours still commit in batches.
+    sql(db, "UPDATE actions SET type='old' WHERE trace_mc_seqno_end>=340; TRUNCATE writes")
+    enqueue(db, "--mch-enqueue-range", "339", "355")  # starts at k-1, selects ends 340..355
+    with paused(db) as proc:
+        sql(db, "UPDATE _ton_indexer_progress SET finalized_mc_seqno=354")
+        _, errors = proc.communicate("continue\n" * 16, timeout=10)
+        assert proc.returncode == 0, errors
+    assert sql(db, "SELECT trace_mc_seqno_end FROM actions WHERE type='old'") == "355"
+    assert sql(db, "SELECT count(DISTINCT xid) FROM writes WHERE rel='actions' AND op='INSERT'") == "4"
+    sql(db, "UPDATE _ton_indexer_progress SET finalized_mc_seqno=355")
+    retry(db)
+    assert drain(db)["changed_traces"] == 1
+
+    # The node retains the end of 200 but not its warmup. The fixture checks
+    # that the runs on either side each start at their own earliest trace.
+    sql(db, """UPDATE traces SET mc_seqno_start=197 WHERE mc_seqno_end=200;
+               UPDATE actions SET type='old' WHERE trace_mc_seqno_end BETWEEN 199 AND 201""")
+    enqueue(db, "--mch-repair-range", "199", "201")
+    report = drain(db, mode="pruned", oldest=198)
+    assert report["runs"] == report["completed"] == report["changed_traces"] == 2, report
+    assert sql(db, "SELECT mc_seqno FROM _classifier_tasks") == "200"
+    assert sql(db, "SELECT trace_mc_seqno_end FROM actions WHERE type='old'") == "200"
+
+    # A rejected link must roll back the entire middle block, including actions
+    # already inserted for it, without undoing either neighbour.
+    middle = sql(db, "SELECT trace_id FROM traces WHERE mc_seqno_end=200")
+    sql(db, f"""
+        UPDATE traces SET mc_seqno_start=199 WHERE mc_seqno_end=200;
+        INSERT INTO traces(trace_id,root_account,mc_seqno_start,mc_seqno_end,tx_count,msg_count,
+                           start_lt,end_lt,start_utime,end_utime)
+            SELECT lpad(to_hex(k),64,'0')::tonhash,'0:{'B'*64}',199,200,2,1,1,2,1,2
+            FROM generate_series(401,499) AS s(k);
+        UPDATE actions SET type='old' WHERE trace_mc_seqno_end BETWEEN 199 AND 201;
+        UPDATE action_accounts SET type='old',account='0:{'B'*64}' WHERE trace_mc_seqno_end BETWEEN 199 AND 201;
+        ALTER TABLE action_accounts ADD CONSTRAINT reject_middle CHECK(trace_mc_seqno_end<>200 OR type='old');
+    """)
+    before = versions(db, middle)
+    retry(db)
+    enqueue(db, "--mch-repair-range", "199", "201")
+    report = drain(db)
+    assert report["completed"] == report["changed_traces"] == 2, report
+    assert report["remaining"] == report["failed"] == 1, report
+    assert versions(db, middle) == before
+    for table in ("actions", "action_accounts"):
+        assert sql(db, f"SELECT trace_id FROM {table} WHERE type='old' OR trace_mc_seqno_end=200") == middle
+
+    # One DELETE and one INSERT per table for all 100 traces, including stale links.
+    sql(db, "ALTER TABLE action_accounts DROP CONSTRAINT reject_middle; TRUNCATE writes")
+    retry(db)
+    assert drain(db)["changed_traces"] == 100
+    assert sql(db, """SELECT count(*),count(DISTINCT (rel,op)) FROM writes
+                      WHERE rel IN ('actions','action_accounts')""") == "4|4"
+    assert sql(db, f"""SELECT count(*),bool_and(account='0:{'A'*64}' AND type='unknown')
+                       FROM action_accounts WHERE trace_mc_seqno_end=200""") == "100|t"
+
+    # Isolate one bad trace in a batch of 16. The 15 successes commit in groups
+    # of 8, 4, 2 and 1; the other 84 traces in the same block remain untouched.
+    sql(db, """UPDATE actions SET type='old' WHERE trace_mc_seqno_end=200;
+               UPDATE action_accounts SET type='old' WHERE trace_mc_seqno_end=200;
+               INSERT INTO _classifier_tasks(trace_id)
+                   SELECT trace_id FROM traces WHERE mc_seqno_end=200 ORDER BY trace_id LIMIT 16;
+               TRUNCATE writes""")
+    bad = sql(db, "SELECT trace_id FROM _classifier_tasks ORDER BY id LIMIT 1")
+    before = versions(db, bad)
+    sql(db, f"ALTER TABLE action_accounts ADD CONSTRAINT reject_one CHECK(trace_id<>'{bad}' OR type='old')")
+    report = drain(db)
+    assert report["completed"] == 15 and report["remaining"] == report["failed"] == 1, report
+    assert sql(db, "SELECT trace_id FROM _classifier_tasks") == bad and versions(db, bad) == before
+    assert sql(db, "SELECT count(DISTINCT xid) FROM writes WHERE rel='actions' AND op='INSERT'") == "4"
+    for table in ("actions", "action_accounts"):
+        assert sql(db, f"SELECT count(*) FROM {table} WHERE trace_mc_seqno_end=200 AND type='old'") == "85"
+
+    # A connection exception during replacement leaves the claim leased.
+    # The daemon must reconnect once and reuse that session for empty polls.
+    sql(db, """ALTER TABLE action_accounts DROP CONSTRAINT reject_one;
+               UPDATE _classifier_tasks SET start_after=NULL;
+               TRUNCATE writes;
+               CREATE FUNCTION disconnect_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN RAISE SQLSTATE '08006'; END $$;
+               CREATE TRIGGER disconnect_writer BEFORE INSERT ON action_accounts
+                   FOR EACH STATEMENT EXECUTE FUNCTION disconnect_writer()""")
+    with paused(db, daemon=True) as proc:
+        first = int(sql(db, "SELECT pid FROM writes WHERE rel='_classifier_tasks'"))
+        proc.stdin.write("continue\n")
+        proc.stdin.flush()
+        wait_for(db, f"SELECT count(*)>=2 FROM writes WHERE rel='_classifier_tasks' AND op='UPDATE' AND pid<>{first}")
+        assert sql(db, "SELECT count(DISTINCT pid) FROM writes") == "2"
+        assert sql(db, "SELECT trace_id FROM _classifier_tasks WHERE claimed_at IS NOT NULL") == bad
+        assert versions(db, bad) == before
+    print("Replay windows, session reuse, block rollback and batched replacements passed", flush=True)
 
 
 def standalone(root, db):
@@ -267,12 +397,17 @@ def paused(db, cold=None, daemon=False):
 def hot_cold(root, db, hot):
     path = root / "tasks"
     seed(db, 120, [a])
+    # A cold-only repair is ready even before the first hot partition and progress row.
+    sql(db, "INSERT INTO _ton_indexer_progress(id,finalized_mc_seqno) VALUES(1,350)")
+    enqueue(hot, "--mch-repair-range", "120", "120", cold=db)
+    assert drain(hot, db)["changed_traces"] == 1
+    sql(db, f"UPDATE actions SET type='old' WHERE trace_id='{a}'")
     live = dict(os.environ, MCH_TEST_FIXTURE="1", TEST_ENSURE_PARTITIONS="1")
     run(binary, hot, env=live)
     for table in ("blocks", "traces", "actions", "action_accounts"):
         sql(hot, f"CREATE TABLE {table}_p_100_200 PARTITION OF {table} FOR VALUES FROM (100) TO (200)")
+    sql(hot, "INSERT INTO _ton_indexer_progress(id,finalized_mc_seqno) VALUES(1,204)")
     for target in (hot, db):
-        sql(target, "INSERT INTO _ton_indexer_progress(id,finalized_mc_seqno) VALUES(1,350)")
         seed(target, 205, [d])
     # A cold-only trace can precede the first imported hot block inside a numbered hot partition.
     path.write_text(a + "\n" + d + "\n")
@@ -281,9 +416,15 @@ def hot_cold(root, db, hot):
     assert sql(db, "SELECT count(*) FROM _classifier_tasks") == "0"
     path.write_text("120\n205\n")
     enqueue(hot, "--mch-enqueue-blocks", path, cold=db)
-    assert drain(hot, db)["completed"] == 2
+    # Block 205 is present on both. Cold's higher frontier cannot authorize the hot repair.
+    report = drain(hot, db)
+    assert report["completed"] == report["deferred"] == 1, report
     assert sql(db, "SELECT trace_id FROM actions WHERE type='unknown'") == a
     assert sql(db, f"SELECT type FROM actions WHERE trace_id='{d}'") == "old"
+    assert sql(hot, f"SELECT type FROM actions WHERE trace_id='{d}'") == "old"
+    sql(hot, "UPDATE _ton_indexer_progress SET finalized_mc_seqno=350")
+    retry(hot)
+    assert drain(hot, db)["completed"] == 1
     enqueue(db, "--mch-enqueue-blocks", path)
     assert drain(db)["changed_traces"] == 1
     assert sql(hot, "SELECT trace_id FROM actions WHERE type='unknown'") == d
@@ -355,5 +496,7 @@ if __name__ == "__main__":
         root = Path(directory)
         with cluster(root / "standalone") as db:
             standalone(root, db)
+        with cluster(root / "batches") as db:
+            batch_repairs(db)
         with cluster(root / "cold", "cold") as cold, cluster(root / "hot", "hot") as hot:
             hot_cold(root, cold, hot)

@@ -4,6 +4,7 @@
 #include "td/utils/base64.h"
 
 #include <algorithm>
+#include <numeric>
 #include <tuple>
 
 using namespace mch::tasks;
@@ -135,9 +136,9 @@ void ClassificationTaskRunner::alarm() try {
   // Once mode reuses the archive window for the entire drain. A daemon
   // refreshes it between claims as the node catches up or prunes history.
   if (once_ && oldest_ && newest_) return prepare_batch();
-  if (fixture_) {
-    oldest_ = 1;
-    newest_ = INT32_MAX - 1;
+  if (fixture_.replay) {
+    oldest_ = fixture_.oldest;
+    newest_ = fixture_.newest;
     return prepare_batch();
   }
   oldest_ = newest_ = 0;
@@ -178,7 +179,7 @@ void ClassificationTaskRunner::prepare_batch() {
     return;
   }
   pending_.push_back(batch);
-  if (fixture_) return schedule_replays();
+  if (fixture_.replay) return schedule_replays();
   checks_ = batch.size();
   for (auto &t : batch) {
     auto reply = td::PromiseCreator::lambda([self = actor_id(this), target = &t](
@@ -250,8 +251,8 @@ void ClassificationTaskRunner::start_replay(std::size_t slot, Batch group) {
   auto reply = td::PromiseCreator::lambda([self = actor_id(this), slot](td::Result<mch::RunReport> report) {
     td::actor::send_closure(self, &ClassificationTaskRunner::replay_finished, slot, std::move(report));
   });
-  if (fixture_) {
-    reply.set_value(fixture_(group));
+  if (fixture_.replay) {
+    reply.set_value(fixture_.replay(group, run));
     return;
   }
   auto dir = config_.work / ("task-" + std::to_string(slot));
@@ -336,13 +337,15 @@ void ClassificationTaskRunner::write_batch(std::span<Prepared> batch) {
       return;
     }
     if (e.scope == Deferred::Scope::block) {
-      // Retry distinct completion blocks separately, never per trace on a busy block.
-      auto end = batch.front().target->end;
-      auto split = std::stable_partition(batch.begin(), batch.end(),
-                                         [&](const auto &item) { return item.target->end == end; });
-      if (split == batch.end()) {
+      // Bisect the completion range without splitting traces of the same block.
+      const auto end = [](const Prepared &item) { return item.target->end; };
+      const auto [lo, hi] = std::ranges::minmax_element(batch, {}, end);
+      if (end(*lo) == end(*hi)) {
         for (auto &item : batch) reject(*item.target, e.what());
       } else {
+        const auto mid = std::midpoint(end(*lo), end(*hi));
+        auto split = std::stable_partition(batch.begin(), batch.end(),
+                                           [&](const auto &item) { return end(item) <= mid; });
         write_batch(batch.first(split - batch.begin()));
         write_batch(batch.subspan(split - batch.begin()));
       }
@@ -354,12 +357,20 @@ void ClassificationTaskRunner::write_batch(std::span<Prepared> batch) {
     auto state = e.sqlstate();
     bool transient = state == "55P03" || state == "57014" || state == "40P01" || state == "40001";
     if (batch.size() == 1) return reject(*batch.front().target, "sql_" + std::string(state), !transient);
+    if (!mch::insert_rejected(state)) {
+      // Keep the existing single retry per target for timeouts and other non-data errors.
+      for (auto &item : batch) write_batch({&item, 1});
+      return;
+    }
   } catch (const ReplacementError &e) {
     if (batch.size() == 1) return reject(*batch.front().target, mch::bounded_reason(e.what()), true);
   }
-  // Only definite rollbacks reach this fallback.
+  // Isolate a bad target after a definite rollback. Reuse the prepared COPY
+  // rows and keep healthy groups batched. A whole-block repair is indivisible.
   if (!changed) {
-    for (auto &item : batch) write_batch({&item, 1});
+    const auto mid = batch.size() / 2;
+    write_batch(batch.first(mid));
+    write_batch(batch.subspan(mid));
     return;
   }
   std::size_t traces = 0;
@@ -391,7 +402,11 @@ void ClassificationTaskRunner::finish(td::Status error) {
 }
 
 void ClassificationTaskRunner::fail(const std::exception &error) {
-  if (!once_ && mch::is_connection_error(std::current_exception())) {
+  // Raw binary COPY can report SQLSTATE class 08 as sql_error even when
+  // libpqxx would have thrown broken_connection for the same failure.
+  const auto *sql = dynamic_cast<const pqxx::sql_error *>(&error);
+  const bool connection_failure = sql && sql->sqlstate().starts_with("08");
+  if (!once_ && (connection_failure || mch::is_connection_error(std::current_exception()))) {
     // Keep uncertain claims leased. Only a new poll may pick them up after expiry.
     LOG(WARNING) << "Task connection lost: " << error.what();
     db_.reset();

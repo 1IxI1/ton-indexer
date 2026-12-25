@@ -110,7 +110,7 @@ std::map<Seqno, Block> read_blocks(pqxx::transaction_base &tx, const std::vector
              .second)
       throw std::runtime_error("ambiguous MC block");
   }
-  if (include_traces) {
+  if (include_traces && !blocks.empty()) {
     for (const auto &row : tx.exec("SELECT trace_id,mc_seqno_start,mc_seqno_end,tx_count FROM traces "
                                    "WHERE mc_seqno_end = ANY($1::int[]) "
                                    "ORDER BY mc_seqno_end,trace_id",
@@ -132,8 +132,8 @@ Seqno frontier(pqxx::transaction_base &tx, const Config &config) {
 }
 
 void eligible(const Target &t, Bounds bounds, Seqno finalized) {
-  if (t.end < bounds.first || t.end > bounds.second) throw Deferred("no_partition");
-  if (t.end > finalized) throw Deferred("inside_live_window");
+  if (t.end < bounds.first || t.end > bounds.second) throw Deferred("no_partition", Deferred::Scope::block);
+  if (t.end > finalized) throw Deferred("inside_live_window", Deferred::Scope::block);
 }
 
 std::unique_ptr<pqxx::work> begin_reclassification(pqxx::connection &db, const std::vector<std::uint32_t> &seqnos) {
@@ -245,18 +245,21 @@ void Database::inspect_route(std::span<Target> targets, Route route, pqxx::conne
 
   const bool archive = route == Route::cold;
   pqxx::read_transaction tx(db);
-  const auto bounds = PartitionManagerPostgres::classification_bounds(tx, cold_ && route == Route::hot);
-  const auto finalized = frontier(tx, config_);
+  // An empty hot database may not have numbered partitions or a frontier yet.
+  // Establish ownership first; only the database holding the block gates its replay.
   auto blocks = read_blocks(tx, ids, !targets.front().trace, config_.testnet ? -3 : -239);
   for (auto &t : targets) {
+    if (!t.reason.empty() || t.route != route || blocks.contains(t.end)) continue;
+    if (cold_ && !archive && !t.trace) t.route = Route::cold;
+    else t.reason = "missing_block";
+  }
+  if (blocks.empty()) return;
+
+  const auto bounds = PartitionManagerPostgres::classification_bounds(tx, cold_ && route == Route::hot);
+  const auto finalized = frontier(tx, config_);
+  for (auto &t : targets) {
     if (!t.reason.empty() || t.route != route) continue;
-    auto it = blocks.find(t.end);
-    if (it == blocks.end()) {
-      if (cold_ && !archive && !t.trace) t.route = Route::cold;
-      else t.reason = "missing_block";
-      continue;
-    }
-    auto &block = it->second;
+    auto &block = blocks.at(t.end);
     t.root_hash = block.hash;
     if (!t.trace) t.inventory = std::move(block.traces);
     if (!std::all_of(t.inventory.begin(), t.inventory.end(), valid)) {
@@ -291,7 +294,7 @@ std::size_t Database::write(std::span<const PreparedTarget> batch, const std::st
     // edit the archive. Release hot relation locks before the cold write.
     pqxx::read_transaction hot(primary_.db);
     if (!hot.exec("SELECT 1 FROM blocks WHERE workchain=-1 AND mc_block_seqno=ANY($1::int[]) LIMIT 1",
-                  pqxx::params{ends}).empty()) throw Deferred("hot_block_present");
+                  pqxx::params{ends}).empty()) throw Deferred("hot_block_present", Deferred::Scope::block);
   }
   ActionBatch rows;
   for (const auto &item : batch)
@@ -300,7 +303,8 @@ std::size_t Database::write(std::span<const PreparedTarget> batch, const std::st
   auto &session = archive ? *cold_ : primary_;
   auto transaction = begin_reclassification(session.db, ends);
   const auto bounds = PartitionManagerPostgres::classification_bounds(*transaction, cold_ && route == Route::hot);
-  if (ends.front() < bounds.first || ends.back() > bounds.second) throw Deferred("route_changed");
+  if (ends.front() < bounds.first || ends.back() > bounds.second)
+    throw Deferred("route_changed", Deferred::Scope::block);
   auto &tx = *transaction;
   const auto finalized = frontier(tx, config_);
   auto blocks = read_blocks(tx, ends, !first.trace, config_.testnet ? -3 : -239);
@@ -308,7 +312,8 @@ std::size_t Database::write(std::span<const PreparedTarget> batch, const std::st
   for (const auto &item : batch) {
     const auto &t = *item.target;
     const auto block = blocks.find(t.end);
-    if (block == blocks.end() || block->second.hash != t.root_hash) throw Deferred("block_changed");
+    if (block == blocks.end() || block->second.hash != t.root_hash)
+      throw Deferred("block_changed", Deferred::Scope::block);
     eligible(t, bounds, finalized);
     const auto &actual = t.trace ? metadata[*t.trace] : block->second.traces;
     if (t.inventory != actual) throw Deferred("inventory_changed");

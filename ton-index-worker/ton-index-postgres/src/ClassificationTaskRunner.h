@@ -11,7 +11,10 @@
 namespace mch::tasks {
 // The integration driver replaces only the node. Planning, transactions and
 // queue acknowledgements still go through the production actor.
-using ReplayFixture = std::function<RunReport(std::span<const Target>)>;
+struct ReplayFixture {
+  std::function<RunReport(std::span<const Target>, const ReplayRun &)> replay;
+  Seqno oldest{1}, newest{INT32_MAX - 1};
+};
 std::size_t replay_group_size(std::span<const Target> batch, Seqno active_blocks);
 }  // namespace mch::tasks
 

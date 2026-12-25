@@ -10,10 +10,15 @@
 using namespace mch;
 using namespace mch::tasks;
 
-RunReport replay(std::span<const Target> targets) {
+RunReport replay(std::span<const Target> targets, const ReplayRun &run) {
   RunReport report;
   auto mode = std::getenv("TEST_REPLAY");
   const std::string fixture = mode ? mode : "";
+  if (fixture == "pruned") {
+    CHECK(targets.size() == 1);
+    CHECK(run.scan_from == targets.front().start());
+    CHECK(run.classify_from == targets.front().end && run.scan_to == targets.front().end);
+  }
   for (auto &t : targets) {
     std::cerr << "replay " << t.key() << " " << t.start() << " " << t.end << "\n";
     BlockClassification block;
@@ -117,9 +122,11 @@ int main(int argc, char **argv) {
         }
         td::actor::SchedulerContext::get().stop();
       });
+      ReplayFixture fixture{replay};
+      if (auto oldest = std::getenv("TEST_ARCHIVE_FROM")) fixture.oldest = std::stoul(oldest);
       td::actor::create_actor<ClassificationTaskRunner>(
           "mch-tasks", std::move(config), td::actor::ActorId<DbScanner>{}, td::actor::ActorId<ParseManager>{},
-          ClassifyPolicy{}, nullptr, !std::getenv("TEST_DAEMON"), 0.1, std::move(done), replay).release();
+          ClassifyPolicy{}, nullptr, !std::getenv("TEST_DAEMON"), 0.1, std::move(done), std::move(fixture)).release();
     });
     scheduler.run();
     return status;
