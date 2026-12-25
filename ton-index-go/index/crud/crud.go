@@ -144,6 +144,21 @@ func tonaddrArrayParam(addrList []models.AccountAddress) []string {
 	return result
 }
 
+// DNS and vesting can pass repeated addresses directly to the state queries.
+// Keep the set so wallet lookups can add masters to the same SQL parameter.
+func enrichmentAddressParam(addresses []models.AccountAddress) ([]string, map[string]bool) {
+	params := tonaddrArrayParam(addresses)
+	seen := make(map[string]bool, len(params))
+	unique := params[:0]
+	for _, addr := range params {
+		if !seen[addr] {
+			seen[addr] = true
+			unique = append(unique, addr)
+		}
+	}
+	return unique, seen
+}
+
 func applyNsfwTransform(row models.TokenInfo) models.TokenInfo {
 	if row.Extra == nil {
 		return row
@@ -168,22 +183,26 @@ func applyNsfwTransform(row models.TokenInfo) models.TokenInfo {
 	return row
 }
 
-func QueryMetadataImpl(addr_list []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) (models.Metadata, error) {
-	token_info_map := map[models.AccountAddress][]models.TokenInfo{}
+func appendTokenInfo(metadata models.Metadata, info models.TokenInfo) {
+	// A negative result is indexed. A pending type makes the whole address pending.
+	info.Indexed = info.Valid != nil
+	entry, exists := metadata[info.Address]
+	entry.IsIndexed = info.Indexed && (!exists || entry.IsIndexed)
+	entry.TokenInfo = append(entry.TokenInfo, info)
+	metadata[info.Address] = entry
+}
+
+func QueryMetadataImpl(addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) (models.Metadata, error) {
+	if len(addresses) == 0 {
+		return models.Metadata{}, nil
+	}
 
 	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
 	defer cancel_ctx()
 
-	// Query jetton wallet information and get additional addresses to scan
-	jetton_wallet_infos, additional_addrs, err := queryJettonWalletsTokenInfo(addr_list, conn, ctx)
+	metadata, params, err := queryJettonWalletsTokenInfo(ctx, conn, addresses)
 	if err != nil {
 		return nil, err
-	}
-	for addr, info := range jetton_wallet_infos {
-		token_info_map[addr] = append(token_info_map[addr], info)
-	}
-	if len(additional_addrs) > 0 {
-		addr_list = append(addr_list, additional_addrs...)
 	}
 
 	const query = `SELECT t.address, m.valid, t.type, m.name, m.symbol, m.description, m.image, m.extra,
@@ -199,7 +218,7 @@ func QueryMetadataImpl(addr_list []models.AccountAddress, conn SQLQueryer, setti
 			WHERE address = ANY($1::tonaddr[])
 		) t LEFT JOIN address_metadata m USING (address, type)`
 
-	rows, err := conn.Query(ctx, query, tonaddrArrayParam(addr_list))
+	rows, err := conn.Query(ctx, query, params)
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
@@ -220,47 +239,22 @@ func QueryMetadataImpl(addr_list []models.AccountAddress, conn SQLQueryer, setti
 				"type":    row.Type,
 			}
 			tasks = append(tasks, models.BackgroundTask{Type: "fetch_metadata", Data: data})
-			token_info_map[row.Address] = append(token_info_map[row.Address], models.TokenInfo{
+		}
+		if row.Valid != nil && *row.Valid {
+			row = applyNsfwTransform(row)
+		} else {
+			row = models.TokenInfo{
 				Address:  row.Address,
 				Type:     row.Type,
 				NftIndex: row.NftIndex,
-				Indexed:  false,
-			})
-		} else {
-			row.Indexed = true
-			row = applyNsfwTransform(row)
-
-			if _, ok := token_info_map[row.Address]; !ok {
-				token_info_map[row.Address] = []models.TokenInfo{}
-			}
-			if *row.Valid {
-				token_info_map[row.Address] = append(token_info_map[row.Address], row)
-			} else {
-				token_info_map[row.Address] = append(token_info_map[row.Address], models.TokenInfo{
-					Address:  row.Address,
-					Indexed:  true,
-					Valid:    row.Valid,
-					Type:     row.Type,
-					NftIndex: row.NftIndex,
-				})
+				Valid:    row.Valid,
 			}
 		}
+		appendTokenInfo(metadata, row)
 	}
 
 	if err := rows.Err(); err != nil {
 		return nil, err
-	}
-
-	metadata := models.Metadata{}
-	for addr, infos := range token_info_map {
-		indexed := true
-		for _, info := range infos {
-			indexed = indexed && info.Indexed
-		}
-		metadata[addr] = models.AddressMetadata{
-			TokenInfo: infos,
-			IsIndexed: indexed,
-		}
 	}
 
 	backgroundTaskManager := services.GetBackgroundTaskManager()
@@ -300,7 +294,10 @@ func SubstituteImgproxyBaseUrl(metadata *models.Metadata, base_url string) {
 	}
 }
 
-func QueryAddressBookImpl(addr_list []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) (models.AddressBook, error) {
+func QueryAddressBookImpl(addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) (models.AddressBook, error) {
+	if len(addresses) == 0 {
+		return models.AddressBook{}, nil
+	}
 	query := `SELECT a.account, las.account IS NOT NULL, las.code_hash, cm.methods, dns.domain
 		FROM unnest($1::tonaddr[]) AS a(account)
 		LEFT JOIN latest_account_states las ON las.account = a.account
@@ -317,13 +314,14 @@ func QueryAddressBookImpl(addr_list []models.AccountAddress, conn SQLQueryer, se
 		) dns ON dns.nft_item_owner = a.account`
 	ctx, cancel := requestContext(settings)
 	defer cancel()
-	rows, err := conn.Query(ctx, query, tonaddrArrayParam(addr_list))
+	params, _ := enrichmentAddressParam(addresses)
+	rows, err := conn.Query(ctx, query, params)
 	if err != nil {
 		return nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 	defer rows.Close()
 
-	book := make(models.AddressBook, len(addr_list))
+	book := make(models.AddressBook, len(params))
 	for rows.Next() {
 		var account models.AccountAddress
 		var known bool

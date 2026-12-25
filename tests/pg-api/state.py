@@ -16,6 +16,14 @@ CODE = "IINLe3KxEhR+Gy+0V7hOdNGjDwT3N9T2KmaOlVLSty8="
 DATA = "te6ccgEBAQEAKwAAUYAAAAC///+IgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAg"
 BIG = 2**100 + 7
 MASTER, WALLET, COLLECTION, ITEM, SALE, POOL = map(addr, range(1, 7))
+TOKEN_TYPES = {MASTER: "jetton_masters", ITEM: "nft_items", COLLECTION: "nft_collections"}
+
+
+def insert_metadata(db):
+    for asset, kind in TOKEN_TYPES.items():
+        db.execute("INSERT INTO address_metadata(address,type,name) VALUES (%s,%s,%s)", (asset, kind, kind))
+    db.execute("""UPDATE address_metadata SET is_nsfw=true, is_scam=true,
+        extra='{"_image_small":"original","_image_small_blur":"blurred"}' WHERE address=%s""", (MASTER,))
 
 
 def state_data(db):
@@ -44,10 +52,7 @@ def state_data(db):
         full_price,is_complete,last_transaction_lt) VALUES (104,%s,%s,%s,%s,false,104)""",
                (SALE, ITEM, ACCOUNT, BIG))
     db.execute("INSERT INTO marketplace_names VALUES (%s,'Example')", (COLLECTION,))
-    for asset, kind in [(MASTER, "jetton_masters"), (ITEM, "nft_items"), (COLLECTION, "nft_collections")]:
-        db.execute("INSERT INTO address_metadata(address,type,name) VALUES (%s,%s,%s)", (asset, kind, kind))
-    db.execute("""UPDATE address_metadata SET is_nsfw=true, is_scam=true,
-        extra='{"_image_small":"original","_image_small_blur":"blurred"}' WHERE address=%s""", (MASTER,))
+    insert_metadata(db)
     for nft, domain, owner, writer in [(addr(7), "a.ton", ACCOUNT, None), (addr(8), "bb.ton", ACCOUNT, SALE),
                                        (addr(9), "ccc.ton", SALE, ACCOUNT), (ITEM, "mine.ton", ACCOUNT, ACCOUNT)]:
         db.execute("""INSERT INTO dns_entries(source_mc_seqno,nft_item_address,nft_item_owner,domain,
@@ -323,15 +328,63 @@ def check_replica(db, pg, state_pg):
     print("physical state replica OK", flush=True)
 
 
-def check_metadata_queue(db, get):
-    db.execute("DELETE FROM address_metadata WHERE address=%s", (MASTER,))
-    assert not get("metadata", address=MASTER)[MASTER]["is_indexed"]
+def check_address_book_contract(db, get):
+    account = addr(31)
+    before = get("addressBook", address=account)[account]
+    assert before["user_friendly"].startswith("UQ") and before["interfaces"] == []
+    db.execute("""INSERT INTO latest_account_states
+        (source_mc_seqno,account,hash,balance,account_status,last_trans_hash,last_trans_lt,code_hash)
+        VALUES (104,%s,%s,1,'active',%s,104,%s)""", (account, key(31), key(31), key(32)))
+    db.execute("INSERT INTO contract_methods VALUES (%s,'{97026}')", (key(32),))  # get_wallet_data
+    row = get("addressBook", address=account)[account]
+    friendly = row["user_friendly"]
+    assert friendly.startswith("EQ") and row["interfaces"] == ["jetton_wallet"]
+    assert row["domain"] == before["domain"] == "other.ton"
+    assert get("addressBook", address=[account, friendly, account]) == {account: row, friendly: row}
+    db.execute("DELETE FROM contract_methods WHERE code_hash=%s", (key(32),))
+    db.execute("DELETE FROM latest_account_states WHERE account=%s", (account,))
+    assert get("addressBook", address=account)[account] == before
+
+
+def check_metadata(db, get):
+    wallets = [WALLET, addr(22)]
+    alias = get("addressBook", address=WALLET)[WALLET]["user_friendly"]
+
+    def check(valid):
+        implicit = get("metadata", address=wallets)
+        assert set(implicit) == {*wallets, MASTER}
+        assert implicit == get("metadata", address=[*wallets, alias, MASTER, addr(32)])
+        for wallet in wallets:
+            token, = implicit[wallet]["token_info"]
+            assert implicit[wallet]["is_indexed"] and token["extra"]["jetton"] == MASTER
+        assets = get("metadata", address=list(TOKEN_TYPES))
+        assert assets[MASTER] == implicit[MASTER]
+        for asset, kind in TOKEN_TYPES.items():
+            token, = assets[asset]["token_info"]
+            assert assets[asset]["is_indexed"] is (valid is not None)
+            assert token["type"] == kind and token.get("valid") is valid
+            if asset == ITEM:
+                assert token["nft_index"] == str(BIG)
+            if valid:
+                assert token["name"] == kind
+            else:
+                assert "name" not in token and "extra" not in token
+
+    check(True)
+    db.execute("DELETE FROM address_metadata")
+    check(None)
     for _ in range(100):
-        if db.execute("""SELECT 1 FROM _background_tasks WHERE type='fetch_metadata'
-                        AND data->>'address'=%s AND status='ready'""", (MASTER,)).fetchone():
-            return
+        queued = db.execute("""SELECT data->>'address', data->>'type' FROM _background_tasks
+                               WHERE type='fetch_metadata' AND status='ready'""")
+        if set(TOKEN_TYPES.items()) <= set(queued):
+            break
         time.sleep(0.02)
-    raise AssertionError("metadata task missing from state")
+    else:
+        raise AssertionError("metadata task missing from state")
+    insert_metadata(db)
+    for valid in (False, None, True):
+        db.execute("UPDATE address_metadata SET valid=%s", (valid,))
+        check(valid)
 
 
 def check_multisig_read_errors(db, pg):
@@ -379,7 +432,8 @@ def run(role, archive=False):
             if archive:
                 row, = get("jetton/transfers", limit=2)["jetton_transfers"]
                 assert row["transaction_lt"] == "100"  # The retry uses cold's own F.
-            check_metadata_queue(state, get)
+            check_address_book_contract(state, get)
+            check_metadata(state, get)
         if role == "standalone":
             check_multisig_read_errors(state, pg)
             with api(pg) as get:

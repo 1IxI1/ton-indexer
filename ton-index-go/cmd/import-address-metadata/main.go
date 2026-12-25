@@ -70,7 +70,7 @@ func readKvrocks(ctx context.Context, addr string, db int, write writeBatch) err
 		if err != nil {
 			return err
 		}
-		for chunk := range slices.Chunk(keys, batchSize) {
+		for chunk := range slices.Chunk(uniqueScanKeys(keys), batchSize) {
 			fields := make([]string, 0, 3*len(chunk))
 			for _, key := range chunk {
 				base := strings.TrimSuffix(key, "payload")
@@ -98,18 +98,38 @@ func readKvrocks(ctx context.Context, addr string, db int, write writeBatch) err
 	}
 }
 
+// Bound deduplication to one SCAN page. The upsert handles keys that
+// reappear on a later page and different spellings of the same tonaddr.
+func uniqueScanKeys(keys []string) []string {
+	seen := make(map[string]bool, len(keys))
+	unique := keys[:0]
+	for _, key := range keys {
+		if !seen[key] {
+			seen[key] = true
+			unique = append(unique, key)
+		}
+	}
+	return unique
+}
+
 func kvMetadata(key string, fields []any) (json.RawMessage, error) {
-	data, ok := fields[0].(string)
+	var data json.RawMessage
+	switch v := fields[0].(type) {
+	case string:
+		data = json.RawMessage(v)
+	case []byte:
+		data = v
+	}
 	var id struct{ Address, Type string }
-	if !ok || json.Unmarshal([]byte(data), &id) != nil || id.Address == "" || id.Type == "" ||
+	if len(data) == 0 || json.Unmarshal(data, &id) != nil || id.Address == "" || id.Type == "" ||
 		key != prefix+id.Address+":"+id.Type+":payload" {
 		return nil, fmt.Errorf("missing or inconsistent metadata for key %q", key)
 	}
 	if fields[1] == nil && fields[2] == nil {
-		return json.RawMessage(data), nil
+		return data, nil
 	}
 	var row map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(data), &row); err != nil {
+	if err := json.Unmarshal(data, &row); err != nil {
 		return nil, err
 	}
 	for i, flag := range []string{"is_nsfw", "is_scam"} {
@@ -125,15 +145,16 @@ func kvMetadata(key string, fields []any) (json.RawMessage, error) {
 	return json.Marshal(row)
 }
 
-// SCAN can return a key more than once. Keep JSON values intact, including
-// arbitrary-precision numbers in extra and nullable fields of older tables.
+// Match ON CONFLICT within a batch: the newest timestamp wins, with the
+// last input row winning ties (including two NULL timestamps).
 const upsert = `
     INSERT INTO address_metadata AS dst
         (address,type,valid,name,description,extra,symbol,image,updated_at,expires_at,reindex_allowed,is_nsfw,is_scam)
     SELECT DISTINCT ON (address,type)
         address,type,valid,name,description,extra,symbol,image,updated_at,expires_at,coalesce(reindex_allowed,true),
         coalesce(is_nsfw,false),coalesce(is_scam,false)
-    FROM jsonb_populate_recordset(NULL::address_metadata,$1::jsonb)
+    FROM jsonb_populate_recordset(NULL::address_metadata,$1::jsonb) WITH ORDINALITY AS src
+    ORDER BY address,type,updated_at DESC NULLS LAST,src.ordinality DESC
     ON CONFLICT(address,type) DO UPDATE SET
         valid=excluded.valid, name=excluded.name, description=excluded.description, extra=excluded.extra,
         symbol=excluded.symbol, image=excluded.image, updated_at=excluded.updated_at,

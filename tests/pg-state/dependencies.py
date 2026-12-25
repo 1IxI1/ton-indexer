@@ -163,8 +163,21 @@ for target in (state, standalone):
     assert sql(target, "SELECT name FROM marketplace_names") == "Second"
     print("PostgreSQL metadata and names passed", target)
 
-# Fail the second batch and verify the first 1,000 inserts roll back.
+# Different text keys can become the same (tonaddr, type). The latest
+# timestamp wins, with input order breaking ties as in successive upserts.
 sql(legacy, f"""ALTER TABLE address_metadata RENAME TO old_metadata;
+                CREATE VIEW address_metadata AS
+                SELECT CASE WHEN i % 2 = 0 THEN '{item.lower()}' ELSE '{item}' END AS address,
+                       'jetton' AS type, true AS valid, i::text AS name,
+                       CASE WHEN i IN (2,3) THEN 70 WHEN i > 3 THEN 60 END AS updated_at
+                FROM generate_series(1,1001) i ORDER BY i""")
+for target in (state, standalone):
+    run(metadata, "-pg", target, "-source-pg", legacy)
+    assert sql(target, """SELECT type,name,updated_at FROM address_metadata
+                          ORDER BY type""") == "jetton|3|70\nnft||99"
+
+# Fail the second batch and verify the first 1,000 inserts roll back.
+sql(legacy, f"""DROP VIEW address_metadata;
                 CREATE VIEW address_metadata AS
                 SELECT '{other}' AS address, i::text AS type, true AS valid
                 FROM generate_series(1,1001) i ORDER BY i""")

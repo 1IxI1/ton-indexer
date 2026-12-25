@@ -311,74 +311,53 @@ func queryJettonBurnsRouted(
 	return queryTxLtListRouted(fc, w, parts, offset, limit, fetch, jettonBurnOrderKey(parts.orderByNow))
 }
 
-func queryJettonWalletsTokenInfo(addr_list []models.AccountAddress, conn SQLQueryer, ctx context.Context) (map[models.AccountAddress]models.TokenInfo, []models.AccountAddress, error) {
-	if len(addr_list) == 0 {
-		return map[models.AccountAddress]models.TokenInfo{}, []models.AccountAddress{}, nil
-	}
-
-	query := `SELECT jw.address, jw.owner, jw.balance, jw.jetton 
-			  FROM jetton_wallets jw 
-			  WHERE jw.address = ANY($1::tonaddr[])`
-
-	rows, err := conn.Query(ctx, query, tonaddrArrayParam(addr_list))
+// Look up wallets only for the requested addresses. The token query also
+// needs their masters, including those shared by several wallets.
+func queryJettonWalletsTokenInfo(ctx context.Context, conn SQLQueryer, addresses []models.AccountAddress) (models.Metadata, []string, error) {
+	const query = `SELECT address, owner, balance, jetton FROM jetton_wallets
+		WHERE address = ANY($1::tonaddr[])`
+	params, seen := enrichmentAddressParam(addresses)
+	rows, err := conn.Query(ctx, query, params)
 	if err != nil {
 		return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 	defer rows.Close()
 
-	token_info_map := make(map[models.AccountAddress]models.TokenInfo)
-	additional_addresses := make(map[models.AccountAddress]bool) // Use map to avoid duplicates
-	addr_set := make(map[models.AccountAddress]bool)
-
-	// Convert addr_list to set for quick lookup
-	for _, addr := range addr_list {
-		addr_set[addr] = true
-	}
+	metadata := models.Metadata{}
 	valid := true
-	token_type := "jetton_wallets"
+	tokenType := "jetton_wallets"
 	for rows.Next() {
-		var jetton_wallet_address, jetton_wallet_owner, jetton_walet_jetton models.AccountAddress
+		var wallet, owner, master models.AccountAddress
 		var balance *string
-
-		err := rows.Scan(&jetton_wallet_address, &jetton_wallet_owner, &balance, &jetton_walet_jetton)
-		if err != nil {
+		if err := rows.Scan(&wallet, &owner, &balance, &master); err != nil {
 			return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 		}
 
 		extra := map[string]interface{}{
-			"owner":  jetton_wallet_owner,
-			"jetton": jetton_walet_jetton,
+			"owner":  owner,
+			"jetton": master,
 		}
 		if balance != nil {
 			extra["balance"] = *balance
 		}
 
-		token_info := models.TokenInfo{
-			Address: jetton_wallet_address,
-			Type:    &token_type,
+		appendTokenInfo(metadata, models.TokenInfo{
+			Address: wallet,
+			Type:    &tokenType,
 			Extra:   extra,
-			Indexed: true,
 			Valid:   &valid,
-		}
+		})
 
-		token_info_map[jetton_wallet_address] = token_info
-
-		// Add jetton address to additional addresses if not already in addr_list
-		if !addr_set[jetton_walet_jetton] {
-			additional_addresses[jetton_walet_jetton] = true
+		if !seen[string(master)] {
+			seen[string(master)] = true
+			params = append(params, string(master))
 		}
 	}
 
-	if rows.Err() != nil {
-		return nil, nil, models.IndexError{Code: 500, Message: rows.Err().Error()}
+	if err := rows.Err(); err != nil {
+		return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
-
-	additional_addr_slice := make([]models.AccountAddress, 0, len(additional_addresses))
-	for addr := range additional_addresses {
-		additional_addr_slice = append(additional_addr_slice, addr)
-	}
-
-	return token_info_map, additional_addr_slice, nil
+	return metadata, params, nil
 }
 
 func queryJettonMastersImpl(query string, conn SQLQueryer, settings models.RequestSettings) ([]models.JettonMaster, error) {
