@@ -832,7 +832,9 @@ td::Result<std::vector<schema::AccountState>> ParseQuery::parse_account_states_n
   for (const auto& [addr, state_short] : account_states) {
     auto account_cell_r = state_short.account_cell_hash == none_hash
                               ? account_none : reader.load_cell(state_short.account_cell_hash.as_slice());
-    if (account_cell_r.is_error()) {
+    // A later shard block in this MC may supersede this state. The history
+    // index checks the final LT and hash before the MC enters trace assembly.
+    if (account_cell_r.is_error() || account_cell_r.ok().is_null()) {
       LOG(ERROR) << "Failed to load account state cell " << state_short.account_cell_hash.to_hex();
       continue;
     }

@@ -14,6 +14,7 @@
 #include "TraceAssembler.h"
 #include "InsertManager.h"
 #include "DataParser.h"
+#include "AccountStateHistory.h"
 #include "smc-interfaces/InterfacesDetector.h"
 #include "Otel.h"
 #include "ReplayRun.h"
@@ -37,7 +38,9 @@ private:
   struct AssembledSeqno {
     ParsedBlockPtr block;
     std::shared_ptr<const ParentAccountView> parent_view;
+    account_history::AccountIndexPtr history;
     unsigned retry_delay_seconds{1};
+    bool retrying_history{false};
     bool retrying_insert{false};
   };
   std::unordered_map<std::uint32_t, AssembledSeqno> assembled_seqnos_;
@@ -168,13 +171,17 @@ private:
   void schedule_seqno(std::uint32_t mc_seqno);
   void reschedule_seqno(std::uint32_t mc_seqno, bool silent = false);
   void seqno_fetched(std::uint32_t mc_seqno, schema::MasterchainBlockDataState block_data_state);
-  void seqno_parsed(std::uint32_t mc_seqno, ParsedBlockPtr parsed_block);
-  void seqno_traces_assembled(std::uint32_t mc_seqno, ParsedBlockPtr parsed_block);
+  bool should_collect_token_history(std::uint32_t mc_seqno) const;
+  void seqno_parsed(std::uint32_t mc_seqno, ParsedBlockPtr parsed_block,
+                    td::Result<account_history::AccountIndexPtr> history);
+  void seqno_traces_assembled(std::uint32_t mc_seqno, ParsedBlockPtr parsed_block,
+                              account_history::AccountIndexPtr history);
   using AssembledStage = void (IndexScheduler::*)(std::uint32_t);
   td::Promise<ParsedBlockPtr> detector_promise(std::uint32_t mc_seqno, AssembledStage stage,
                                               AssembledStage next, const char* error_type);
   void detect_interfaces(std::uint32_t mc_seqno);
   void collect_token_history(std::uint32_t mc_seqno);
+  void token_history_collected(std::uint32_t mc_seqno);
   void drain_classify_queue();
   void classify_seqno(std::uint32_t mc_seqno);
   void seqno_trace_classified(std::uint32_t mc_seqno, td::Result<mch::TraceClassificationResult> result,

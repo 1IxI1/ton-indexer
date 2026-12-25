@@ -5,7 +5,6 @@
 #include "BlockInterfacesDetector.h"
 #include "AccountDeltas.h"
 #include "Deployments.h"
-#include "AccountStateHistory.h"
 #include "Statistics.h"
 #include "common/delay.h"
 #include "td/actor/MultiPromise.h"
@@ -620,7 +619,8 @@ void IndexScheduler::seqno_fetched(std::uint32_t mc_seqno, schema::MasterchainBl
 
     // Construct the promise only once a reader is available: destroying an
     // unused promise would enqueue a second retry of the same seqno.
-    auto on_parsed = [SelfId = actor_id(this), mc_seqno](td::Result<ParsedBlockPtr> R) {
+    auto on_parsed = [SelfId = actor_id(this), mc_seqno, collect_history = should_collect_token_history(mc_seqno)]
+                     (td::Result<ParsedBlockPtr> R) {
         if (R.is_error()) {
             auto error = R.move_as_error();
             LOG(ERROR) << "Failed to parse seqno " << mc_seqno << ": " << error;
@@ -628,7 +628,10 @@ void IndexScheduler::seqno_fetched(std::uint32_t mc_seqno, schema::MasterchainBl
                                     std::string("index_postgres.parse_error"), std::move(error), false);
             return;
         }
-        td::actor::send_closure(SelfId, &IndexScheduler::seqno_parsed, mc_seqno, R.move_as_ok());
+        // Build the history index on the parse actor, before ordered assembly.
+        auto block = R.move_as_ok();
+        auto history = account_history::build_index(mc_seqno, *block, collect_history);
+        td::actor::send_closure(SelfId, &IndexScheduler::seqno_parsed, mc_seqno, std::move(block), std::move(history));
     };
 
     td::actor::send_closure(db_scanner_, &DbScanner::get_cell_db_reader, 
@@ -646,13 +649,26 @@ void IndexScheduler::seqno_fetched(std::uint32_t mc_seqno, schema::MasterchainBl
     });
 }
 
-void IndexScheduler::seqno_parsed(std::uint32_t mc_seqno, ParsedBlockPtr parsed_block) {
+bool IndexScheduler::should_collect_token_history(std::uint32_t mc_seqno) const {
+    return (!run_ || mc_seqno >= run_->no_insert_below) && should_insert_seqno(mc_seqno);
+}
+
+void IndexScheduler::seqno_parsed(std::uint32_t mc_seqno, ParsedBlockPtr parsed_block,
+                                 td::Result<account_history::AccountIndexPtr> history) {
     LOG(DEBUG) << "Parsed seqno " << mc_seqno;
     apply_otel_processing_lag(mc_seqno, *parsed_block);
+    if (history.is_error()) {
+        // A missing final state requires a fresh fetch, CellDB reader and parse.
+        // TraceAssembler advances in order and cannot consume the same MC twice.
+        LOG(ERROR) << "Incomplete token history input for seqno " << mc_seqno << ": " << history.error();
+        handle_seqno_failure(mc_seqno, "indexer.token_history_input_error", history.move_as_error(), false);
+        return;
+    }
     finish_seqno_otel_stage(mc_seqno);
     start_seqno_otel_stage(mc_seqno, "assemble_traces");
 
-    auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), mc_seqno](td::Result<ParsedBlockPtr> R) {
+    auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), mc_seqno, history = history.move_as_ok()]
+                                        (td::Result<ParsedBlockPtr> R) mutable {
         if (R.is_error()) {
             auto error = R.move_as_error();
             LOG(ERROR) << "Failed to asseble traces for seqno " << mc_seqno << ": " << error;
@@ -660,18 +676,21 @@ void IndexScheduler::seqno_parsed(std::uint32_t mc_seqno, ParsedBlockPtr parsed_
                                     std::string("index_postgres.trace_assembly_error"), std::move(error), false);
             return;
         }
-        td::actor::send_closure(SelfId, &IndexScheduler::seqno_traces_assembled, mc_seqno, R.move_as_ok());
+        td::actor::send_closure(SelfId, &IndexScheduler::seqno_traces_assembled, mc_seqno, R.move_as_ok(),
+                                std::move(history));
     });
     td::actor::send_closure(trace_assembler_, &TraceAssembler::assemble, mc_seqno, std::move(parsed_block), std::move(P));
 }
 
-void IndexScheduler::seqno_traces_assembled(std::uint32_t mc_seqno, ParsedBlockPtr parsed_block) {
+void IndexScheduler::seqno_traces_assembled(std::uint32_t mc_seqno, ParsedBlockPtr parsed_block,
+                                           account_history::AccountIndexPtr history) {
     LOG(DEBUG) << "Assembled traces for seqno " << mc_seqno;
     finish_seqno_otel_stage(mc_seqno);
     // Publish the parent view exactly once, in assembly order. An interface
     // retry must still read this block's view even if later MCs have finished.
     auto parent_view = std::make_shared<const ParentAccountView>(parents_->observe(mc_seqno, *parsed_block));
-    CHECK(assembled_seqnos_.emplace(mc_seqno, AssembledSeqno{std::move(parsed_block), std::move(parent_view)}).second);
+    CHECK(assembled_seqnos_.emplace(mc_seqno, AssembledSeqno{std::move(parsed_block), std::move(parent_view),
+                                                            std::move(history)}).second);
     detect_interfaces(mc_seqno);
 }
 
@@ -708,18 +727,31 @@ void IndexScheduler::detect_interfaces(std::uint32_t mc_seqno) {
 void IndexScheduler::collect_token_history(std::uint32_t mc_seqno) {
     auto& task = assembled_seqnos_.at(mc_seqno);
     task.parent_view.reset();
-    if (!run_ || (mc_seqno >= run_->no_insert_below && should_insert_seqno(mc_seqno))) {
-        start_seqno_otel_stage(mc_seqno, "collect_token_history");
-        auto& parsed_block = task.block;
-        auto history = account_history::collect_states(mc_seqno, *parsed_block);
-        if (history.is_error()) {
-            stage_failed(mc_seqno, &IndexScheduler::collect_token_history, "indexer.token_history_error", history.move_as_error());
+    if (!task.history) {
+        token_history_collected(mc_seqno);
+        return;
+    }
+    start_seqno_otel_stage(mc_seqno, "collect_token_history");
+    auto promise = detector_promise(mc_seqno, &IndexScheduler::collect_token_history,
+                                    &IndexScheduler::token_history_collected, "indexer.token_history_error");
+    auto collect = [block = task.block, index = task.history, promise = std::move(promise)]
+                   (td::Result<std::shared_ptr<vm::CellDbReader>> reader) mutable {
+        if (reader.is_error()) {
+            promise.set_error(reader.move_as_error());
             return;
         }
-        auto states = history.move_as_ok();
-        parsed_block->jetton_wallet_states_ = std::move(states.jetton_wallets);
-        parsed_block->nft_item_states_ = std::move(states.nft_items);
+        account_history::collect_states_async(std::move(block), std::move(index), reader.move_as_ok(), std::move(promise));
+    };
+    // Retry boundary reads against a fresh snapshot without replaying assembly.
+    if (task.retrying_history && !db_scanner_.empty()) {
+        td::actor::send_closure(db_scanner_, &DbScanner::get_cell_db_reader, td::PromiseCreator::lambda(std::move(collect)));
+    } else {
+        collect(task.block->cell_db_reader_);
     }
+}
+
+void IndexScheduler::token_history_collected(std::uint32_t mc_seqno) {
+    assembled_seqnos_.at(mc_seqno).history.reset();
     if (payload_buffer_) {
         ready_to_classify_.insert(mc_seqno);
         drain_classify_queue();
@@ -1182,7 +1214,9 @@ void IndexScheduler::stage_failed(std::uint32_t mc_seqno, AssembledStage stage, 
     task.retry_delay_seconds = std::min(2 * delay, 60u);
     LOG(ERROR) << error_type << " for seqno " << mc_seqno << ": " << error << "; retrying stage in " << delay << "s";
     fail_seqno_otel_trace(mc_seqno, error_type, error, false);
-    if (stage == &IndexScheduler::insert_seqno) {
+    if (stage == &IndexScheduler::collect_token_history) {
+        task.retrying_history = true;
+    } else if (stage == &IndexScheduler::insert_seqno) {
         // A queued insert normally releases its processing slot before the DB
         // acknowledgment. Charge failed inserts to admission until committed;
         // repeated queue acknowledgments must not admit unbounded new blocks.

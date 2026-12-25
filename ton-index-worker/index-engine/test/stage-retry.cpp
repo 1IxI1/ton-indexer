@@ -7,8 +7,8 @@
 
 namespace {
 
-// Transient read of the pre-state needed by token history. An insert retry
-// must not collect history a third time.
+// Fail the first read of a boundary state. An insert retry must not collect
+// history a third time.
 class FlakyReader final : public vm::CellDbReader {
  public:
   const block::StdAddress account{-1, td::Bits256::ones()};
@@ -35,6 +35,8 @@ struct Results {
   unsigned attempts[4]{};
   std::weak_ptr<ParsedBlock> blocks[4];
   std::shared_ptr<FlakyReader> reader = std::make_shared<FlakyReader>();
+  ParsedBlockPtr prewarm;
+  bool retry_final_state = false;
   bool finished = false;
 };
 
@@ -58,6 +60,14 @@ class FlakyInsert final : public InsertManagerInterface {
     CHECK(block->jetton_wallet_states_ && block->nft_item_states_ && block->account_deltas_ && block->deployments_);
     queued.set_value(QueueState{});
     auto attempt = ++results_.attempts[seqno];
+    if (results_.retry_final_state) {
+      CHECK(attempt == 1 && block->classification_);
+      if (seqno == 2) {
+        CHECK(block->account_states_.size() == 1 && block->account_states_.front().account_status == "active");
+      }
+      inserted.set_value({true});
+      return;
+    }
     if (seqno == 2 && attempt == 1) {
       retry_after_ = td::Timestamp::in(0.5);
       inserted.set_error(td::Status::Error("injected insert failure after queue ack"));
@@ -97,7 +107,8 @@ class IndexSchedulerRetryTest final : public IndexScheduler {
   IndexSchedulerRetryTest(std::string dir, Results& results, mch::ReplayRun run,
                           std::shared_ptr<const mch::MchEnginePrep> prep,
                           td::Promise<mch::RunReport> done)
-      : IndexScheduler({}, {}, {}, std::move(dir), 0, 0, false, 32, {}, 10, nullptr, 0, {}, false,
+      : IndexScheduler({}, {}, {}, std::move(dir), results.retry_final_state ? 2 : 0, results.retry_final_state ? 3 : 0,
+                       false, 32, {}, 10, nullptr, 0, {}, false,
                        std::move(run), std::move(prep), std::move(done)), results_(results) {}
   void start_up() override {
     IndexScheduler::start_up();
@@ -111,7 +122,17 @@ class IndexSchedulerRetryTest final : public IndexScheduler {
     last_known_seqno_ = 3;
     td::actor::send_closure(trace_assembler_, &TraceAssembler::set_expected_seqno, 1);
     auto config = test_smc_config(100, {}, {{1, vm::CellBuilder().store_zeroes(256).finalize()}});
-    for (unsigned seqno : {3, 2, 1}) {
+    std::deque<std::uint32_t> input{3, 2, 1};
+    while (!input.empty() || !queued_seqnos_.empty()) {
+      // Stand in for the node fetch: a retry must be admitted by the real
+      // scheduler queue and must build a new ParsedBlock from another read.
+      if (!queued_seqnos_.empty()) {
+        CHECK(results_.retry_final_state && queued_seqnos_.front() == 2 && results_.reader->reads == 1);
+        CHECK(results_.blocks[2].expired() && !assembled_seqnos_.contains(2));
+      }
+      auto& queue = queued_seqnos_.empty() ? input : queued_seqnos_;
+      const auto seqno = queue.front();
+      queue.pop_front();
       auto parsed = std::make_shared<ParsedBlock>();
       parsed->mc_block_.config_ = config;
       auto& mc = parsed->blocks_.emplace_back();
@@ -124,10 +145,21 @@ class IndexSchedulerRetryTest final : public IndexScheduler {
       tx.account = results_.reader->account;
       tx.mc_seqno = seqno;
       tx.orig_status = tx.end_status = schema::AccountStatus::nonexist;
+      if (seqno == 1) {
+        results_.prewarm = parsed;
+      }
       if (seqno == 2) {
         tx.orig_status = schema::AccountStatus::active;
         tx.account_state_hash_before = results_.reader->root->get_hash().bits();
         parsed->cell_db_reader_ = results_.reader;
+        if (results_.retry_final_state) {
+          tx.end_status = schema::AccountStatus::active;
+          tx.lt = 200;
+          tx.account_state_hash_after = tx.account_state_hash_before;
+          tx.description.emplace<schema::TransactionDescr_tick_tock>();
+          parsed->account_states_ = ParseQuery::parse_account_states_new(tx.account.workchain, 100,
+              {{tx.account.addr, {tx.account_state_hash_after, tx.lt, tx.hash}}}, *results_.reader).move_as_ok();
+        }
       }
       if (seqno == 3) {
         // The tick needs historical Elector cells that are unavailable for MC 3.
@@ -147,14 +179,19 @@ class IndexSchedulerRetryTest final : public IndexScheduler {
         mc.transactions.push_back(std::move(recover));
       }
       results_.blocks[seqno] = parsed;
-      processing_seqnos_.insert(seqno);
+      CHECK(processing_seqnos_.insert(seqno).second);
       timers_[seqno] = td::Timer();
-      seqno_parsed(seqno, std::move(parsed));
+      auto index = account_history::build_index(seqno, *parsed, should_collect_token_history(seqno));
+      seqno_parsed(seqno, std::move(parsed), std::move(index));
     }
   }
   void tear_down() override {
     CHECK(queued_seqnos_.empty() && processing_seqnos_.empty() && assembled_seqnos_.empty() && timers_.empty());
     CHECK(contiguous_indexed_seqno_ == 3 && indexed_seqnos_.empty() && indexed_total_ == 3);
+    CHECK(results_.prewarm->traces_.size() == 1);
+    CHECK(!results_.prewarm->jetton_wallet_states_ && !results_.prewarm->nft_item_states_);
+    results_.prewarm.reset();
+    if (run_) CHECK(next_classify_seqno_ == 4 && ready_to_classify_.empty());
     results_.finished = true;
     td::actor::SchedulerContext::get().stop();
   }
@@ -162,6 +199,24 @@ class IndexSchedulerRetryTest final : public IndexScheduler {
   Results& results_;
   td::actor::ActorOwn<FlakyInsert> insert_;
 };
+
+static void test_final_state_retry(const std::string& dir) {
+  Results results;
+  results.retry_final_state = true;
+  mch::ReplayRun run;
+  run.scan_from = 1;
+  run.no_insert_below = run.classify_from = 2;
+  run.classify_to = run.scan_to = 3;
+  td::actor::Scheduler scheduler({td::actor::Scheduler::NodeInfo{2}});
+  scheduler.run_in_context([&] {
+    auto prep = mch::make_engine_prep().move_as_ok();
+    td::actor::create_actor<IndexSchedulerRetryTest>("final_state_retry", dir, std::ref(results), std::move(run),
+                                                    prep, td::Promise<mch::RunReport>{}).release();
+  });
+  scheduler.run();
+  CHECK(results.finished && results.reader->reads == 2);
+  CHECK(results.attempts[1] == 0 && results.attempts[2] == 1 && results.attempts[3] == 1);
+}
 
 // Reuse the same three parsed blocks with the production manual worker.
 // MC 2 has no selections. MC 3 has two traces, only its tick is requested.
@@ -272,6 +327,7 @@ int main() {
   for (auto& weak : results.blocks) {
     CHECK(weak.expired());
   }
+  test_final_state_retry(dir);
   test_manual_replay(dir);
   td::rmrf(dir).ensure();
   test_interface_scope(std::nullopt, 3);

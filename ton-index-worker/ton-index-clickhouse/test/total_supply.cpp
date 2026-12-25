@@ -10,7 +10,9 @@
 #include "TokenStatesStorage.h"
 #include "ValidatorRoundResultsStorage.h"
 #include "AccountStateHistory.h"
+#include "common/checksum.h"
 #include "convert-utils.h"
+#include "parse_contract_methods.h"
 #include "../../tondb-scanner/test/smc-fixture.h"
 #include "vm/cp0.h"
 #include "vm/db/DynamicBagOfCellsDb.h"
@@ -327,24 +329,39 @@ class HistoryCellReader final : public vm::CellDbReader {
 public:
     std::unordered_map<std::string, td::Ref<vm::Cell>> cells;
     std::vector<std::string> reads;
+    std::vector<std::size_t> batches;
+    bool truncate = false;
 
     void add(const td::Ref<vm::Cell>& cell) {
         cells[cell->get_hash().as_slice().str()] = cell;
     }
     td::Result<td::Ref<vm::DataCell>> load_cell(td::Slice hash) override {
         reads.push_back(hash.str());
+        return lookup(hash);
+    }
+    td::Result<std::vector<td::Ref<vm::DataCell>>> load_bulk(td::Span<td::Slice> hashes) override {
+        batches.push_back(hashes.size());
+        std::vector<td::Ref<vm::DataCell>> roots;
+        for (auto hash : hashes) {
+            TRY_RESULT(root, lookup(hash));
+            roots.push_back(std::move(root));
+        }
+        if (truncate) roots.pop_back();
+        return roots;
+    }
+    td::Ref<vm::Cell> create_unloaded_cell(const td::Ref<vm::Cell>& cell, int) override {
+        return cell;
+    }
+
+private:
+    td::Result<td::Ref<vm::DataCell>> lookup(td::Slice hash) {
         auto found = cells.find(hash.str());
         if (found == cells.end()) {
             return td::Status::Error("Unexpected history cell read");
         }
+        if (found->second.is_null()) return td::Ref<vm::DataCell>{};
         TRY_RESULT(cell, found->second->load_cell());
         return cell.data_cell;
-    }
-    td::Result<std::vector<td::Ref<vm::DataCell>>> load_bulk(td::Span<td::Slice>) override {
-        return td::Status::Error("Unexpected history bulk read");
-    }
-    td::Ref<vm::Cell> create_unloaded_cell(const td::Ref<vm::Cell>& cell, int) override {
-        return cell;
     }
 };
 
@@ -390,8 +407,10 @@ void check_jetton_history() {
     parsed.account_states_.push_back(state);
     auto reader = std::make_shared<HistoryCellReader>();
     parsed.cell_db_reader_ = reader;
-    auto before = test_active_account(address, state.code);
+    auto before = test_active_account(address, state.code, state.data);
     reader->add(before);
+    parsed.account_states_.back().hash = before->get_hash().bits();
+    parsed.blocks_[1].transactions[0].account_state_hash_after = before->get_hash().bits();
     // The input blocks are deliberately out of order. Only the first tx's
     // before-hash is present in the reader; the last tx's before-state is absent.
     parsed.blocks_[2].transactions[0].account_state_hash_before = before->get_hash().bits();
@@ -410,6 +429,41 @@ void check_jetton_history() {
     auto columns = jetton_history::states_block(rows);
     CHECK(columns.GetColumnCount() == 6 && columns.GetRowCount() == 1);
     CHECK(columns[5]->As<clickhouse::ColumnNullable>()->Nested()->As<clickhouse::ColumnString>()->At(0) == amount);
+    CHECK(reader->reads.empty());
+
+    // At the next boundary the wallet is still active, but SETCODE in the
+    // earlier shard block removed the getter. A later transfer must not hide it.
+    auto ordinary_code = test_method_dispatcher(42, throw11);
+    auto after = test_active_account(address, ordinary_code, state.data);
+    ParsedBlock changed;
+    changed.cell_db_reader_ = reader;
+    changed.blocks_ = parsed.blocks_;
+    changed.blocks_.front().seqno = 11;
+    for (auto& block : changed.blocks_) {
+        block.mc_block_seqno = 11;
+        for (auto& tx : block.transactions) {
+            tx.mc_seqno = 11;
+            tx.lt += 200;
+            tx.account_state_hash_after = after->get_hash().bits();
+        }
+    }
+    auto& set_code = changed.blocks_[2].transactions[0].description.emplace<schema::TransactionDescr_ord>();
+    auto& action = set_code.action.emplace();
+    action.success = true;
+    action.spec_actions = 1;
+    changed.account_states_.push_back(
+        ParseQuery::parse_account(after, mc.gen_utime, td::Bits256::zero(), 400).move_as_ok());
+    changed.token_detection_[address] = {false, false};
+    auto closed = account_history::collect_states(11, changed).move_as_ok();
+    CHECK(closed.jetton_wallets.size() == 1 && closed.nft_items.empty());
+    const auto& row = closed.jetton_wallets.front();
+    CHECK(row.mc_seqno == 11 && row.last_tx_lt == 400 && row.existing == false && row.balance.is_null());
+    CHECK(reader->reads == std::vector<std::string>{before->get_hash().as_slice().str()});
+    std::swap(changed.blocks_[1], changed.blocks_[2]);
+    changed.token_detection_[address].jetton_wallet.reset();
+    auto uncertain = account_history::collect_states(11, changed).move_as_ok().jetton_wallets;
+    CHECK(uncertain.size() == 1 && !uncertain.front().existing && uncertain.front().balance.is_null());
+    reader->reads.clear();
 
     // A failed final-state load must not silently carry forward the older state.
     parsed.account_states_.back().last_trans_lt = 100;
@@ -444,17 +498,17 @@ void check_jetton_history() {
     CHECK(reader->reads.empty());
 
     // An ordinary active account emits neither false nor unknown observations.
-    auto ordinary_code = test_method_dispatcher(42, throw11);
     parsed.account_states_.back().code = ordinary_code;
     parsed.account_states_.back().code_hash = ordinary_code->get_hash().bits();
     parsed.token_detection_[address].jetton_wallet = false;
     CHECK(account_history::collect_states(10, parsed).move_as_ok().jetton_wallets.empty());
     parsed.token_detection_[address].jetton_wallet.reset();
     CHECK(account_history::collect_states(10, parsed).move_as_ok().jetton_wallets.empty());
-    // Even a potential SETCODE is not a reason to read before-state while active.
+    // A failed action phase cannot have installed new code.
     schema::TransactionDescr_ord setcode{};
     setcode.action.emplace();
     setcode.action->spec_actions = 1;
+    setcode.action->success = false;
     parsed.blocks_[1].transactions[0].description = setcode;
     CHECK(account_history::collect_states(10, parsed).move_as_ok().jetton_wallets.empty());
     CHECK(reader->reads.empty());
@@ -514,6 +568,99 @@ void check_jetton_history() {
     known_library = account_history::collect_states(10, parsed).move_as_ok().jetton_wallets;
     CHECK(known_library.size() == 1 && known_library[0].existing == false);
     CHECK(reader->reads == std::vector<std::string>{library_before->get_hash().as_slice().str()});
+}
+
+void check_history_batches() {
+    ParsedBlock parsed;
+    auto& mc = parsed.blocks_.emplace_back();
+    mc.workchain = -1;
+    mc.mc_block_workchain = -1;
+    mc.seqno = 10;
+    mc.mc_block_seqno = 10;
+    auto reader = std::make_shared<HistoryCellReader>();
+    parsed.cell_db_reader_ = reader;
+    auto body = vm::CellBuilder().store_long(0xf20b, 16).finalize();
+    auto code = test_methods_dispatcher({{97026, body}, {102351, body}});
+    for (unsigned i = 0; i < 258; ++i) {
+        auto& tx = mc.transactions.emplace_back();
+        tx.account = block::StdAddress(-1, td::sha256_bits256(std::to_string(i)));
+        tx.mc_seqno = 10;
+        tx.lt = 100 + i;
+        tx.orig_status = schema::active;
+        tx.end_status = i % 2 ? schema::frozen : schema::nonexist;
+        auto root = test_active_account(tx.account, code);
+        reader->add(root);
+        tx.account_state_hash_before = root->get_hash().bits();
+    }
+    auto collect = [&] { return account_history::collect_states(10, parsed); };
+    auto states = collect().move_as_ok();
+    CHECK(reader->reads.empty() && reader->batches == std::vector<std::size_t>({128, 128, 2}));
+    auto check = [&](const auto& rows) {
+        std::unordered_map<block::StdAddress, std::uint64_t> expected;
+        for (const auto& tx : mc.transactions) expected.emplace(tx.account, tx.lt);
+        for (const auto& row : rows) {
+            CHECK(row.existing == false && row.valid() && row.mc_seqno == 10);
+            CHECK(expected.at(row.account) == row.last_tx_lt);
+            expected.erase(row.account);
+        }
+        CHECK(expected.empty());
+    };
+    check(states.jetton_wallets);
+    check(states.nft_items);
+
+    reader->truncate = true;
+    CHECK(collect().is_error());
+    reader->truncate = false;
+    auto& first = mc.transactions.front().account_state_hash_before;
+    const auto key = first.as_slice().str();
+    reader->cells.erase(key);
+    CHECK(collect().is_error());
+    reader->cells[key].clear();
+    CHECK(collect().is_error());
+    const auto other = mc.transactions.back().account_state_hash_before;
+    reader->cells[key] = reader->cells.at(other.as_slice().str());
+    CHECK(collect().is_error());  // wrong hash
+    first = other;
+    CHECK(collect().is_error());  // matching hash, wrong address
+}
+
+void check_history_method_cache() {
+    ParsedBlock parsed;
+    auto& mc = parsed.blocks_.emplace_back();
+    mc.workchain = -1;
+    mc.mc_block_workchain = -1;
+    mc.seqno = 10;
+    mc.mc_block_seqno = 10;
+    for (unsigned i = 0; i < 1000; ++i) {
+        auto& tx = mc.transactions.emplace_back();
+        tx.account = block::StdAddress(-1, td::sha256_bits256(std::to_string(i)));
+        tx.mc_seqno = 10;
+        tx.lt = i + 1;
+        tx.orig_status = tx.end_status = schema::active;
+        auto& state = parsed.account_states_.emplace_back();
+        state.account = tx.account;
+        state.account_status = "active";
+        state.last_trans_lt = tx.lt;
+        state.hash = tx.account_state_hash_after;
+        parsed.token_detection_[tx.account] = {false, false};
+    }
+    auto body = vm::CellBuilder().store_long(0xf20b, 16).finalize();
+    std::vector<std::pair<unsigned, td::Ref<vm::Cell>>> methods;
+    for (unsigned id = 1; id <= 256; ++id) methods.emplace_back(id, body);
+    auto check = [&](td::Ref<vm::Cell> code, bool unknown) {
+        for (auto& state : parsed.account_states_) {
+            state.code = code;
+            state.code_hash = code->get_hash().bits();
+        }
+        auto before = contract_methods_cache_stats();
+        auto states = account_history::collect_states(10, parsed).move_as_ok();
+        auto after = contract_methods_cache_stats();
+        CHECK(states.jetton_wallets.empty() && states.nft_items.empty());
+        CHECK(after.hits + after.misses == before.hits + before.misses + 1);
+        CHECK(after.errors == before.errors + (unknown ? 1 : 0));
+    };
+    check(test_methods_dispatcher(methods), false);
+    check(body, true);  // unrecognized dispatcher: cache failure only for this MC
 }
 
 void check_nft_history() {
@@ -701,6 +848,8 @@ int main(int argc, char** argv) {
     check_final_interface_state();
     check_jetton_detection_status();
     check_jetton_history();
+    check_history_batches();
+    check_history_method_cache();
     check_nft_history();
     check_validator_storage();
     check_detector_caches();
