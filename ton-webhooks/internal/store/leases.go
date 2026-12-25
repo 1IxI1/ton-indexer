@@ -45,13 +45,23 @@ func lockBatch(ctx context.Context, tx pgx.Tx, ids []string, skip bool) ([]strin
 // ClaimNetwork serves both streams in the same ordered queue, starting after a
 // subscription ID and wrapping around so repeated claims rotate fairly.
 func (s *Postgres) ClaimNetwork(ctx context.Context, worker string, limit int, ttl time.Duration, network domain.Network, after string) ([]Claim, error) {
+	return s.claimNetwork(ctx, worker, limit, ttl, network, after, false)
+}
+
+// ClaimPending uses the same rotating queue while scans are paused. Only
+// deliveries that can drain the backlog need a resident slot in this case.
+func (s *Postgres) ClaimPending(ctx context.Context, worker string, limit int, ttl time.Duration, network domain.Network, after string) ([]Claim, error) {
+	return s.claimNetwork(ctx, worker, limit, ttl, network, after, true)
+}
+
+func (s *Postgres) claimNetwork(ctx context.Context, worker string, limit int, ttl time.Duration, network domain.Network, after string, pendingOnly bool) ([]Claim, error) {
 	if network != domain.Mainnet && network != domain.Testnet || worker == "" || limit < 1 || limit > BatchSize || !validTTL(ttl) {
 		return nil, ErrInvalid
 	}
 	var out []Claim
 	wrap := after != ""
 	for len(out) < limit {
-		batch, last, more, err := s.claimBatch(ctx, worker, limit-len(out), ttl, after, network)
+		batch, last, more, err := s.claimBatch(ctx, worker, limit-len(out), ttl, after, network, pendingOnly)
 		if err != nil {
 			return out, err
 		}
@@ -67,17 +77,22 @@ func (s *Postgres) ClaimNetwork(ctx context.Context, worker string, limit int, t
 	}
 	return out, nil
 }
-func (s *Postgres) claimBatch(ctx context.Context, worker string, limit int, ttl time.Duration, after string, network domain.Network) ([]Claim, string, bool, error) {
+func (s *Postgres) claimBatch(ctx context.Context, worker string, limit int, ttl time.Duration, after string, network domain.Network, pendingOnly bool) ([]Claim, string, bool, error) {
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, "", false, err
 	}
 	defer rollback(tx)
-	// A pending batch waiting for its retry has nothing to do yet; holding it
-	// would only take a resident slot. It becomes claimable when due.
-	rows, err := tx.Query(ctx, `select s.id::text from subscriptions s join owners o on o.id=s.owner join leases l on l.subscription_id=s.id
+	// Filter before LIMIT so a long prefix of idle subscriptions cannot hide
+	// due deliveries. Recheck the retry deadline after locking as well.
+	eligible := ` from subscriptions s join owners o on o.id=s.owner join leases l on l.subscription_id=s.id
+ left join pending_batches p on p.subscription_id=s.id
  where s.status='active' and not o.suspended and (l.lease_until is null or l.lease_until<=clock_timestamp())
- and not exists(select 1 from pending_batches p where p.subscription_id=s.id and p.next_attempt_at>clock_timestamp())
+ and (p.next_attempt_at is null or p.next_attempt_at<=clock_timestamp())`
+	if pendingOnly {
+		eligible += ` and p.subscription_id is not null`
+	}
+	rows, err := tx.Query(ctx, `select s.id::text`+eligible+`
  and ($1::uuid is null or s.id>$1::uuid) and s.network=$3 order by s.id limit $2`, nilUUID(after), BatchSize, network)
 	if err != nil {
 		return nil, "", false, err
@@ -97,9 +112,7 @@ func (s *Postgres) claimBatch(ctx context.Context, worker string, limit int, ttl
 	// Fresh statement after all locks; no cursor/status from candidate discovery
 	// is reused. Load only the fields required for the returned worker guards.
 	rows, err = tx.Query(ctx, `with eligible as (
- select s.id from subscriptions s join owners o on o.id=s.owner join leases l on l.subscription_id=s.id
- where s.id=any($1::uuid[]) and s.status='active' and not o.suspended
- and (l.lease_until is null or l.lease_until<=clock_timestamp()) order by s.id limit $4
+ select s.id`+eligible+` and s.id=any($1::uuid[]) order by s.id limit $4
  ) update leases l set worker_id=$2,lease_token=l.lease_token+1,lease_until=clock_timestamp()+$3*interval '1 second'
  from eligible e,subscriptions s,delivery_state d where l.subscription_id=e.id and s.id=e.id and d.subscription_id=e.id
  returning l.subscription_id::text,s.config_version,d.cursor,l.lease_token,l.lease_until`, ids, worker, durationSeconds(ttl), limit)

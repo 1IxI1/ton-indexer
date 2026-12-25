@@ -4,48 +4,33 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/jackc/pgx/v5"
 	"slices"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/toncenter/ton-indexer/ton-webhooks/internal/domain"
 )
 
-func (s *Postgres) SavePending(ctx context.Context, g Guard, p Pending) error {
-	if p.DeliveryID == "" || len(p.Body) == 0 || p.EventCount <= 0 {
-		return ErrInvalid
-	}
-	if err := forward(g.ExpectedCursor, p.CursorTo); err != nil {
-		return err
-	}
+type progressInput struct {
+	ID      string          `json:"id"`
+	Worker  string          `json:"worker"`
+	Token   int64           `json:"token"`
+	Version int64           `json:"version"`
+	From    json.RawMessage `json:"from_cursor"`
+	To      json.RawMessage `json:"to_cursor"`
+	// Only pending deliveries have a body. Its bytes travel separately from JSON.
+	WebhookID  string `json:"webhook_id,omitempty"`
+	EventCount int    `json:"event_count,omitempty"`
+	BodyIndex  int    `json:"body_index,omitempty"`
+}
+
+func encodeProgress(g Guard, cursor domain.Cursor) (progressInput, error) {
 	from, err := encodeCursor(g.ExpectedCursor)
 	if err != nil {
-		return err
+		return progressInput{}, err
 	}
-	to, err := encodeCursor(p.CursorTo)
-	if err != nil {
-		return err
-	}
-	tx, err := s.begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer rollback(tx)
-	r, err := s.workerRow(ctx, tx, g)
-	if err != nil {
-		return err
-	}
-	if err = r.scanGuard(g); err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `insert into pending_batches(subscription_id,config_version,webhook_id,from_cursor,to_cursor,body,event_count,body_bytes) values($1::uuid,$2,$3,$4,$5,$6,$7,$8)`, g.SubscriptionID, g.ConfigVersion, p.DeliveryID, from, to, p.Body, p.EventCount, len(p.Body))
-	if err != nil {
-		return err
-	}
-	if err = clearBlocked(ctx, tx, r); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	to, err := encodeCursor(cursor)
+	return progressInput{ID: g.SubscriptionID, Worker: g.WorkerID, Token: g.LeaseToken, Version: g.ConfigVersion, From: from, To: to}, err
 }
 
 // Checkpoint skips stale guards. A failed SQL chunk does not stop later chunks.
@@ -84,27 +69,35 @@ func (s *Postgres) Checkpoint(ctx context.Context, checkpoints []Checkpoint) ([]
 	return out, errors.Join(failures...)
 }
 func (s *Postgres) checkpointBatch(ctx context.Context, checkpoints []Checkpoint) ([]Checkpoint, error) {
-	type input struct {
-		ID      string          `json:"id"`
-		Worker  string          `json:"worker"`
-		Token   int64           `json:"token"`
-		Version int64           `json:"version"`
-		From    json.RawMessage `json:"from_cursor"`
-		To      json.RawMessage `json:"to_cursor"`
-	}
-	ids := make([]string, len(checkpoints))
-	inputs := make([]input, len(checkpoints))
+	inputs := make([]progressInput, len(checkpoints))
 	for i, c := range checkpoints {
-		from, err := encodeCursor(c.Guard.ExpectedCursor)
+		input, err := encodeProgress(c.Guard, c.To)
 		if err != nil {
 			return nil, err
 		}
-		to, err := encodeCursor(c.To)
-		if err != nil {
-			return nil, err
+		inputs[i] = input
+	}
+	saved, err := s.writeProgress(ctx, inputs, false, `update delivery_state d set cursor=e.to_cursor,updated_at=clock_timestamp()
+ from eligible e where d.subscription_id=e.id returning d.subscription_id::text`)
+	if err != nil {
+		return nil, err
+	}
+	var out []Checkpoint
+	for _, c := range checkpoints {
+		if saved[c.Guard.SubscriptionID] {
+			out = append(out, c)
 		}
-		ids[i] = c.Guard.SubscriptionID
-		inputs[i] = input{ids[i], c.Guard.WorkerID, c.Guard.LeaseToken, c.Guard.ConfigVersion, from, to}
+	}
+	return out, nil
+}
+
+// Empty progress and pending bodies share the scan guard. Take ordered locks
+// first, then read the current cursor and pending state in a fresh statement
+// so an ACK or configuration change committed during a lock wait is visible.
+func (s *Postgres) writeProgress(ctx context.Context, inputs []progressInput, skipBusy bool, statement string, args ...any) (map[string]bool, error) {
+	ids := make([]string, len(inputs))
+	for i, input := range inputs {
+		ids[i] = input.ID
 	}
 	raw, err := json.Marshal(inputs)
 	if err != nil {
@@ -115,22 +108,21 @@ func (s *Postgres) checkpointBatch(ctx context.Context, checkpoints []Checkpoint
 		return nil, err
 	}
 	defer rollback(tx)
-	ids, err = lockBatch(ctx, tx, ids, false)
+	ids, err = lockBatch(ctx, tx, ids, skipBusy)
 	if err != nil {
 		return nil, err
 	}
-	// Locks were acquired by earlier statements. Check current guards and persist
-	// previously verified empty progress, independently of source readiness.
-	rows, err := tx.Query(ctx, `with eligible as materialized (
- select s.id,g.to_cursor from
- jsonb_to_recordset($2::jsonb) as g(id uuid,worker text,token bigint,version bigint,from_cursor jsonb,to_cursor jsonb)
+	const eligible = `with eligible as materialized (
+ select s.owner,g.* from
+ jsonb_to_recordset($2::jsonb) as g(id uuid,worker text,token bigint,version bigint,from_cursor jsonb,to_cursor jsonb,
+ webhook_id text,event_count integer,body_index integer)
  join subscriptions s on s.id=g.id join owners o on o.id=s.owner
  join delivery_state d on d.subscription_id=s.id join leases l on l.subscription_id=s.id
  where s.id=any($1::uuid[]) and s.status='active' and not o.suspended
- and s.config_version=g.version and d.cursor=g.from_cursor and l.worker_id=g.worker and l.lease_token=g.token
+ and s.config_version=g.version and d.cursor=g.from_cursor and g.worker<>'' and l.worker_id=g.worker and l.lease_token=g.token
  and l.lease_until>clock_timestamp() and not exists(select 1 from pending_batches p where p.subscription_id=s.id)
- ) update delivery_state d set cursor=e.to_cursor,updated_at=clock_timestamp()
- from eligible e where d.subscription_id=e.id returning d.subscription_id::text`, ids, raw)
+ ) `
+	rows, err := tx.Query(ctx, eligible+statement, append([]any{ids, raw}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -145,13 +137,7 @@ func (s *Postgres) checkpointBatch(ctx context.Context, checkpoints []Checkpoint
 	for _, id := range applied {
 		saved[id] = true
 	}
-	var out []Checkpoint
-	for _, c := range checkpoints {
-		if saved[c.Guard.SubscriptionID] {
-			out = append(out, c)
-		}
-	}
-	return out, nil
+	return saved, nil
 }
 
 // ScanProgress is worker-local empty progress, never an API cursor. It performs
@@ -186,7 +172,14 @@ func (p *ScanProgress) Advance(g Guard, to domain.Cursor) error {
 // every scheduler tick.
 func (p *ScanProgress) Postpone(now time.Time) { p.checkpointAt = now }
 func (p *ScanProgress) Cursor() domain.Cursor  { return p.scan }
+
+// Checkpoint returns only verified, unsaved progress, even before the interval
+// elapses. A newly claimed subscription may not yet have been observed.
+func (p *ScanProgress) Checkpoint() (Checkpoint, bool) {
+	return Checkpoint{p.guard, p.scan}, p.initialized && p.scan != p.guard.ExpectedCursor
+}
 func (p *ScanProgress) Due(now time.Time) (Checkpoint, bool) {
-	return Checkpoint{p.guard, p.scan}, p.initialized && p.scan != p.guard.ExpectedCursor && !now.Before(p.checkpointAt.Add(CheckpointInterval))
+	cp, advanced := p.Checkpoint()
+	return cp, advanced && !now.Before(p.checkpointAt.Add(CheckpointInterval))
 }
 func (p *ScanProgress) Guard() Guard { return p.guard }

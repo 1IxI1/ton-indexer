@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/toncenter/ton-indexer/ton-webhooks/internal/domain"
 )
 
@@ -95,6 +96,7 @@ func (s *Postgres) cleanupBatch(ctx context.Context) (int64, error) {
 	}
 	defer rollback(tx)
 	var deleted int64
+	var batch pgx.Batch
 	for _, q := range []string{
 		`delete from delivery_log where id in(select id from delivery_log where attempted_at<clock_timestamp()-interval '7 days' order by attempted_at limit 1000 for update skip locked)`,
 		`delete from outbox where id in(select id from outbox where acked_at<clock_timestamp()-interval '7 days' order by acked_at limit 1000 for update skip locked)`,
@@ -102,11 +104,13 @@ func (s *Postgres) cleanupBatch(ctx context.Context) (int64, error) {
 		`delete from outbox where id in(select id from outbox where acked_at is null and created_at<clock_timestamp()-interval '7 days' limit 1000 for update skip locked)`,
 		`delete from idempotency_keys where (owner,method,path,key) in(select owner,method,path,key from idempotency_keys where expires_at<=clock_timestamp() order by expires_at limit 1000 for update skip locked)`,
 	} {
-		tag, err := tx.Exec(ctx, q)
-		if err != nil {
-			return 0, err
-		}
-		deleted += tag.RowsAffected()
+		batch.Queue(q).Exec(func(tag pgconn.CommandTag) error {
+			deleted += tag.RowsAffected()
+			return nil
+		})
+	}
+	if err := tx.SendBatch(ctx, &batch).Close(); err != nil {
+		return 0, err
 	}
 	return deleted, tx.Commit(ctx)
 }

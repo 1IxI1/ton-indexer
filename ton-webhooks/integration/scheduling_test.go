@@ -204,6 +204,12 @@ func TestSharedJettonDirections(t *testing.T) {
 func TestPressureKeepsPendingAndIdempotency(t *testing.T) {
 	f := newServiceFixture(t)
 	rf := newReaderFixture(t)
+	// With 64 resident slots, the due delivery used to wait for 101 rotations
+	// behind these idle subscriptions. Start them after preparing the tail.
+	var idle []store.CreatedSubscription
+	for i := range 164 {
+		idle = append(idle, f.create(t, fmt.Sprintf("idle-%d", i)))
+	}
 	cmd := createCommand("alice", "pressure")
 	c, err := f.s.CreatePaused(f.ctx, cmd)
 	storeOK(t, err)
@@ -211,6 +217,17 @@ func TestPressureKeepsPendingAndIdempotency(t *testing.T) {
 	p := pending(g, "stored")
 	storeOK(t, f.s.SavePending(f.ctx, g, p))
 	storeOK(t, f.s.Release(f.ctx, g))
+	for _, sub := range idle {
+		_, err = f.s.Resume(f.ctx, ref(sub))
+		storeOK(t, err)
+	}
+	f.exec(t, `update pending_batches set next_attempt_at=clock_timestamp()+interval '1 hour'`)
+	claims, err := f.s.ClaimPending(f.ctx, "pressure", store.BatchSize, time.Minute, domain.Mainnet, "")
+	storeOK(t, err)
+	if len(claims) != 0 {
+		t.Fatal("pressure claimed idle or delayed work", claims)
+	}
+	f.exec(t, `update pending_batches set next_attempt_at=clock_timestamp()`)
 	limited, err := store.New(f.pool, f.key, 1)
 	storeOK(t, err)
 	replay, err := limited.CreatePaused(f.ctx, cmd)
@@ -227,10 +244,7 @@ func TestPressureKeepsPendingAndIdempotency(t *testing.T) {
 		t.Fatal(status, string(raw))
 	}
 	// An immutable preexisting batch is delivered even when source scans cannot
-	// fit the watermark. Hold its ACK to observe that the new subscription stays put.
-	newSub := f.create(t, "waiting")
-	_, err = f.s.Resume(f.ctx, ref(newSub))
-	storeOK(t, err)
+	// fit the watermark. Hold its ACK to observe that idle subscriptions stay put.
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int32
@@ -256,7 +270,7 @@ func TestPressureKeepsPendingAndIdempotency(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("pending blocked by pressure")
 	}
-	if state := f.get(t, newSub); state.Cursor != complete(99) || state.Pending != nil {
+	if state := f.get(t, idle[0]); state.Cursor != complete(99) || state.Pending != nil || state.Lease.Guard.WorkerID != "" {
 		t.Fatal("scan admitted under pressure", state)
 	}
 	// Finish the attempted delivery with a retryable failure before shutdown.

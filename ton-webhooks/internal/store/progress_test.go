@@ -12,6 +12,9 @@ func TestPostponedCheckpointWaitsFullInterval(t *testing.T) {
 	g := Guard{SubscriptionID: "s", WorkerID: "w", LeaseToken: 1, ConfigVersion: 1, ExpectedCursor: start}
 	now := time.Unix(1000, 0)
 	var p ScanProgress
+	if _, ok := p.Checkpoint(); ok {
+		t.Fatal("unobserved progress was checkpointable")
+	}
 	p.Observe(g, now)
 	to := start
 	to.MCSeqno = 20
@@ -20,6 +23,9 @@ func TestPostponedCheckpointWaitsFullInterval(t *testing.T) {
 	}
 	if _, due := p.Due(now.Add(CheckpointInterval - time.Millisecond)); due {
 		t.Fatal("due before the interval")
+	}
+	if cp, ok := p.Checkpoint(); !ok || cp.Guard != g || cp.To != to {
+		t.Fatal("verified progress unavailable at shutdown", cp)
 	}
 	later := now.Add(CheckpointInterval)
 	cp, due := p.Due(later)
@@ -33,5 +39,27 @@ func TestPostponedCheckpointWaitsFullInterval(t *testing.T) {
 	}
 	if _, due := p.Due(later.Add(CheckpointInterval)); !due {
 		t.Fatal("postponed checkpoint never retried")
+	}
+}
+
+func TestPendingBatchLimits(t *testing.T) {
+	var b PendingBatch
+	small := Pending{Body: []byte{1}}
+	for range BatchSize {
+		if !b.Add(Guard{}, small) {
+			t.Fatal("rejected a small body before the row limit")
+		}
+	}
+	if b.Add(Guard{}, small) {
+		t.Fatal("exceeded row limit")
+	}
+	b = PendingBatch{}
+	large := make([]byte, maxPendingBatchBytes+1)
+	if !b.Add(Guard{}, small) || !b.Add(Guard{}, Pending{Body: large[2:]}) || b.Add(Guard{}, small) {
+		t.Fatal("incorrect byte limit")
+	}
+	b = PendingBatch{}
+	if !b.Add(Guard{}, Pending{Body: large}) || b.Add(Guard{}, small) {
+		t.Fatal("oversized event must fit alone")
 	}
 }

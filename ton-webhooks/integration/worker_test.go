@@ -568,11 +568,21 @@ func (s *heldSession) Materialize(ctx context.Context, d *source.Discovery, f so
 func TestWorkerDiscardsScanAfterPausedAddressChange(t *testing.T) {
 	f := newServiceFixture(t)
 	rf := newReaderFixture(t)
-	reader := &heldReader{Reader: newAvailableReader(rf), ready: make(chan struct{}), release: make(chan struct{})}
+	available := newAvailableReader(rf)
+	reader := &heldReader{Reader: available, ready: make(chan struct{}), release: make(chan struct{})}
 	c := f.create(t, "patch-scan")
 	_, err := f.s.Resume(f.ctx, ref(c))
 	storeOK(t, err)
-	stop := runWorker(t, &worker.Worker{Store: f.s, Reader: reader, Sender: proxySender(t), Network: domain.Mainnet, ID: "patch-scan", Enabled: func() bool { return true }})
+	for _, key := range []string{"sibling-a", "sibling-b"} {
+		sibling := f.create(t, key)
+		_, err = f.s.Resume(f.ctx, ref(sibling))
+		storeOK(t, err)
+		f.exec(t, `update delivery_state set blocked_reason='source_not_ready' where subscription_id=$1::uuid`, sibling.ID)
+	}
+	sender := senderFunc(func(context.Context, store.Attempt) (store.Result, error) {
+		return store.Result{StatusCode: 204}, nil
+	})
+	stop := runWorker(t, &worker.Worker{Store: f.s, Reader: reader, Sender: sender, Network: domain.Mainnet, ID: "patch-scan", Enabled: func() bool { return true }})
 	select {
 	case <-reader.ready:
 	case <-time.After(5 * time.Second):
@@ -584,12 +594,22 @@ func TestWorkerDiscardsScanAfterPausedAddressChange(t *testing.T) {
 	storeOK(t, err)
 	_, err = f.s.Resume(f.ctx, ref(c))
 	storeOK(t, err)
+	// Only the already materialized page can succeed. No fresh scan of the
+	// empty address set can mask an invalid checkpoint from the old version.
+	available.offline.Store(true)
 	close(reader.release)
-	time.Sleep(1500 * time.Millisecond)
+	eventually(t, func() bool {
+		return f.get(t, c).BlockedReason == "source_not_ready" &&
+			f.count(t, "select count(*) from delivery_state where last_success_at is not null") == 2
+	})
 	stop()
 	state := f.get(t, c)
-	if state.Pending != nil || state.Cursor != complete(99) || state.ConfigVersion != 2 || f.count(t, "select count(*) from delivery_log") != 0 {
+	if state.Pending != nil || state.Cursor != complete(99) || state.ConfigVersion != 2 || f.count(t, "select count(*) from delivery_log where subscription_id=$1::uuid", c.ID) != 0 {
 		t.Fatal("stale address snapshot produced a pending/checkpoint", state)
+	}
+	if f.count(t, "select count(*) from outbox where kind='source_ready'") != 2 ||
+		f.count(t, "select count(distinct xmin::text) from outbox where kind='source_ready'") != 1 {
+		t.Fatal("unchanged subscriptions did not recover in one transaction")
 	}
 }
 

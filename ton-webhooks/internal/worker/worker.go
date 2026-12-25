@@ -96,13 +96,46 @@ func (w *Worker) Run(ctx context.Context) error {
 	capacities := [4]int{b.LiveScans, b.BackfillScans, b.LiveHTTP, b.BackfillHTTP}
 	running := [4]int{}
 	endpoints, owners := map[string]int{}, map[string]int{}
+	// Each running job owns a slot until its result is received. All jobs can
+	// therefore publish completed progress even after the scheduler stops.
 	results := make(chan jobResult, b.LiveScans+b.BackfillScans+b.LiveHTTP+b.BackfillHTTP)
+	accept := func(result jobResult) {
+		for _, r := range result.outcomes {
+			id := r.item.guard.SubscriptionID
+			if current := items[id]; current == nil || current.guard.LeaseToken != r.item.guard.LeaseToken {
+				continue
+			}
+			v := r.item
+			v.busy = false
+			items[id] = &v
+			if r.err != nil && !errors.Is(r.err, store.ErrStale) && !errors.Is(r.err, store.ErrNotDue) && ctx.Err() == nil {
+				slog.Warn("worker operation failed", "subscription_id", id)
+			}
+		}
+	}
 	var wg sync.WaitGroup
 	defer func() {
 		cancel()
 		wg.Wait()
+		close(results)
+		for result := range results {
+			accept(result)
+		}
 		job, done := context.WithTimeout(context.Background(), 5*time.Second)
 		defer done()
+		var checkpoints []store.Checkpoint
+		for _, i := range items {
+			if cp, advanced := i.progress.Checkpoint(); advanced {
+				checkpoints = append(checkpoints, cp)
+			}
+		}
+		if len(checkpoints) > 0 {
+			_, err := w.Store.Checkpoint(job, checkpoints)
+			w.observe("checkpoint", err)
+			if err != nil {
+				slog.Warn("shutdown checkpoint failed")
+			}
+		}
 		for _, i := range items {
 			_ = w.Store.Release(job, i.guard)
 		}
@@ -118,6 +151,9 @@ func (w *Worker) Run(ctx context.Context) error {
 		call, done := w.bounded(ctx)
 		_ = w.Store.Release(call, i.guard)
 		done()
+		if ctx.Err() != nil {
+			return // leave interrupted rotations for the shutdown checkpoint
+		}
 		delete(items, i.guard.SubscriptionID)
 		index.remove(i.guard.SubscriptionID)
 	}
@@ -141,20 +177,12 @@ func (w *Worker) Run(ctx context.Context) error {
 			if result.head >= 0 {
 				w.head.Store(int64(result.head))
 			}
-			for _, r := range result.outcomes {
-				id := r.item.guard.SubscriptionID
-				if current := items[id]; current == nil || current.guard.LeaseToken != r.item.guard.LeaseToken {
-					continue
-				}
-				v := r.item
-				v.busy = false
-				items[id] = &v
-				if r.err != nil && !errors.Is(r.err, store.ErrStale) && !errors.Is(r.err, store.ErrNotDue) && ctx.Err() == nil {
-					slog.Warn("worker operation failed", "subscription_id", id)
-				}
-			}
+			accept(result)
 			now = time.Now()
 		case now = <-tick.C:
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		if !now.Before(pressureCheck) {
 			pressureCheck = now.Add(time.Second)
@@ -178,7 +206,15 @@ func (w *Worker) Run(ctx context.Context) error {
 				var victim *item
 				if space == 0 {
 					for _, i := range items {
-						if !i.busy && now.Sub(i.acquired) >= 5*time.Second && (victim == nil || i.acquired.Before(victim.acquired)) {
+						if i.busy {
+							continue
+						}
+						if pressure && i.pendingID == "" {
+							// A paused scan can yield its slot immediately.
+							victim = i
+							break
+						}
+						if now.Sub(i.acquired) >= 5*time.Second && (victim == nil || i.acquired.Before(victim.acquired)) {
 							victim = i
 						}
 					}
@@ -189,17 +225,19 @@ func (w *Worker) Run(ctx context.Context) error {
 				var claims []store.Claim
 				var err error
 				if space > 0 {
+					claim := w.Store.ClaimNetwork
+					if pressure {
+						claim = w.Store.ClaimPending
+					}
 					call, done := w.bounded(ctx)
-					claims, err = w.Store.ClaimNetwork(call, w.ID, space, leaseTTL, w.Network, lastClaimed)
+					claims, err = claim(call, w.ID, space, leaseTTL, w.Network, lastClaimed)
 					done()
-				}
-				if space > 0 {
 					w.observe("claim", err)
 				}
 				if len(claims) > 0 && victim != nil {
-					if victim.progress.Cursor() != victim.guard.ExpectedCursor {
+					if cp, advanced := victim.progress.Checkpoint(); advanced {
 						call, done := w.bounded(ctx)
-						_, _ = w.Store.Checkpoint(call, []store.Checkpoint{{Guard: victim.guard, To: victim.progress.Cursor()}})
+						_, _ = w.Store.Checkpoint(call, []store.Checkpoint{cp})
 						done()
 					}
 					drop(victim)
@@ -414,24 +452,9 @@ func (w *Worker) Run(ctx context.Context) error {
 						}
 					}
 					w.Metrics.Scan(string(group[0].guard.ExpectedCursor.EventType), len(group) > 1, scanResult, time.Since(started))
-					for _, i := range group {
-						r := reads[i.guard.SubscriptionID]
-						result.head = r.head
-						if len(group) > 1 && (r.err != nil || r.page.Status != source.Ready) {
-							// The union does not identify the affected subscription.
-							// Confirm its state in a fresh, individual read first.
-							i.solo = true
-							i.wake = time.Time{}
-							result.outcomes = append(result.outcomes, outcome{item: i})
-							continue
-						}
-						result.outcomes = append(result.outcomes, w.applyPage(ctx, i, r))
-					}
+					result.outcomes, result.head = w.applyPages(ctx, group, reads)
 				}
-				select {
-				case results <- result:
-				case <-ctx.Done():
-				}
+				results <- result
 			}(class, group, limits)
 		}
 	}
@@ -490,24 +513,74 @@ func (w *Worker) applyResult(ctx context.Context, g store.Guard, attempt string,
 	}
 }
 
-func (w *Worker) applyPage(ctx context.Context, i item, r readResult) outcome {
+func (w *Worker) applyPages(ctx context.Context, group []item, reads map[string]readResult) ([]outcome, int32) {
+	outcomes := make([]outcome, len(group))
+	var batch store.PendingBatch
+	var waiting []int
+	flush := func() {
+		if len(waiting) == 0 {
+			return
+		}
+		call, done := w.bounded(ctx)
+		results := w.Store.SavePendingBatch(call, batch)
+		done()
+		for j, err := range results {
+			w.observe("save_pending", err)
+			out := &outcomes[waiting[j]]
+			out.err = err
+			if err == nil {
+				out.item.solo = false
+			}
+		}
+		batch = store.PendingBatch{}
+		waiting = waiting[:0]
+	}
+	head := int32(-1)
+	for j, i := range group {
+		r := reads[i.guard.SubscriptionID]
+		head = r.head
+		if len(group) > 1 && (r.err != nil || r.page.Status != source.Ready) {
+			// The union does not identify the affected subscription.
+			// Confirm its state in a fresh, individual read first.
+			i.solo = true
+			i.wake = time.Time{}
+			outcomes[j] = outcome{item: i}
+			continue
+		}
+		out, p := w.applyPage(ctx, i, r)
+		outcomes[j] = out
+		if p != nil {
+			if !batch.Add(i.guard, *p) {
+				flush()
+				batch.Add(i.guard, *p)
+			}
+			waiting = append(waiting, j)
+		}
+	}
+	flush()
+	return outcomes, head
+}
+
+func (w *Worker) applyPage(ctx context.Context, i item, r readResult) (outcome, *store.Pending) {
 	out := outcome{item: i}
 	out.item.wake = time.Now().Add(time.Second)
 	if ctx.Err() != nil || !w.enabled() {
-		return out
+		return out, nil
 	}
-	// One deadline for the store calls of this page: its state and its batch.
-	ctx, done := w.bounded(ctx)
-	defer done()
 	page, head, err := r.page, r.head, r.err
 	g := i.guard
+	sourceState := func(reason string) {
+		call, done := w.bounded(ctx)
+		out.err = w.Store.SourceState(call, g, reason)
+		done()
+		w.observe("source_state", out.err)
+	}
 	if err != nil || page.Status == source.NotReady {
 		out.item.solo = true
 		if i.blockedReason != "source_not_ready" {
-			out.err = w.Store.SourceState(ctx, g, "source_not_ready")
-			w.observe("source_state", out.err)
+			sourceState("source_not_ready")
 		}
-		return out
+		return out, nil
 	}
 	if page.Status == source.DataLoss {
 		out.item.solo = true
@@ -515,27 +588,21 @@ func (w *Worker) applyPage(ctx context.Context, i item, r readResult) outcome {
 		if page.Reason == "cursor_before_hot_boundary" {
 			reason = "history_unavailable"
 		}
-		out.err = w.Store.SourceState(ctx, g, reason)
-		w.observe("source_state", out.err)
-		return out
+		sourceState(reason)
+		return out, nil
 	}
 	if page.Status != source.Ready {
 		out.err = errors.New("unexpected source disposition")
-		return out
+		return out, nil
 	}
 	pending, err := delivery.Build(g, out.item.snapshot.Config, r.events, page.ScannedThrough, head, time.Now())
 	if err != nil {
 		out.err = err
-		return out
+		return out, nil
 	}
 	if pending.EventCount > 0 {
-		out.err = w.Store.SavePending(ctx, g, pending)
-		w.observe("save_pending", out.err)
-		if out.err == nil {
-			out.item.solo = false
-		}
 		out.item.wake = time.Time{}
-		return out
+		return out, &pending
 	}
 	if page.ScannedThrough != out.item.progress.Cursor() {
 		out.err = out.item.progress.Advance(g, page.ScannedThrough)
@@ -545,10 +612,9 @@ func (w *Worker) applyPage(ctx context.Context, i item, r readResult) outcome {
 		out.item.wake = time.Time{}
 	}
 	if out.item.blockedReason != "" && out.err == nil {
-		out.err = w.Store.SourceState(ctx, g, "")
-		w.observe("source_state", out.err)
+		sourceState("")
 	}
-	return out
+	return out, nil
 }
 
 func (w *Worker) observe(op string, err error) {

@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 
@@ -44,38 +43,46 @@ func (s *Postgres) ClaimOutbox(ctx context.Context, limit int) ([]OutboxEvent, e
 	return out, nil
 }
 
-// ACK is idempotent for the same token. Expired, replaced and foreign tokens do
-// not acknowledge an event. There is no global last-id watermark.
+// AckOutbox requires a live claim for the first ACK. A replay with the same
+// token succeeds even after expiry, without rewriting the acknowledged row.
 func (s *Postgres) AckOutbox(ctx context.Context, acks []OutboxAck) ([]string, error) {
 	if len(acks) > BatchSize {
 		return nil, ErrInvalid
 	}
-	acks = slices.Clone(acks)
-	slices.SortFunc(acks, func(a, b OutboxAck) int {
-		if a.ID < b.ID {
-			return -1
-		}
-		if a.ID > b.ID {
-			return 1
-		}
-		return 0
-	})
+	if len(acks) == 0 {
+		return nil, nil
+	}
+	ids, tokens := make([]string, len(acks)), make([]string, len(acks))
+	for i, a := range acks {
+		ids[i], tokens[i] = a.ID, a.Token
+	}
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer rollback(tx)
-	var out []string
-	for _, a := range acks {
-		var id string
-		err = tx.QueryRow(ctx, `update outbox set acked_at=coalesce(acked_at,clock_timestamp()) where id=$1::uuid and claim_token=$2::uuid and (acked_at is not null or claim_until>clock_timestamp()) returning id::text`, a.ID, a.Token).Scan(&id)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, id)
+	// Lock each matching event once, in claim order. Check expiry after the
+	// lock wait, then join back to the original pairs to retain duplicates.
+	rows, err := tx.Query(ctx, `with requested as (
+ select * from unnest($1::uuid[],$2::uuid[]) as a(id,claim_token)
+ ), locked as materialized (
+ select id,claim_token,claim_until,acked_at from outbox
+ where (id,claim_token) in (select id,claim_token from requested)
+ order by id for update
+ ), updated as (
+ update outbox o set acked_at=clock_timestamp() from locked l
+ where o.id=l.id and o.claim_token=l.claim_token and l.acked_at is null and l.claim_until>clock_timestamp()
+ returning o.id,o.claim_token
+ ), acknowledged as (
+ select id,claim_token from locked where acked_at is not null
+ union all select id,claim_token from updated
+ ) select r.id::text from requested r join acknowledged using(id,claim_token) order by r.id`, ids, tokens)
+	if err != nil {
+		return nil, err
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
