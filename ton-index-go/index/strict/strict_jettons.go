@@ -68,7 +68,15 @@ func StrictJettonOwnership(ctx context.Context, db SQLQueryer, addresses []model
 	if len(addresses) > 2000 {
 		return nil, fmt.Errorf("strict wallet page exceeds 2000 rows")
 	}
-	rows, err := db.Query(ctx, `select address,coalesce(owner::text,''),coalesce(jetton::text,'') from jetton_wallets where address=any($1::tonaddr[])`, addresses)
+	seen := make(map[models.AccountAddress]bool, len(addresses))
+	unique := make([]models.AccountAddress, 0, len(addresses))
+	for _, address := range addresses {
+		if !seen[address] {
+			seen[address] = true
+			unique = append(unique, address)
+		}
+	}
+	rows, err := db.Query(ctx, `select address,coalesce(owner::text,''),coalesce(jetton::text,'') from jetton_wallets where address=any($1::tonaddr[])`, unique)
 	if err != nil {
 		return nil, err
 	}

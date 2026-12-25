@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
+	"github.com/toncenter/ton-indexer/ton-index-go/index/parse"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/rowdata"
 )
 
@@ -59,55 +60,126 @@ func StrictTransactions(ctx context.Context, db SQLQueryer, keys []TransactionKe
 	if len(txs) != len(keys) {
 		return nil, fmt.Errorf("%w: missing transaction", ErrSourceNotReady)
 	}
+	query := messageQuery(strings.Join(msgClauses, " or "), hot)
+	msgs, err := rowdata.QueryMessages(ctx, db, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := attachMessages(txs, msgs, hot); err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	return txs, nil
+}
+
+// Fetch each BOC on its first reference in the page, keeping the message scan
+// and the content lookups in one round trip. Hot stores a copy per MC block.
+// The shared scanner supplies the empty cell without a stored BOC.
+func messageQuery(where string, hot bool) string {
+	groupBy := "R.hash"
+	joins := `LEFT JOIN message_contents B ON B.hash = RB.hash
+		LEFT JOIN message_contents I ON I.hash = RI.hash`
+	if hot {
+		groupBy = "M.mc_seqno, R.hash"
+		joins = `LEFT JOIN message_contents_hot B ON B.mc_seqno = M.mc_seqno AND B.hash = RB.hash
+		LEFT JOIN message_contents_hot I ON I.mc_seqno = M.mc_seqno AND I.hash = RI.hash`
+	}
+	return `WITH page AS (
+		SELECT ` + rowdata.MessageColumns + `, M.mc_seqno, row_number() OVER (ORDER BY M.tx_lt, M.msg_hash) AS pos
+		FROM messages M WHERE ` + where + `
+	), first_ref AS (
+		SELECT R.hash, min(M.pos) AS pos
+		FROM page M CROSS JOIN LATERAL (VALUES (M.body_hash), (M.init_state_hash)) R(hash)
+		WHERE R.hash IS NOT NULL AND R.hash <> '` + string(parse.EmptyCellHash) + `'::tonhash
+		GROUP BY ` + groupBy + `
+	)
+	SELECT ` + rowdata.MessageColumns + `, NULL, NULL, ` + rowdata.ContentColumns + `
+	FROM page M
+	LEFT JOIN first_ref RB ON RB.pos = M.pos AND RB.hash = M.body_hash
+	LEFT JOIN first_ref RI ON RI.pos = M.pos AND RI.hash = M.init_state_hash AND M.init_state_hash <> M.body_hash
+	` + joins + `
+	ORDER BY M.pos`
+}
+
+type contentKey struct {
+	mc   int32
+	hash models.HashType
+}
+
+type messageContents map[contentKey]models.BytesType
+
+func (contents messageContents) resolve(mc int32, hash models.HashType, content *models.MessageContent) (*models.MessageContent, error) {
+	key := contentKey{mc, hash}
+	if content == nil {
+		if body, ok := contents[key]; ok {
+			return &models.MessageContent{Hash: new(hash), Body: &body}, nil
+		}
+	} else if content.Hash != nil && *content.Hash == hash && content.Body != nil && *content.Body != "" {
+		contents[key] = *content.Body
+		return content, nil
+	}
+	return nil, fmt.Errorf("%w: missing message content %s", ErrSourceNotReady, hash)
+}
+
+func attachMessages(txs []models.Transaction, msgs []models.Message, hot bool) error {
 	type messageOwner struct {
 		hash models.HashType
 		lt   int64
 	}
-	indices := make(map[messageOwner]int, len(txs))
+	owners := make(map[messageOwner]*models.Transaction, len(txs))
 	for i := range txs {
 		t := &txs[i]
-		indices[messageOwner{t.Hash, t.Lt}] = i
-	}
-	messageWhere := strings.Join(msgClauses, " or ")
-	query := rowdata.TransactionMessages(hot)
-	msgs, err := rowdata.QueryMessages(ctx, db, query+" where "+messageWhere+" order by M.tx_lt,M.msg_hash", args...)
-	if err != nil {
-		return nil, err
-	}
-	// Missing immutable bodies are a readiness failure.
-	for _, m := range msgs {
-		for _, part := range []struct {
-			hash    *models.HashType
-			content *models.MessageContent
-		}{{m.BodyHash, m.MessageContent}, {m.InitStateHash, m.InitState}} {
-			if part.hash != nil && (part.content == nil || part.content.Hash == nil || *part.content.Hash != *part.hash || part.content.Body == nil || *part.content.Body == "") {
-				return nil, fmt.Errorf("%w: missing message content %s", ErrSourceNotReady, *part.hash)
-			}
+		key := messageOwner{t.Hash, t.Lt}
+		if owners[key] != nil {
+			return fmt.Errorf("%w: ambiguous message owner", ErrSourceNotReady)
 		}
+		owners[key] = t
 	}
+	contents := make(messageContents, len(msgs))
 	for i := range msgs {
 		m := &msgs[i]
-		// A hash uniquely identifies a transaction; SQL already constrained mc/lt.
-		if j, ok := indices[messageOwner{m.TxHash, m.TxLt}]; ok {
-			t := &txs[j]
-			switch m.Direction {
-			case "in":
-				if t.InMsg != nil {
-					return nil, fmt.Errorf("%w: multiple incoming messages", ErrSourceNotReady)
-				}
-				t.InMsg = m
-			case "out":
-				t.OutMsgs = append(t.OutMsgs, m)
-			default:
-				return nil, fmt.Errorf("%w: invalid message direction", ErrSourceNotReady)
+		t := owners[messageOwner{m.TxHash, m.TxLt}]
+		if t == nil {
+			return fmt.Errorf("%w: missing message owner", ErrSourceNotReady)
+		}
+		if m.BodyHash == nil {
+			return fmt.Errorf("%w: missing message body hash", ErrSourceNotReady)
+		}
+		var mc int32
+		if hot {
+			mc = t.McSeqno
+		}
+		// The body takes precedence when both fields reference the same cell.
+		var err error
+		m.MessageContent, err = contents.resolve(mc, *m.BodyHash, m.MessageContent)
+		if err != nil {
+			return err
+		}
+		if m.InitStateHash != nil {
+			m.InitState, err = contents.resolve(mc, *m.InitStateHash, m.InitState)
+			if err != nil {
+				return err
 			}
+		}
+		switch m.Direction {
+		case "in":
+			if t.InMsg != nil {
+				return fmt.Errorf("%w: multiple incoming messages", ErrSourceNotReady)
+			}
+			t.InMsg = m
+		case "out":
+			t.OutMsgs = append(t.OutMsgs, m)
+		default:
+			return fmt.Errorf("%w: invalid message direction", ErrSourceNotReady)
 		}
 	}
 	for i := range txs {
 		t := &txs[i]
 		// Tick/tock transactions have no incoming message. All ordinary ones do.
 		if t.Descr.Type == "ord" && t.InMsg == nil {
-			return nil, fmt.Errorf("%w: missing incoming message", ErrSourceNotReady)
+			return fmt.Errorf("%w: missing incoming message", ErrSourceNotReady)
 		}
 		sort.SliceStable(t.OutMsgs, func(a, b int) bool {
 			if t.OutMsgs[a].CreatedLt == nil {
@@ -119,8 +191,5 @@ func StrictTransactions(ctx context.Context, db SQLQueryer, keys []TransactionKe
 			return *t.OutMsgs[a].CreatedLt < *t.OutMsgs[b].CreatedLt
 		})
 	}
-	if err = ctx.Err(); err != nil {
-		return nil, err
-	}
-	return txs, nil
+	return nil
 }
