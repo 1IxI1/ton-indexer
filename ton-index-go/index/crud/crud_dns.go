@@ -109,7 +109,7 @@ const dnsWriterIsOwner = `EXISTS (SELECT 1 FROM dns_wallet_writers w
 
 func (db *DbClient) QueryDNSRecords(req models.DNSRecordsRequest, settings models.RequestSettings) ([]models.DNSRecord, models.AddressBook, *string, error) {
 	lim_req := req.GetLimitParams()
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 
 	after, err := decodeDNSCursor(req.After, dnsOwnerCursor)
@@ -320,7 +320,7 @@ func attachAuctionNFTItemsPg(auctions []models.DNSAuction, conn SQLQueryer, sett
 
 func (db *DbClient) QueryDNSAuctions(req models.DNSAuctionsRequest, settings models.RequestSettings) ([]models.DNSAuction, models.AddressBook, models.Metadata, *string, error) {
 	lim_req := req.GetLimitParams()
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 
 	after, err := decodeDNSCursor(req.After, dnsAuctionCursor)

@@ -470,7 +470,7 @@ func (db *DbClient) QueryTransactionsExternalHashes(ctx context.Context, txIDs [
 
 	// point lookup by tx id: a tx may be hot or cold-only, consult both and dedupe
 	fetch := func(conn *pgxpool.Conn) ([]models.HashType, error) {
-		qctx, cancel := context.WithTimeout(context.Background(), settings.Timeout)
+		qctx, cancel := requestContext(settings)
 		defer cancel()
 		rows, err := conn.Query(qctx, query, stringTxIDs)
 		if err != nil {

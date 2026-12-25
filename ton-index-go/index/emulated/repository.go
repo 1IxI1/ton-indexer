@@ -2,9 +2,10 @@ package emulated
 
 import (
 	"context"
-	"github.com/redis/go-redis/v9"
 	"log"
 	"strings"
+
+	"github.com/redis/go-redis/v9"
 )
 
 type EmulatedTracesRepository struct {
@@ -16,13 +17,21 @@ func NewRepository(dsn string) (*EmulatedTracesRepository, error) {
 	if err != nil {
 		return nil, err
 	}
+	options.ContextTimeoutEnabled = true
 	return &EmulatedTracesRepository{Rdb: redis.NewClient(options)}, nil
 }
 
 func (receiver *EmulatedTracesRepository) LoadRawTraces(trace_ids []string) (map[string]map[string]string, error) {
+	return receiver.LoadRawTracesContext(context.Background(), trace_ids)
+}
+
+func (receiver *EmulatedTracesRepository) LoadRawTracesContext(ctx context.Context, trace_ids []string) (map[string]map[string]string, error) {
 	result := make(map[string]map[string]string)
 	for _, trace_id := range trace_ids {
-		trace_query := receiver.Rdb.HGetAll(context.Background(), trace_id)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		trace_query := receiver.Rdb.HGetAll(ctx, trace_id)
 		trace_query_result, err := trace_query.Result()
 		if err != nil {
 			log.Println("Error loading trace: ", trace_id, err)
@@ -31,24 +40,31 @@ func (receiver *EmulatedTracesRepository) LoadRawTraces(trace_ids []string) (map
 			result[trace_id] = trace_query_result
 		}
 	}
-	return result, nil
+	return result, ctx.Err()
 }
 
 func (receiver *EmulatedTracesRepository) LoadRawTracesByExtMsg(hashes []string) (map[string]map[string]string, error) {
-	result, err := receiver.LoadRawTraces(hashes)
+	return receiver.LoadRawTracesByExtMsgContext(context.Background(), hashes)
+}
+
+func (receiver *EmulatedTracesRepository) LoadRawTracesByExtMsgContext(ctx context.Context, hashes []string) (map[string]map[string]string, error) {
+	result, err := receiver.LoadRawTracesContext(ctx, hashes)
 	if err != nil {
 		return nil, err
 	}
 	for _, hash := range hashes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, ok := result[hash]; ok {
 			continue
 		}
-		normalized_hash, err := receiver.Rdb.Get(context.Background(), "tr_in_msg:"+hash).Result()
+		normalized_hash, err := receiver.Rdb.Get(ctx, "tr_in_msg:"+hash).Result()
 		if err != nil {
 			log.Printf("Error loading normalized hash for trace %s: %v", hash, err)
 			continue
 		}
-		query := receiver.Rdb.HGetAll(context.Background(), normalized_hash)
+		query := receiver.Rdb.HGetAll(ctx, normalized_hash)
 		trace_query_result, err := query.Result()
 		if err != nil {
 			log.Println("Trace not found: ", normalized_hash, err)
@@ -60,12 +76,16 @@ func (receiver *EmulatedTracesRepository) LoadRawTracesByExtMsg(hashes []string)
 		}
 		result[normalized_hash] = trace_query_result
 	}
-	return result, nil
+	return result, ctx.Err()
 }
 
 func (receiver *EmulatedTracesRepository) GetTraceIdsByAccount(account string) ([]string, error) {
+	return receiver.GetTraceIdsByAccountContext(context.Background(), account)
+}
+
+func (receiver *EmulatedTracesRepository) GetTraceIdsByAccountContext(ctx context.Context, account string) ([]string, error) {
 	// read hset from redis into keys array
-	scores := receiver.Rdb.ZRevRangeWithScores(context.Background(), account, 0, -1)
+	scores := receiver.Rdb.ZRevRangeWithScores(ctx, account, 0, -1)
 	result, err := scores.Result()
 	var trace_ids []string
 	if err != nil {
@@ -86,7 +106,11 @@ func (receiver *EmulatedTracesRepository) GetTraceIdsByAccount(account string) (
 }
 
 func (receiver *EmulatedTracesRepository) GetActionIdsByAccount(account string) (map[string][]string, error) {
-	scores := receiver.Rdb.ZRevRangeWithScores(context.Background(), "_aai:"+account, 0, -1)
+	return receiver.GetActionIdsByAccountContext(context.Background(), account)
+}
+
+func (receiver *EmulatedTracesRepository) GetActionIdsByAccountContext(ctx context.Context, account string) (map[string][]string, error) {
+	scores := receiver.Rdb.ZRevRangeWithScores(ctx, "_aai:"+account, 0, -1)
 	result, err := scores.Result()
 	actions := make(map[string][]string)
 	if err != nil {

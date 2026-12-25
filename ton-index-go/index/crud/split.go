@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,14 +38,14 @@ type SplitProvider struct {
 	hot *pgxpool.Pool
 	ttl time.Duration
 
-	entry     atomic.Pointer[splitEntry]
-	refreshMu sync.Mutex
+	entry      atomic.Pointer[splitEntry]
+	refreshing chan struct{}
 }
 
 const publishedSplitQuery = `select lt, seqno, utime from _ton_hot_cold_split where id = 1`
 
 func newSplitProvider(hot *pgxpool.Pool, ttl time.Duration) *SplitProvider {
-	return &SplitProvider{hot: hot, ttl: ttl}
+	return &SplitProvider{hot: hot, ttl: ttl, refreshing: make(chan struct{}, 1)}
 }
 
 // Split returns the shared routing boundary
@@ -58,16 +57,23 @@ func (s *SplitProvider) Split(ctx context.Context) (hotColdSplit, error) {
 	}
 
 	if entry != nil {
-		if s.refreshMu.TryLock() {
+		select {
+		case s.refreshing <- struct{}{}:
 			go s.refresh(entry.val)
+		default:
 		}
 		return entry.val, nil
 	}
 
-	s.refreshMu.Lock()
-	defer s.refreshMu.Unlock()
+	// A cold cache may already be loading under another request's longer deadline.
+	select {
+	case s.refreshing <- struct{}{}:
+		defer func() { <-s.refreshing }()
+	case <-ctx.Done():
+		return hotColdSplit{}, ctx.Err()
+	}
 
-	// Another goroutine may have refreshed while we waited for refreshMu.
+	// Another goroutine may have refreshed while we waited.
 	old := s.entry.Load()
 	if old != nil {
 		return old.val, nil
@@ -90,7 +96,7 @@ func (s *SplitProvider) store(val hotColdSplit) {
 }
 
 func (s *SplitProvider) refresh(stale hotColdSplit) {
-	defer s.refreshMu.Unlock()
+	defer func() { <-s.refreshing }()
 
 	time.Sleep(time.Second)
 

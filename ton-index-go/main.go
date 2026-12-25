@@ -116,6 +116,9 @@ var emulatedTracesRepository *emulated.EmulatedTracesRepository
 //	@title			TON Index (Go)
 //	@version		1.2.6
 //	@description	TON Index collects data from a full node to PostgreSQL database and provides convenient API to an indexed blockchain.
+//	@description	`X-Timeout` (or `x_timeout` in the query) sets a shared backend budget in milliseconds from handler entry. Positive values are capped at 3000; other values are ignored.
+//	@description	Connection waits, history and state reads, pending Redis reads and API v2 calls share this deadline. The server's per-operation SQL and API v2 limits still apply.
+//	@description	Without this option there is no shared deadline. Cleanup, local computation, JSON serialization and network delivery can extend the total response time.
 //  @query.collection.format multi
 
 //	@securitydefinitions.apikey APIKeyHeader
@@ -335,13 +338,15 @@ func GetPendingTransactions(c *fiber.Ctx) error {
 		return models.IndexError{Code: 500, Message: "emulatedTracesRepository is not initialized"}
 	}
 
+	ctx, cancel := pendingContext(c, request_settings)
+	defer cancel()
 	var emulatedContext *crud.EmulatedTracesContext
 	var err error
 	if tx_req.Account != nil {
-		emulatedContext, err = ContextByAccount(emulatedTracesRepository,
+		emulatedContext, err = ContextByAccount(ctx, emulatedTracesRepository,
 			tx_req.Account, true, true, false)
 	} else if tx_req.TraceId != nil {
-		emulatedContext, err = ContextByTraces(emulatedTracesRepository, tx_req.TraceId)
+		emulatedContext, err = ContextByTraces(ctx, emulatedTracesRepository, tx_req.TraceId)
 	} else {
 		return models.IndexError{Code: 422, Message: "only one of account, trace_id should be specified"}
 	}
@@ -1350,17 +1355,15 @@ func GetTraces(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	// if len(txs) == 0 {
-	// 	return models.IndexError{Code: 404, Message: "transactions not found"}
-	// }
-	crud.SubstituteImgproxyBaseUrl(&metadata, settings.ImgProxyBaseUrl)
+	return sendTracesResponse(c, models.TracesResponse{Traces: res, AddressBook: book, Metadata: metadata})
+}
 
+func sendTracesResponse(c *fiber.Ctx, resp models.TracesResponse) error {
+	crud.SubstituteImgproxyBaseUrl(&resp.Metadata, settings.ImgProxyBaseUrl)
 	if c.Path() == "/api/v3/events" {
-		txs_resp := models.DeprecatedEventsResponse{Events: res, AddressBook: book, Metadata: metadata}
-		return c.JSON(txs_resp)
+		return c.JSON(models.DeprecatedEventsResponse{Events: resp.Traces, AddressBook: resp.AddressBook, Metadata: resp.Metadata})
 	}
-	txs_resp := models.TracesResponse{Traces: res, AddressBook: book, Metadata: metadata}
-	return c.JSON(txs_resp)
+	return c.JSON(resp)
 }
 
 // @summary Get Pending Traces
@@ -1399,13 +1402,15 @@ func GetPendingTraces(c *fiber.Ctx) error {
 		return models.IndexError{Code: 500, Message: "emulatedTracesRepository is not initialized"}
 	}
 
+	ctx, cancel := pendingContext(c, request_settings)
+	defer cancel()
 	var emulatedContext *crud.EmulatedTracesContext
 	var err error
 	if req.AccountAddress != nil {
-		emulatedContext, err = ContextByAccount(emulatedTracesRepository,
+		emulatedContext, err = ContextByAccount(ctx, emulatedTracesRepository,
 			[]models.AccountAddress{*req.AccountAddress}, false, false, false)
 	} else if len(req.ExtMsgHash) > 0 {
-		emulatedContext, err = ContextByExtMsgHash(emulatedTracesRepository, req.ExtMsgHash)
+		emulatedContext, err = ContextByExtMsgHash(ctx, emulatedTracesRepository, req.ExtMsgHash)
 	} else {
 		return models.IndexError{Code: 422, Message: "only one of account, trace_id should be specified"}
 	}
@@ -1417,9 +1422,7 @@ func GetPendingTraces(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-
-	txs_resp := models.TracesResponse{Traces: res, AddressBook: book, Metadata: metadata}
-	return c.JSON(txs_resp)
+	return sendTracesResponse(c, models.TracesResponse{Traces: res, AddressBook: book, Metadata: metadata})
 }
 
 // @summary Get Actions
@@ -1474,12 +1477,11 @@ func GetActions(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	// if len(res) == 0 {
-	// 	return models.IndexError{Code: 404, Message: "actions not found"}
-	// }
-	crud.SubstituteImgproxyBaseUrl(&metadata, settings.ImgProxyBaseUrl)
+	return sendActionsResponse(c, models.ActionsResponse{Actions: res, AddressBook: book, Metadata: metadata, NextCursor: nextCursor})
+}
 
-	resp := models.ActionsResponse{Actions: res, AddressBook: book, Metadata: metadata, NextCursor: nextCursor}
+func sendActionsResponse(c *fiber.Ctx, resp models.ActionsResponse) error {
+	crud.SubstituteImgproxyBaseUrl(&resp.Metadata, settings.ImgProxyBaseUrl)
 	return c.Status(200).JSON(resp)
 }
 
@@ -1518,16 +1520,18 @@ func GetPendingActions(c *fiber.Ctx) error {
 		return models.IndexError{Code: 500, Message: "emulatedTracesRepository is not initialized"}
 	}
 
+	ctx, cancel := pendingContext(c, request_settings)
+	defer cancel()
 	var emulatedContext *crud.EmulatedTracesContext
 	var err error
 	if act_req.AccountAddress != nil {
-		emulatedContext, err = ActionContextByAccount(emulatedTracesRepository,
+		emulatedContext, err = ActionContextByAccount(ctx, emulatedTracesRepository,
 			[]models.AccountAddress{*act_req.AccountAddress})
 		if err != nil {
 			return err
 		}
 	} else if len(act_req.ExtMsgHash) > 0 {
-		emulatedContext, err = ContextByExtMsgHash(emulatedTracesRepository, act_req.ExtMsgHash)
+		emulatedContext, err = ContextByExtMsgHash(ctx, emulatedTracesRepository, act_req.ExtMsgHash)
 		if err != nil {
 			return err
 		}
@@ -1539,9 +1543,7 @@ func GetPendingActions(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-
-	resp := models.ActionsResponse{Actions: res, AddressBook: book, Metadata: metadata}
-	return c.Status(200).JSON(resp)
+	return sendActionsResponse(c, models.ActionsResponse{Actions: res, AddressBook: book, Metadata: metadata})
 }
 
 // @summary Get Multisigs
@@ -1824,6 +1826,7 @@ func PostV2EstimateFee(c *fiber.Ctx) error {
 
 // @summary Run Get-Method
 // @description Run get method of smart contract. Stack supports only `num`, `cell` and `slice` types:
+// @description Use JSON integers within int64 range, or decimal or `0x` strings for arbitrary-precision integers.
 // @description ```
 // @description [
 // @description 	{
@@ -1845,7 +1848,7 @@ func PostV2EstimateFee(c *fiber.Ctx) error {
 // @tags api/v2
 // @Accept json
 // @Produce json
-// @success 200 {object} models.V2RunGetMethodRequest
+// @success 200 {object} models.V2RunGetMethodResult
 // @failure 400 {object} models.RequestError
 // @param request body models.V2RunGetMethodRequest true "Run Get-method request"
 // @router /api/v3/runGetMethod [post]
@@ -2041,6 +2044,7 @@ func ExtractParam(ctx *fiber.Ctx, header string, query string) (string, bool) {
 }
 
 func GetRequestSettings(c *fiber.Ctx, settings *Settings) models.RequestSettings {
+	start := time.Now()
 	request_settings := settings.Request
 	if value_str, ok := ExtractParam(c, "X-Debug-Request", "x_debug_request"); ok {
 		if value, err := strconv.ParseBool(value_str); err == nil {
@@ -2048,9 +2052,9 @@ func GetRequestSettings(c *fiber.Ctx, settings *Settings) models.RequestSettings
 		}
 	}
 	if value_str, ok := ExtractParam(c, "X-Timeout", "x_timeout"); ok {
-		if value, err := strconv.ParseInt(value_str, 10, 32); err == nil {
+		if value, err := strconv.ParseInt(value_str, 10, 32); err == nil && value > 0 {
 			value = min(value, 3000)
-			request_settings.Timeout = time.Duration(value) * time.Millisecond
+			request_settings.Deadline = start.Add(time.Duration(value) * time.Millisecond)
 		}
 	}
 	if value_str, ok := ExtractParam(c, "X-No-Address-Book", "x_no_address_book"); ok {
@@ -2099,7 +2103,14 @@ func ErrorHandlerFunc(ctx *fiber.Ctx, err error) error {
 	}
 }
 
-func ContextByAccount(repository *emulated.EmulatedTracesRepository, accounts []models.AccountAddress,
+func pendingContext(c *fiber.Ctx, settings models.RequestSettings) (context.Context, context.CancelFunc) {
+	if settings.Deadline.IsZero() {
+		return context.WithCancel(c.UserContext())
+	}
+	return context.WithDeadline(c.UserContext(), settings.Deadline)
+}
+
+func ContextByAccount(ctx context.Context, repository *emulated.EmulatedTracesRepository, accounts []models.AccountAddress,
 	emulated_only bool, filter_transactions bool, use_action_index bool) (
 	*crud.EmulatedTracesContext, error) {
 
@@ -2113,9 +2124,9 @@ func ContextByAccount(repository *emulated.EmulatedTracesRepository, accounts []
 		var ids []string
 		var err error
 		if use_action_index {
-			ids, err = repository.GetTraceIdsByAccount("_aai:" + account.String())
+			ids, err = repository.GetTraceIdsByAccountContext(ctx, "_aai:"+account.String())
 		} else {
-			ids, err = repository.GetTraceIdsByAccount(account.String())
+			ids, err = repository.GetTraceIdsByAccountContext(ctx, account.String())
 		}
 		if err != nil {
 			return nil, err
@@ -2124,7 +2135,7 @@ func ContextByAccount(repository *emulated.EmulatedTracesRepository, accounts []
 			trace_ids = append(trace_ids, ids...)
 		}
 	}
-	raw_traces, err := repository.LoadRawTraces(trace_ids)
+	raw_traces, err := repository.LoadRawTracesContext(ctx, trace_ids)
 	if err != nil {
 		return nil, err
 	}
@@ -2142,7 +2153,7 @@ func ContextByAccount(repository *emulated.EmulatedTracesRepository, accounts []
 	return emulated_context, err
 }
 
-func ActionContextByAccount(repository *emulated.EmulatedTracesRepository, accounts []models.AccountAddress) (
+func ActionContextByAccount(ctx context.Context, repository *emulated.EmulatedTracesRepository, accounts []models.AccountAddress) (
 	*crud.EmulatedTracesContext, error) {
 	if len(accounts) == 0 {
 		return crud.NewEmptyContext(false), nil
@@ -2151,7 +2162,7 @@ func ActionContextByAccount(repository *emulated.EmulatedTracesRepository, accou
 	actions := make(map[string][]string)
 	trace_ids := make([]string, 0)
 	for _, account := range accounts {
-		res, err := repository.GetActionIdsByAccount(account.String())
+		res, err := repository.GetActionIdsByAccountContext(ctx, account.String())
 		if err != nil {
 			return nil, err
 		}
@@ -2160,7 +2171,7 @@ func ActionContextByAccount(repository *emulated.EmulatedTracesRepository, accou
 			actions[k] = v
 		}
 	}
-	raw_traces, err := repository.LoadRawTraces(trace_ids)
+	raw_traces, err := repository.LoadRawTracesContext(ctx, trace_ids)
 	if err != nil {
 		return nil, err
 	}
@@ -2172,13 +2183,13 @@ func ActionContextByAccount(repository *emulated.EmulatedTracesRepository, accou
 	return emulated_context, nil
 }
 
-func ContextByTraces(repository *emulated.EmulatedTracesRepository, trace_ids []models.HashType) (
+func ContextByTraces(ctx context.Context, repository *emulated.EmulatedTracesRepository, trace_ids []models.HashType) (
 	*crud.EmulatedTracesContext, error) {
 	uniqueKeys := prepareHashes(trace_ids)
 	if len(uniqueKeys) == 0 {
 		return crud.NewEmptyContext(false), nil
 	}
-	raw_traces, err := repository.LoadRawTraces(uniqueKeys)
+	raw_traces, err := repository.LoadRawTracesContext(ctx, uniqueKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -2187,13 +2198,13 @@ func ContextByTraces(repository *emulated.EmulatedTracesRepository, trace_ids []
 	return emulated_context, err
 }
 
-func ContextByExtMsgHash(repository *emulated.EmulatedTracesRepository, ext_msg_hashes []models.HashType) (
+func ContextByExtMsgHash(ctx context.Context, repository *emulated.EmulatedTracesRepository, ext_msg_hashes []models.HashType) (
 	*crud.EmulatedTracesContext, error) {
 	uniqueKeys := prepareHashes(ext_msg_hashes)
 	if len(uniqueKeys) == 0 {
 		return crud.NewEmptyContext(false), nil
 	}
-	raw_traces, err := repository.LoadRawTracesByExtMsg(uniqueKeys)
+	raw_traces, err := repository.LoadRawTracesByExtMsgContext(ctx, uniqueKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -2843,6 +2854,7 @@ func main() {
 	flag.StringVar(&settings.PgMasterDsn, "pg-master", "", "PostgreSQL connection string with write access")
 	flag.StringVar(&settings.Request.V2Endpoint, "v2", "", "TON HTTP API endpoint for proxied methods")
 	flag.StringVar(&settings.Request.V2ApiKey, "v2-apikey", "", "API key for TON HTTP API endpoint")
+	flag.BoolVar(&settings.Request.V2RunGetMethodStd, "v2-run-get-method-std", false, "Use /runGetMethodStd on a compatible TON HTTP API endpoint")
 	flag.StringVar(&settings.ImgProxyBaseUrl, "imgproxy-baseurl", "", "Imgproxy base URL")
 	flag.Int64Var(&hotcold_split_ttl_ms, "hot-cold-split-ttl", 2000, "Hot/cold split-point cache TTL in milliseconds")
 	flag.Int64Var(&settings.RouterUtimeMargin, "hotcold-router-utime-margin", 10, "Safety margin in seconds added to the utime split floor for hot-side routing")
@@ -2856,7 +2868,7 @@ func main() {
 	flag.BoolVar(&settings.Request.IsTestnet, "testnet", false, "Use testnet address book")
 	flag.BoolVar(&settings.Request.DnsSelfAssignedOnly, "dns-self-assigned-only", false, "Show only self-assigned DNS domains in the address book and mark DNS records")
 	flag.BoolVar(&settings.Debug, "debug", false, "Run service in debug mode")
-	flag.IntVar(&timeout_ms, "query-timeout", 3000, "Query timeout in milliseconds")
+	flag.IntVar(&timeout_ms, "query-timeout", 3000, "Per-operation SQL and API v2 timeout in milliseconds; X-Timeout limits the whole request's backend work")
 	flag.IntVar(&settings.Request.DefaultLimit, "default-limit", 100, "Default value for limit")
 	flag.IntVar(&settings.Request.MaxLimit, "max-limit", 1000, "Maximum value for limit")
 	flag.IntVar(&settings.Request.MaxTraceTransactions, "max-trace-txs", 4000, "Maximum number of transactions in trace")

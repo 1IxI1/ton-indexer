@@ -1,7 +1,6 @@
 package crud
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"strings"
@@ -217,7 +216,7 @@ func buildNFTTransfersOffsetQuery(p nftTransfersParts, offset, limit int) string
 }
 
 func queryNFTCollectionsImpl(query string, conn SQLQueryer, settings models.RequestSettings) ([]models.NFTCollection, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
@@ -241,7 +240,7 @@ func queryNFTCollectionsImpl(query string, conn SQLQueryer, settings models.Requ
 }
 
 func queryNFTItemsWithCollectionsImpl(query string, conn SQLQueryer, settings models.RequestSettings, args ...any) ([]models.NFTItem, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 	rows, err := conn.Query(ctx, query, args...)
 	if err != nil {
@@ -264,7 +263,7 @@ func queryNFTItemsWithCollectionsImpl(query string, conn SQLQueryer, settings mo
 }
 
 func queryNFTTransfersImpl(query string, conn *pgxpool.Conn, settings models.RequestSettings) ([]models.NFTTransfer, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 	rows, err := conn.Query(ctx, query)
 	if err != nil {

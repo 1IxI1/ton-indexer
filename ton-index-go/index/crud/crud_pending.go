@@ -1,7 +1,6 @@
 package crud
 
 import (
-	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -147,7 +146,7 @@ func queryCompletedEmulatedTraces(emulatedContext *EmulatedTracesContext,
 		trace_external_hashes = append(trace_external_hashes, fmt.Sprintf("'%s'", *trace.ExternalHash))
 	}
 	if len(trace_external_hashes) > 0 {
-		ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+		ctx, cancel_ctx := requestContext(settings)
 		defer cancel_ctx()
 		// Only complete traces are stored. Their actions share the history commit.
 		query := fmt.Sprintf(`SELECT DISTINCT M.msg_hash FROM messages M JOIN traces T ON T.trace_id = M.trace_id
@@ -199,7 +198,7 @@ func QueryPendingTransactionsImpl(emulatedContext *EmulatedTracesContext, conn *
 			msg_hashes_in := strings.Join(msg_hashes, ",")
 			query := fmt.Sprintf(`select msg_hash from messages where msg_hash in (%s) and direction = 'in' and mc_seqno <= `+rowdata.FinalizedMC, msg_hashes_in)
 			var present_msg_hashes []string
-			ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+			ctx, cancel_ctx := requestContext(settings)
 			defer cancel_ctx()
 			rows, err := conn.Query(ctx, query)
 			if err != nil {
@@ -212,6 +211,9 @@ func QueryPendingTransactionsImpl(emulatedContext *EmulatedTracesContext, conn *
 					return nil, models.IndexError{Code: 500, Message: err.Error()}
 				}
 				present_msg_hashes = append(present_msg_hashes, s)
+			}
+			if err := rows.Err(); err != nil {
+				return nil, models.IndexError{Code: 500, Message: err.Error()}
 			}
 			var tx_hashes_to_remove []string
 			for _, msg_hash := range present_msg_hashes {

@@ -1,39 +1,25 @@
 package crud
 
 import (
-	"context"
-	"time"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
 )
 
 type fedConns struct {
-	db             *DbClient
-	ctx            context.Context
-	acquireTimeout time.Duration
-	split          hotColdSplit
-	federated      bool
-	utimeMargin    uint64
+	db          *DbClient
+	settings    models.RequestSettings
+	split       hotColdSplit
+	federated   bool
+	utimeMargin uint64
 
 	snapshot          bool
 	txs               []pgx.Tx
 	hotConn, coldConn *pgxpool.Conn // nil until first use
 }
 
-func (fc *fedConns) acquireContext() (context.Context, context.CancelFunc) {
-	base := fc.ctx
-	if base == nil {
-		base = context.Background()
-	}
-	if fc.acquireTimeout > 0 {
-		return context.WithTimeout(base, fc.acquireTimeout)
-	}
-	return context.WithCancel(base)
-}
-
 func (fc *fedConns) acquire(pool *pgxpool.Pool) (*pgxpool.Conn, error) {
-	ctx, cancel := fc.acquireContext()
+	ctx, cancel := requestContext(fc.settings)
 	defer cancel()
 	conn, err := pool.Acquire(ctx)
 	if err != nil || !fc.snapshot {
@@ -94,10 +80,12 @@ func (fc *fedConns) coldForSeqno(mcSeqno uint64) bool {
 	return fc.federated && mcSeqno < fc.split.Seqno
 }
 
-func (db *DbClient) acquireFed(ctx context.Context) (*fedConns, func(), error) {
-	fc := &fedConns{db: db, ctx: ctx, federated: db.HotPool != nil}
+func (db *DbClient) acquireFedForRequest(settings models.RequestSettings) (*fedConns, func(), error) {
+	fc := &fedConns{db: db, settings: settings, federated: db.HotPool != nil}
 	if fc.federated {
+		ctx, cancel := requestContext(settings)
 		split, err := db.Split.Split(ctx)
+		cancel()
 		if err != nil {
 			return nil, nil, err
 		}
@@ -106,7 +94,8 @@ func (db *DbClient) acquireFed(ctx context.Context) (*fedConns, func(), error) {
 	fc.utimeMargin = db.RouterUtimeMargin
 	release := func() {
 		for _, tx := range fc.txs {
-			ctx, cancel := fc.acquireContext()
+			// Rollback must still be possible after the request deadline.
+			ctx, cancel := requestContext(models.RequestSettings{Timeout: settings.Timeout})
 			_ = tx.Rollback(ctx)
 			cancel()
 		}

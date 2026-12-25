@@ -1,7 +1,6 @@
 package crud
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"strings"
@@ -111,7 +110,7 @@ func buildMultisigOrderQuery(order_req models.MultisigOrderRequest, settings mod
 }
 
 func queryMultisigImpl(query string, conn SQLQueryer, settings models.RequestSettings) ([]models.Multisig, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 
 	rows, err := conn.Query(ctx, query)
@@ -133,7 +132,7 @@ func queryMultisigImpl(query string, conn SQLQueryer, settings models.RequestSet
 }
 
 func queryMultisigOrderImpl(query string, conn SQLQueryer, settings models.RequestSettings, args ...any) ([]models.MultisigOrder, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 
 	rows, err := conn.Query(ctx, query, args...)

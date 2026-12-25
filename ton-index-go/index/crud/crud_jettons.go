@@ -382,7 +382,7 @@ func queryJettonWalletsTokenInfo(addr_list []models.AccountAddress, conn SQLQuer
 }
 
 func queryJettonMastersImpl(query string, conn SQLQueryer, settings models.RequestSettings) ([]models.JettonMaster, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
@@ -405,7 +405,7 @@ func queryJettonMastersImpl(query string, conn SQLQueryer, settings models.Reque
 }
 
 func queryJettonWalletsImpl(query string, conn SQLQueryer, settings models.RequestSettings) ([]models.JettonWallet, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
@@ -428,7 +428,7 @@ func queryJettonWalletsImpl(query string, conn SQLQueryer, settings models.Reque
 }
 
 func queryJettonTransfersImpl(query string, conn *pgxpool.Conn, settings models.RequestSettings) ([]models.JettonTransfer, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
@@ -451,7 +451,7 @@ func queryJettonTransfersImpl(query string, conn *pgxpool.Conn, settings models.
 }
 
 func queryJettonBurnsImpl(query string, conn *pgxpool.Conn, settings models.RequestSettings) ([]models.JettonBurn, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 	rows, err := conn.Query(ctx, query)
 	if err != nil {

@@ -1,7 +1,6 @@
 package crud
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -78,18 +77,16 @@ func queryBlocksImpl(query string, conn *pgxpool.Conn, settings models.RequestSe
 	// blocks
 	blks := []models.Block{}
 	{
-		ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+		ctx, cancel_ctx := requestContext(settings)
 		defer cancel_ctx()
 		rows, err := conn.Query(ctx, query)
 		if err != nil {
 			return nil, models.IndexError{Code: 500, Message: err.Error()}
 		}
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("query timeout %v", settings.Timeout)
-		default:
-		}
 		defer rows.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 
 		for rows.Next() {
 			if blk, err := parse.ScanBlock(rows); err == nil {
@@ -106,7 +103,7 @@ func queryBlocksImpl(query string, conn *pgxpool.Conn, settings models.RequestSe
 }
 
 func queryBlockExists(seqno int32, conn *pgxpool.Conn, settings models.RequestSettings) (bool, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 	query := `select exists (
 		select 1 from blocks
@@ -174,7 +171,7 @@ func (db *DbClient) QueryMasterchainInfo(settings models.RequestSettings) (*mode
 	}
 	defer release()
 
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 
 	masterchain := "select " + parse.BlockColumns("blocks") + " from blocks where workchain = -1 and seqno = mc_block_seqno"

@@ -72,7 +72,7 @@ func (db *DbClient) QueryValidatorElections(
 	utimeReq models.UtimeParams,
 	settings models.RequestSettings,
 ) ([]models.ValidatorElection, error) {
-	ctx, cancelCtx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancelCtx := requestContext(settings)
 	defer cancelCtx()
 
 	conn, err := db.Pool.Acquire(ctx)
@@ -265,7 +265,7 @@ func (db *DbClient) QueryValidatorCycles(
 	utimeReq models.UtimeParams,
 	settings models.RequestSettings,
 ) ([]models.ValidatorCycle, error) {
-	ctx, cancelCtx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancelCtx := requestContext(settings)
 	defer cancelCtx()
 
 	conn, err := db.Pool.Acquire(ctx)
@@ -564,7 +564,7 @@ func (db *DbClient) QueryValidatorComplaints(
 	utimeReq models.UtimeParams,
 	settings models.RequestSettings,
 ) ([]models.ValidatorComplaint, error) {
-	ctx, cancelCtx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancelCtx := requestContext(settings)
 	defer cancelCtx()
 
 	conn, err := db.Pool.Acquire(ctx)

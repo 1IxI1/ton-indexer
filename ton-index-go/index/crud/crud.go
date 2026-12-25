@@ -58,10 +58,10 @@ func limitOffsetQueryWithDefault(lim models.LimitParams, defaultLimit int32, set
 }
 
 func requestContext(settings models.RequestSettings) (context.Context, context.CancelFunc) {
-	if settings.Timeout <= 0 {
-		return context.WithCancel(context.Background())
+	if deadline := settings.OperationDeadline(); !deadline.IsZero() {
+		return context.WithDeadline(context.Background(), deadline)
 	}
-	return context.WithTimeout(context.Background(), settings.Timeout)
+	return context.WithCancel(context.Background())
 }
 
 func acquireConnForRequest(pool *pgxpool.Pool, settings models.RequestSettings) (*pgxpool.Conn, func(), error) {
@@ -80,18 +80,6 @@ func acquireConnForRequest(pool *pgxpool.Pool, settings models.RequestSettings) 
 		conn.Release()
 	}
 	return conn, release, nil
-}
-
-func (db *DbClient) acquireFedForRequest(settings models.RequestSettings) (*fedConns, func(), error) {
-	ctx, cancel := requestContext(settings)
-	fc, release, err := db.acquireFed(ctx)
-	cancel()
-	if err != nil {
-		return nil, nil, err
-	}
-	fc.ctx = context.Background()
-	fc.acquireTimeout = settings.Timeout
-	return fc, release, nil
 }
 
 // Multi-statement history reads share one snapshot per selected database.
@@ -171,7 +159,7 @@ func applyNsfwTransform(row models.TokenInfo) models.TokenInfo {
 func QueryMetadataImpl(addr_list []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) (models.Metadata, error) {
 	token_info_map := map[models.AccountAddress][]models.TokenInfo{}
 
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 
 	// Query jetton wallet information and get additional addresses to scan

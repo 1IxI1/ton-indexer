@@ -1,15 +1,21 @@
 package models
 
-import "time"
+import (
+	"bytes"
+	"encoding/json"
+	"time"
+)
 
 type UtimeType uint64 // @name UtimeType
 
 // settings
 type RequestSettings struct {
-	Timeout              time.Duration
+	Timeout              time.Duration // Per-operation limit.
+	Deadline             time.Time     // Shared by all stages of one HTTP request, if set.
 	IsTestnet            bool
 	V2Endpoint           string
 	V2ApiKey             string
+	V2RunGetMethodStd    bool
 	DefaultLimit         int
 	MaxLimit             int
 	MaxTraceTransactions int
@@ -17,6 +23,18 @@ type RequestSettings struct {
 	NoAddressBook        bool
 	NoMetadata           bool
 	DnsSelfAssignedOnly  bool
+}
+
+// OperationDeadline caps a new operation at the remaining request budget.
+// A zero time means neither limit was set.
+func (s RequestSettings) OperationDeadline() time.Time {
+	if s.Timeout > 0 {
+		d := time.Now().Add(s.Timeout)
+		if s.Deadline.IsZero() || d.Before(s.Deadline) {
+			return d
+		}
+	}
+	return s.Deadline
 }
 
 type LimitParams struct {
@@ -404,6 +422,14 @@ type V2RunGetMethodRequest struct {
 	Method  string          `json:"method"`
 	Stack   []V2StackEntity `json:"stack"`
 } // @name V2RunGetMethodRequest
+
+// Keep unquoted stack integers exact through Fiber's JSON body parser.
+func (r *V2RunGetMethodRequest) UnmarshalJSON(data []byte) error {
+	type request V2RunGetMethodRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode((*request)(r))
+}
 
 type V2EstimateFeeRequest struct {
 	Address      AccountAddress `json:"address"`

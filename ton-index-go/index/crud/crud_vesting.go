@@ -1,7 +1,6 @@
 package crud
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -136,7 +135,7 @@ func queryVestingContractsImpl(query string, conn SQLQueryer, settings models.Re
 	contractAddresses := []models.AccountAddress{}
 
 	{
-		ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+		ctx, cancel_ctx := requestContext(settings)
 		defer cancel_ctx()
 		rows, err := conn.Query(ctx, query)
 		if err != nil {
@@ -178,7 +177,7 @@ func queryVestingContractsImpl(query string, conn SQLQueryer, settings models.Re
 	if len(contractAddresses) > 0 {
 		whitelistMap := make(map[models.AccountAddress][]models.AccountAddress)
 
-		ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+		ctx, cancel_ctx := requestContext(settings)
 		defer cancel_ctx()
 
 		whitelistQuery := fmt.Sprintf(`SELECT vesting_contract_address, wallet_address

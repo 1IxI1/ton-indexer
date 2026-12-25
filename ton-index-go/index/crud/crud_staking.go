@@ -1,7 +1,6 @@
 package crud
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -208,7 +207,7 @@ func (db *DbClient) GetNominatorPoolValidatorRewards(
 }
 
 func (db *DbClient) GetNominatorPools(nominatorAddr string, settings models.RequestSettings) ([]models.NominatorPoolPosition, error) {
-	ctx, cancelCtx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancelCtx := requestContext(settings)
 	defer cancelCtx()
 
 	conn, release, err := db.stateSnapshot(settings)
@@ -253,7 +252,7 @@ func (db *DbClient) GetNominatorPools(nominatorAddr string, settings models.Requ
 }
 
 func (db *DbClient) GetPool(poolAddr string, settings models.RequestSettings) (*models.NominatorPoolInfo, error) {
-	ctx, cancelCtx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancelCtx := requestContext(settings)
 	defer cancelCtx()
 
 	conn, release, err := db.stateSnapshot(settings)

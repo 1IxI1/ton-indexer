@@ -1,8 +1,6 @@
 package crud
 
 import (
-	"context"
-
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/parse"
 )
@@ -48,7 +46,7 @@ func queryGetgemsSalesImpl(addresses []models.AccountAddress, conn SQLQueryer, s
 		WHERE s.address = ANY($1::tonaddr[])
 	`
 
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 
 	rows, err := conn.Query(ctx, query, tonaddrArrayParam(addresses))
@@ -158,7 +156,7 @@ func queryGetgemsAuctionsImpl(addresses []models.AccountAddress, conn SQLQueryer
 		WHERE a.address = ANY($1::tonaddr[])
 	`
 
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 
 	rows, err := conn.Query(ctx, query, tonaddrArrayParam(addresses))
@@ -255,7 +253,7 @@ func queryTelemintImpl(addresses []models.AccountAddress, conn SQLQueryer, setti
 		WHERE t.address = ANY($1::tonaddr[]) AND t.end_time > extract(epoch from now())
 	`
 
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
+	ctx, cancel_ctx := requestContext(settings)
 	defer cancel_ctx()
 
 	rows, err := conn.Query(ctx, query, tonaddrArrayParam(addresses))
