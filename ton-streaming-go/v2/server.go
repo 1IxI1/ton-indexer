@@ -358,7 +358,7 @@ type Notification interface {
 
 type notificationDelivery struct {
 	notification Notification
-	targets      clientSet // nil means all connected clients
+	targets      clientSet
 }
 
 var errSlowConsumer = errors.New("slow consumer")
@@ -381,6 +381,7 @@ type Client struct {
 	mu                             sync.Mutex
 	writeMu                        sync.Mutex
 	replay                         *replaySession
+	invalidations                  *traceRecipients
 }
 
 func disconnectClient(manager *ClientManager, client *Client, reason error) {
@@ -395,6 +396,10 @@ func disconnectClient(manager *ClientManager, client *Client, reason error) {
 	client.Connected = false
 	if client.replay != nil {
 		client.replay.cancel()
+		client.replay.releaseWatches(false)
+	}
+	for key := range client.TracesForPotentialInvalidation {
+		client.setTracePending(key, false)
 	}
 	if client.done != nil {
 		close(client.done)
@@ -482,6 +487,7 @@ type ClientManager struct {
 	eventSubscribers   map[EventType]clientSet
 	addressSubscribers map[EventType]map[indexModels.AccountAddress]clientSet
 	traceSubscribers   map[indexModels.HashType]clientSet
+	invalidations      *traceRecipients
 	register           chan clientRegistration
 	unregister         chan *Client
 	broadcast          chan notificationDelivery
@@ -500,6 +506,7 @@ func NewClientManager(clients ...*redis.Client) *ClientManager {
 		eventSubscribers:   make(map[EventType]clientSet),
 		addressSubscribers: make(map[EventType]map[indexModels.AccountAddress]clientSet),
 		traceSubscribers:   make(map[indexModels.HashType]clientSet),
+		invalidations:      newTraceRecipients(),
 		register:           make(chan clientRegistration, 128),
 		unregister:         make(chan *Client, 128),
 		broadcast:          make(chan notificationDelivery),
@@ -508,13 +515,32 @@ func NewClientManager(clients ...*redis.Client) *ClientManager {
 }
 
 func (manager *ClientManager) sendNotification(notification Notification, targets clientSet) {
-	if targets != nil && len(targets) == 0 {
-		return
+	if _, invalidated := notification.(*TraceInvalidatedNotification); !invalidated && len(targets) == 0 {
+		if key := completedTrace(notification); key == "" || !manager.invalidations.interested(key) {
+			return
+		}
+	}
+	// A send on broadcast only waits for the manager to receive the item.
+	// Cover the handoff until the last recipient has been indexed.
+	if key := provisionalTrace(notification); key != "" {
+		manager.invalidations.begin(key)
 	}
 	manager.broadcast <- notificationDelivery{
 		notification: notification,
 		targets:      targets,
 	}
+}
+
+func (manager *ClientManager) addClientLocked(client *Client) {
+	client.invalidations = manager.invalidations
+	if client.TracesForPotentialInvalidation == nil {
+		client.TracesForPotentialInvalidation = make(map[indexModels.HashType]bool)
+	}
+	for key := range client.TracesForPotentialInvalidation {
+		manager.invalidations.set(key, client, true)
+	}
+	manager.clients[client.ID] = client
+	manager.addSubscriptionToIndexesLocked(client.ID, &client.Subscription)
 }
 
 func (manager *ClientManager) Run() {
@@ -533,15 +559,11 @@ func (manager *ClientManager) Run() {
 			if client.sendChan == nil {
 				client.sendChan = make(chan clientMessage, clientSendQueueSize)
 			}
-			if client.TracesForPotentialInvalidation == nil {
-				client.TracesForPotentialInvalidation = make(map[indexModels.HashType]bool)
-			}
 			var replay *replaySession
 			if request.replay {
 				replay = manager.requestReplayLocked(client)
 			}
-			manager.clients[client.ID] = client
-			manager.addSubscriptionToIndexesLocked(client.ID, &client.Subscription)
+			manager.addClientLocked(client)
 			if request.ready != nil {
 				close(request.ready)
 			}
@@ -567,33 +589,7 @@ func (manager *ClientManager) Run() {
 			manager.mu.Unlock()
 
 		case delivery := <-manager.broadcast:
-			manager.mu.RLock()
-			clients := make([]*Client, 0, len(manager.clients))
-			if delivery.targets == nil {
-				for _, client := range manager.clients {
-					clients = append(clients, client)
-				}
-			} else {
-				for clientID := range delivery.targets {
-					if client := manager.clients[clientID]; client != nil {
-						clients = append(clients, client)
-					}
-				}
-			}
-			manager.mu.RUnlock()
-
-			for _, client := range clients {
-				client.mu.Lock()
-				var err error
-				if client.Connected {
-					err = client.acceptNotificationLocked(delivery.notification)
-				}
-				client.mu.Unlock()
-				if err != nil {
-					go disconnectClient(manager, client, err)
-				}
-			}
-
+			manager.deliver(delivery)
 		}
 	}
 }
@@ -645,7 +641,7 @@ var _ Notification = (*TraceInvalidatedNotification)(nil)
 
 func (n *TraceInvalidatedNotification) AdjustForClient(client *Client) any {
 	if subscribed := client.TracesForPotentialInvalidation[n.TraceExternalHashNorm]; subscribed {
-		delete(client.TracesForPotentialInvalidation, n.TraceExternalHashNorm)
+		client.setTracePending(n.TraceExternalHashNorm, false)
 		return n
 	}
 	return nil
@@ -654,6 +650,7 @@ func (n *TraceInvalidatedNotification) AdjustForClient(client *Client) any {
 type ActionsNotification struct {
 	version               deliveryVersion
 	traceIncomplete       bool
+	traceFinalized        bool
 	Type                  EventType                      `json:"type"` // always "actions"
 	Finality              indexModels.FinalityState      `json:"finality,string"`
 	TraceExternalHashNorm indexModels.HashType           `json:"trace_external_hash_norm"`
@@ -724,12 +721,7 @@ func (n *ActionsNotification) AdjustForClient(client *Client) any {
 		return nil
 	}
 
-	// Manage invalidation tracking
-	if n.Finality == indexModels.FinalityStateFinalized {
-		delete(client.TracesForPotentialInvalidation, n.TraceExternalHashNorm)
-	} else {
-		client.TracesForPotentialInvalidation[n.TraceExternalHashNorm] = true
-	}
+	client.setTracePending(n.TraceExternalHashNorm, n.Finality != indexModels.FinalityStateFinalized)
 
 	return &ActionsNotification{
 		Type:                  n.Type,
@@ -812,11 +804,7 @@ func (n *TransactionsNotification) AdjustForClient(client *Client) any {
 		}
 	}
 
-	if n.Finality == indexModels.FinalityStateFinalized {
-		delete(client.TracesForPotentialInvalidation, n.TraceExternalHashNorm)
-	} else {
-		client.TracesForPotentialInvalidation[n.TraceExternalHashNorm] = true
-	}
+	client.setTracePending(n.TraceExternalHashNorm, n.Finality != indexModels.FinalityStateFinalized)
 
 	return &TransactionsNotification{
 		Type:                  n.Type,
@@ -871,11 +859,7 @@ func (n *TraceNotification) AdjustForClient(client *Client) any {
 		adjustedActions = &filteredActions
 	}
 
-	if n.Finality == indexModels.FinalityStateFinalized {
-		delete(client.TracesForPotentialInvalidation, n.TraceExternalHashNorm)
-	} else {
-		client.TracesForPotentialInvalidation[n.TraceExternalHashNorm] = true
-	}
+	client.setTracePending(n.TraceExternalHashNorm, n.Finality != indexModels.FinalityStateFinalized)
 
 	var addressBook *indexModels.AddressBook
 	if client.Subscription.IncludeAddressBook {
@@ -960,24 +944,7 @@ func (n *JettonsNotification) AdjustForClient(client *Client) any {
 ////////////////////////////////////////////////////////////////////////////////
 
 func SubscribeToInvalidatedTraces(ctx context.Context, rdb *redis.Client, manager *ClientManager, channel string) {
-	pubsub := rdb.Subscribe(ctx, channel)
-	defer pubsub.Close()
-
-	log.Printf("[v2] Subscribed to Redis channel (invalidated traces): %s", channel)
-
-	for {
-		msg, err := pubsub.ReceiveMessage(ctx)
-		if err != nil {
-			log.Printf("[v2] Error receiving invalidated trace message: %v", err)
-			continue
-		}
-
-		traceExternalHashNorm := indexModels.HashType(msg.Payload)
-		manager.sendNotification(&TraceInvalidatedNotification{
-			Type:                  EventTraceInvalidated,
-			TraceExternalHashNorm: traceExternalHashNorm,
-		}, nil)
-	}
+	SubscribeToTraceUpdates(ctx, rdb, manager, "", "", channel)
 }
 
 func MsgPackJettonWalletToModel(j models.JettonWalletInterface, lastTransLt int64, codeHash *indexModels.HashType, dataHash *indexModels.HashType) indexModels.JettonWallet {
@@ -1028,45 +995,51 @@ func ParseRateLimitHeaders(headers map[string][]string) (string, RateLimitConfig
 
 	return limitingKey, config
 }
-func validateAddressesAndTypes(addresses []string, types []EventType) ([]indexModels.AccountAddress, error) {
+
+// Only the public ValidateSSERequest helper needs the keys in request order.
+// The handlers take ownership of the validated sets directly.
+func validateAddressesAndTypes(addresses []string, types []EventType, ordered *[]indexModels.AccountAddress) (AddressSet, error) {
 	for _, t := range types {
 		if _, ok := validEventTypes[t]; !ok {
 			return nil, fmt.Errorf("invalid event type: %s", t)
 		}
 	}
 
-	uniqueAddrs := make([]indexModels.AccountAddress, 0, len(addresses))
-	addrsSet := make(map[indexModels.AccountAddress]struct{}, len(addresses))
+	addrsSet := make(AddressSet, len(addresses))
 	for _, a := range addresses {
 		cnv, err := indexModels.ParseAccountAddress(a)
 		if err != nil || cnv == nil || !cnv.IsAddressStd() {
+			if ordered != nil {
+				*ordered = nil
+			}
 			return nil, err
 		}
-		if _, exists := addrsSet[*cnv]; exists {
-			continue
+		if ordered != nil {
+			if _, exists := addrsSet[*cnv]; !exists {
+				*ordered = append(*ordered, *cnv)
+			}
 		}
 		addrsSet[*cnv] = struct{}{}
-		uniqueAddrs = append(uniqueAddrs, *cnv)
 	}
 
-	return uniqueAddrs, nil
+	return addrsSet, nil
 }
 
-func validateTraceExternalHashNorms(traces []string) ([]indexModels.HashType, error) {
-	unique := make([]indexModels.HashType, 0, len(traces))
-	seen := make(map[indexModels.HashType]struct{}, len(traces))
+func validateTraceExternalHashNorms(traces []string, ordered *[]indexModels.HashType) (TraceSet, error) {
+	seen := make(TraceSet, len(traces))
 	for _, trace := range traces {
 		traceHash, err := indexModels.ParseHashType(trace)
 		if err != nil || traceHash == nil {
 			return nil, fmt.Errorf("trace_external_hash_norms contains empty value")
 		}
-		if _, exists := seen[*traceHash]; exists {
-			continue
+		if ordered != nil {
+			if _, exists := seen[*traceHash]; !exists {
+				*ordered = append(*ordered, *traceHash)
+			}
 		}
 		seen[*traceHash] = struct{}{}
-		unique = append(unique, *traceHash)
 	}
-	return unique, nil
+	return seen, nil
 }
 
 func hasEventType(types []EventType, target EventType) bool {
@@ -1228,11 +1201,11 @@ type SSERequest struct {
 	IncludeMetadata        *bool                      `json:"include_metadata"`
 }
 
-func validateMessageBodyHash(raw *string, addresses []indexModels.AccountAddress, types []EventType) (*indexModels.HashType, error) {
+func validateMessageBodyHash(raw *string, addressCount int, types []EventType) (*indexModels.HashType, error) {
 	if raw == nil {
 		return nil, nil
 	}
-	if len(addresses) == 0 || !hasEventType(types, EventTransactions) {
+	if addressCount == 0 || !hasEventType(types, EventTransactions) {
 		return nil, fmt.Errorf("msg_body_hash requires addresses and type \"transactions\"")
 	}
 	hash, err := indexModels.ParseHashType(*raw)
@@ -1243,42 +1216,59 @@ func validateMessageBodyHash(raw *string, addresses []indexModels.AccountAddress
 }
 
 func ValidateSSERequest(req *SSERequest) ([]indexModels.AccountAddress, []indexModels.HashType, indexModels.FinalityState, error) {
+	addresses := make([]indexModels.AccountAddress, 0, len(req.Addresses))
+	traces := make([]indexModels.HashType, 0, len(req.TraceExternalHashNorms))
+	sub, err := validateSSESubscription(req, &addresses, &traces)
+	if err != nil {
+		return nil, nil, defaultMinFinality(), err
+	}
+	return addresses, traces, sub.MinFinality, nil
+}
+
+func validateSSESubscription(req *SSERequest, addresses *[]indexModels.AccountAddress, traces *[]indexModels.HashType) (Subscription, error) {
 	if len(req.Types) == 0 {
-		return nil, nil, defaultMinFinality(), fmt.Errorf("types are required for subscription")
+		return Subscription{}, fmt.Errorf("types are required for subscription")
 	}
 
-	uniqueAddrs, err := validateAddressesAndTypes(req.Addresses, req.Types)
+	uniqueAddrs, err := validateAddressesAndTypes(req.Addresses, req.Types, addresses)
 	if err != nil {
-		return nil, nil, defaultMinFinality(), err
+		return Subscription{}, err
 	}
 
-	traceExternalHashNorms, err := validateTraceExternalHashNorms(req.TraceExternalHashNorms)
+	traceExternalHashNorms, err := validateTraceExternalHashNorms(req.TraceExternalHashNorms, traces)
 	if err != nil {
-		return nil, nil, defaultMinFinality(), err
+		return Subscription{}, err
 	}
 
 	hasTraceType := hasEventType(req.Types, EventTrace)
 	hasAddressTypes := hasNonTraceEventTypes(req.Types)
 
 	if len(traceExternalHashNorms) > 0 && !hasTraceType {
-		return nil, nil, defaultMinFinality(), fmt.Errorf("trace_external_hash_norms requires type \"trace\"")
+		return Subscription{}, fmt.Errorf("trace_external_hash_norms requires type \"trace\"")
 	}
 	if hasTraceType && len(traceExternalHashNorms) == 0 {
-		return nil, nil, defaultMinFinality(), fmt.Errorf("trace_external_hash_norms are required for trace subscription")
+		return Subscription{}, fmt.Errorf("trace_external_hash_norms are required for trace subscription")
 	}
 	if hasAddressTypes && len(uniqueAddrs) == 0 {
-		return nil, nil, defaultMinFinality(), fmt.Errorf("addresses are required for subscription")
+		return Subscription{}, fmt.Errorf("addresses are required for subscription")
 	}
 
-	if _, err := validateMessageBodyHash(req.MsgBodyHash, uniqueAddrs, req.Types); err != nil {
-		return nil, nil, defaultMinFinality(), err
+	bodyHash, err := validateMessageBodyHash(req.MsgBodyHash, len(uniqueAddrs), req.Types)
+	if err != nil {
+		return Subscription{}, err
 	}
 	minFin := defaultMinFinality()
 	if req.MinFinality != nil {
 		minFin = *req.MinFinality
 	}
 
-	return uniqueAddrs, traceExternalHashNorms, minFin, nil
+	return Subscription{
+		SubscribedAddresses: uniqueAddrs,
+		SubscribedTraces:    traceExternalHashNorms,
+		EventTypes:          makeEventSet(req.Types),
+		MinFinality:         minFin,
+		MsgBodyHash:         bodyHash,
+	}, nil
 }
 
 func SSEHandler(manager *ClientManager) fiber.Handler {
@@ -1287,7 +1277,7 @@ func SSEHandler(manager *ClientManager) fiber.Handler {
 		if err := c.BodyParser(&req); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(ErrorResponse{Error: fmt.Sprintf("invalid subscription request: %v", err)})
 		}
-		addresses, traceExternalHashNorms, minFinality, err := ValidateSSERequest(&req)
+		subscription, err := validateSSESubscription(&req, nil, nil)
 		if err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(ErrorResponse{Id: req.Id, Error: err.Error()})
 		}
@@ -1295,7 +1285,6 @@ func SSEHandler(manager *ClientManager) fiber.Handler {
 		if req.ReplayExisting && manager.rdb == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(ErrorResponse{Id: req.Id, Error: "replay is not configured"})
 		}
-		bodyHash, _ := validateMessageBodyHash(req.MsgBodyHash, addresses, req.Types)
 		if len(req.SupportedActionTypes) == 0 {
 			if val, ok := c.GetReqHeaders()["X-Actions-Version"]; ok && len(val) > 0 {
 				req.SupportedActionTypes = make([]string, len(val))
@@ -1318,34 +1307,29 @@ func SSEHandler(manager *ClientManager) fiber.Handler {
 					Error: err.Error(),
 				})
 			}
-			if rateLimitConfig.MaxSubscribedAddresses != -1 && len(addresses) > rateLimitConfig.MaxSubscribedAddresses {
+			if count := len(subscription.SubscribedAddresses); rateLimitConfig.MaxSubscribedAddresses != -1 && count > rateLimitConfig.MaxSubscribedAddresses {
 				manager.rateLimiter.UnregisterConnection(limitingKey, clientID)
 				return c.Status(fiber.StatusBadRequest).JSON(ErrorResponse{
 					Id:    req.Id,
-					Error: fmt.Sprintf("too many addresses: %d > max %d", len(addresses), rateLimitConfig.MaxSubscribedAddresses),
+					Error: fmt.Sprintf("too many addresses: %d > max %d", count, rateLimitConfig.MaxSubscribedAddresses),
 				})
 			}
 		}
 
+		subscription.IncludeAddressBook = req.IncludeAddressBook != nil && *req.IncludeAddressBook
+		subscription.IncludeMetadata = req.IncludeMetadata != nil && *req.IncludeMetadata
+		subscription.ActionTypes = req.ActionTypes
+		subscription.SupportedActionTypes = indexModels.ExpandActionTypeShortcuts(req.SupportedActionTypes)
 		client := &Client{
 			ID:          clientID,
 			LimitingKey: limitingKey,
 			Connected:   true,
 			done:        make(chan struct{}),
 			// Initialize before starting the SSE writer, which owns this queue.
-			sendChan: make(chan clientMessage, clientSendQueueSize),
-			Subscription: Subscription{
-				IncludeAddressBook:   req.IncludeAddressBook != nil && *req.IncludeAddressBook,
-				IncludeMetadata:      req.IncludeMetadata != nil && *req.IncludeMetadata,
-				ActionTypes:          req.ActionTypes,
-				SupportedActionTypes: indexModels.ExpandActionTypeShortcuts(req.SupportedActionTypes),
-				MinFinality:          minFinality,
-				MsgBodyHash:          bodyHash,
-			},
+			sendChan:                       make(chan clientMessage, clientSendQueueSize),
+			Subscription:                   subscription,
 			TracesForPotentialInvalidation: make(map[indexModels.HashType]bool),
 		}
-		client.Subscription.Replace(addresses, req.Types)
-		client.Subscription.ReplaceTraces(traceExternalHashNorms)
 
 		stream := newSSEStream(manager, client, func(w *bufio.Writer) {
 			if err := writeSSE(w, "connected", StatusResponse{Id: req.Id, Status: "subscribed"}); err != nil {
@@ -1556,21 +1540,13 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 					}
 				}
 
-				traceExternalHashNorms, err := validateTraceExternalHashNorms(req.TraceExternalHashNorms)
+				traceExternalHashNorms, err := validateTraceExternalHashNorms(req.TraceExternalHashNorms, nil)
 				if err != nil {
 					sendWSJSONErr(c, client, env.Id, err)
 					continue
 				}
 
-				_ = manager.updateSubscription(client, func(subscription *Subscription) error {
-					if len(cnvAddrs) > 0 {
-						subscription.Unsubscribe(cnvAddrs)
-					}
-					if len(traceExternalHashNorms) > 0 {
-						subscription.UnsubscribeTraces(traceExternalHashNorms)
-					}
-					return nil
-				})
+				manager.unsubscribe(client, cnvAddrs, traceExternalHashNorms)
 				ack, _ := json.Marshal(StatusResponse{Id: env.Id, Status: "unsubscribed"})
 				_ = writeWSMessage(c, client, ack)
 
@@ -1590,13 +1566,13 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 					continue
 				}
 
-				cnvAddrs, err := validateAddressesAndTypes(req.Addresses, req.Types)
+				cnvAddrs, err := validateAddressesAndTypes(req.Addresses, req.Types, nil)
 				if err != nil {
 					sendWSJSONErr(c, client, env.Id, err)
 					continue
 				}
 
-				traceExternalHashNorms, err := validateTraceExternalHashNorms(req.TraceExternalHashNorms)
+				traceExternalHashNorms, err := validateTraceExternalHashNorms(req.TraceExternalHashNorms, nil)
 				if err != nil {
 					sendWSJSONErr(c, client, env.Id, err)
 					continue
@@ -1617,7 +1593,7 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 					continue
 				}
 
-				bodyHash, err := validateMessageBodyHash(req.MsgBodyHash, cnvAddrs, req.Types)
+				bodyHash, err := validateMessageBodyHash(req.MsgBodyHash, len(cnvAddrs), req.Types)
 				if err != nil {
 					sendWSJSONErr(c, client, env.Id, err)
 					continue
@@ -1626,9 +1602,14 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 					sendWSJSONErr(c, client, env.Id, fmt.Errorf("replay is not configured"))
 					continue
 				}
+				eventTypes := makeEventSet(req.Types)
+				var supported []string
+				if len(req.SupportedActionTypes) > 0 {
+					supported = indexModels.ExpandActionTypeShortcuts(req.SupportedActionTypes)
+				}
 				var replay *replaySession
+				var acknowledged chan struct{}
 				err = manager.updateSubscription(client, func(subscription *Subscription) error {
-
 					if err := checkAddressLimit(client, len(cnvAddrs), manager.rateLimiter, true); err != nil {
 						return err
 					}
@@ -1638,8 +1619,9 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 						minFinality = *req.MinFinality
 					}
 
-					subscription.Replace(cnvAddrs, req.Types)
-					subscription.ReplaceTraces(traceExternalHashNorms)
+					subscription.SubscribedAddresses = cnvAddrs
+					subscription.SubscribedTraces = traceExternalHashNorms
+					subscription.EventTypes = eventTypes
 					subscription.MinFinality = minFinality
 					subscription.MsgBodyHash = bodyHash
 
@@ -1650,13 +1632,17 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 						subscription.IncludeMetadata = *req.IncludeMetadata
 					}
 					if len(req.SupportedActionTypes) > 0 {
-						subscription.SupportedActionTypes = indexModels.ExpandActionTypeShortcuts(req.SupportedActionTypes)
+						subscription.SupportedActionTypes = supported
 					}
 					if len(req.ActionTypes) > 0 {
 						subscription.ActionTypes = req.ActionTypes
 					}
 					if req.ReplayExisting {
 						replay = manager.requestReplayLocked(client)
+						if replay == nil {
+							acknowledged = make(chan struct{})
+							client.replay.afterAck = acknowledged
+						}
 					}
 					return nil
 				})
@@ -1669,7 +1655,9 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 				if err := writeWSMessage(c, client, ack); err != nil {
 					return
 				}
-				if replay != nil {
+				if acknowledged != nil {
+					close(acknowledged)
+				} else if replay != nil {
 					go replay.run(req.ReplayExisting)
 				}
 

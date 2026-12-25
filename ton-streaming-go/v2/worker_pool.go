@@ -126,6 +126,22 @@ func (pool *keyedWorkerPool[T]) replaceQueuedJob(worker *keyedWorker[T], jobKey 
 	return false
 }
 
+// discardQueued removes obsolete snapshots without interrupting the worker.
+func (pool *keyedWorkerPool[T]) discardQueued(workerKey string, jobKeys ...string) {
+	worker := &pool.workers[keyWorkerIndex(workerKey, len(pool.workers))]
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	for priority := jobPriority(0); priority < priorityCount; priority++ {
+		for _, key := range jobKeys {
+			if _, queued := worker.jobs[priority][key]; queued {
+				delete(worker.jobs[priority], key)
+				worker.order[priority] = removeQueuedKey(worker.order[priority], key)
+				signal(worker.space)
+			}
+		}
+	}
+}
+
 func removeQueuedKey(keys []string, key string) []string {
 	for i, candidate := range keys {
 		if candidate == key {

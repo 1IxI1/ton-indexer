@@ -14,58 +14,31 @@ import (
 )
 
 func SubscribeToActionHints(ctx context.Context, rdb *redis.Client, manager *ClientManager, channel string) {
-	pubsub := rdb.Subscribe(ctx, channel)
-	defer pubsub.Close()
-
-	log.Printf("[v2] Subscribed to Redis channel (action hints): %s", channel)
-
-	pool := newKeyedWorkerPool(ctx, "actions", streamingWorkerCount, streamingQueueSizePerWorker,
-		func(ctx context.Context, hint actionsHint) {
-			ProcessActionHint(ctx, rdb, hint, manager, channel)
-		})
-
-	for {
-		msg, err := pubsub.ReceiveMessage(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("[v2] Error receiving action hint: %v", err)
-			continue
-		}
-
-		hint, err := decodeActionsHint(msg.Payload)
-		if err != nil {
-			log.Printf("[v2] Invalid action hint: %v", err)
-			continue
-		}
-		if !hasActionHintSubscribers(manager, hint) {
-			continue
-		}
-		if !pool.Enqueue(ctx, hint.TraceKey.String(), hint.jobKey(), hint.priority(), hint) {
-			return
-		}
-	}
+	SubscribeToTraceUpdates(ctx, rdb, manager, "", channel, "")
 }
 
 func hasActionHintSubscribers(manager *ClientManager, hint actionsHint) bool {
+	if hint.TraceFinality == indexModels.FinalityStateFinalized && manager.invalidations.interested(hint.TraceKey) {
+		return true
+	}
 	// Go applies a small transaction-level finality exception after loading the
 	// trace. Use the most permissive finality here so routing cannot skip a
 	// subscriber which that calculation would accept.
 	routingFinality := indexModels.FinalityStateFinalized
-	if len(manager.subscribersForTrace(hint.TraceKey, routingFinality)) != 0 {
-		return true
-	}
-	if !hint.ActionsUpdated {
-		return false
-	}
-	return len(manager.subscribersForActionRoutes(hint.ActionTypesAndAccounts, routingFinality)) != 0
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	return manager.hasEligibleClientLocked(manager.traceSubscribers[hint.TraceKey], routingFinality) ||
+		hint.ActionsUpdated && manager.hasActionRouteLocked(hint.ActionTypesAndAccounts, routingFinality)
 }
 
 func ProcessActionHint(ctx context.Context, rdb *redis.Client, hint actionsHint, manager *ClientManager, channel string) {
 	// The subscription may have disappeared while this job was waiting.
 	if !hasActionHintSubscribers(manager, hint) {
 		return
+	}
+	if hint.TraceFinality != indexModels.FinalityStateFinalized {
+		manager.invalidations.begin(hint.TraceKey)
+		defer manager.invalidations.end(hint.TraceKey)
 	}
 
 	startedAt := observability.NowUnixNano()
@@ -97,12 +70,14 @@ func ProcessActionHint(ctx context.Context, rdb *redis.Client, hint actionsHint,
 		return
 	}
 	actions, addresses := buildActionNotification(traceContext, hint, stage)
+	var actionTargets clientSet
 	if hint.ActionsUpdated && len(actions.Actions) > 0 {
-		targets := manager.subscribersForAddresses(EventActions, addresses, actions.Finality)
-		book, metadata := manager.enrichmentNeeds(targets)
+		actionTargets = manager.subscribersForAddresses(EventActions, addresses, actions.Finality)
+		book, metadata := manager.enrichmentNeeds(actionTargets)
 		enrichTraceNotification(ctx, actions, addresses, book, metadata)
-		manager.sendNotification(actions, targets)
 	}
+	// A failed classification can still be the last update of a trace.
+	manager.sendNotification(actions, actionTargets)
 	targets := manager.subscribersForTrace(hint.TraceKey, actions.Finality)
 	if len(targets) > 0 {
 		notification, addresses, err := buildTraceNotification(traceContext, actions)
@@ -126,7 +101,8 @@ func buildActionNotification(traceContext *crud.EmulatedTracesContext, hint acti
 	stage.Span.AddAttr("ton.actions.updated", hint.ActionsUpdated)
 	stage.Span.AddAttr("ton.trace.finality", finality.String())
 	return &ActionsNotification{version: deliveryVersion{seq: hint.UpdateSeq}, traceIncomplete: stage.traceIncomplete,
-		Type: EventActions, Finality: finality, TraceExternalHashNorm: hint.TraceKey, Actions: actions, ActionAddresses: addresses,
+		traceFinalized: hint.TraceFinality == indexModels.FinalityStateFinalized && !stage.traceIncomplete,
+		Type:           EventActions, Finality: finality, TraceExternalHashNorm: hint.TraceKey, Actions: actions, ActionAddresses: addresses,
 	}, flattenActionAddresses(addresses)
 }
 

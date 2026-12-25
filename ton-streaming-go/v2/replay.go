@@ -37,20 +37,25 @@ type replaySession struct {
 	cancel    context.CancelFunc
 	active    bool
 	again     bool
-	pending   []Notification // all mutable fields below are guarded by client.mu
+	afterAck  <-chan struct{} // a repeated WS request can reuse a running worker
+	pending   []Notification  // all mutable fields below are guarded by client.mu
 	snapshots map[notificationKey]deliveryVersion
+	watched   TraceSet
 }
 
 // Repeated requests share one worker. The next pass reads the then-current
 // subscription; there is no saved subscription or per-request task queue.
 func (manager *ClientManager) requestReplayLocked(c *Client) *replaySession {
-	if c.replay != nil && c.replay.active {
-		c.replay.again = true
-		return nil
+	if c.replay != nil {
+		if c.replay.active {
+			c.replay.again = true
+			return nil
+		}
+		c.replay.releaseWatches(false)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	s := &replaySession{manager: manager, client: c, ctx: ctx, cancel: cancel, active: true,
-		snapshots: make(map[notificationKey]deliveryVersion)}
+		snapshots: make(map[notificationKey]deliveryVersion), watched: make(TraceSet)}
 	c.replay = s
 	return s
 }
@@ -88,6 +93,9 @@ func (s *replaySession) accept(n Notification, snapshot bool) bool {
 	key, version := notificationIdentity(n)
 	previous, known := s.snapshots[key]
 	if snapshot && !known {
+		if key.kind == EventTransactions || key.kind == EventActions || key.kind == EventTrace {
+			s.watch(indexModels.HashType(key.entity))
+		}
 		s.snapshots[key] = previous
 		if key.kind == EventAccountStateChange || key.kind == EventJettonsChange {
 			other := key
@@ -119,8 +127,18 @@ func (s *replaySession) accept(n Notification, snapshot bool) bool {
 }
 
 func (s *replaySession) buffer(n Notification) error {
+	// A buffered final snapshot already carries the completion. Reserve a
+	// separate slot only when the client's current routes missed that event.
+	if done, ok := n.(traceCompleted); ok && len(s.pending) > 0 {
+		if completedTrace(s.pending[len(s.pending)-1]) == done.key {
+			return nil
+		}
+	}
 	if len(s.pending) >= maxReplayBufferEvents {
 		return fmt.Errorf("%w: live buffer overflow during replay", errSlowConsumer)
+	}
+	if key := provisionalTrace(n); key != "" {
+		s.watch(key)
 	}
 	s.pending = append(s.pending, n)
 	return nil
@@ -138,6 +156,9 @@ func (s *replaySession) send(n Notification, snapshot bool) error {
 	}
 	var data []byte
 	var err error
+	if key := completedTrace(n); key != "" {
+		c.setTracePending(key, false)
+	}
 	if s.accept(n, snapshot) {
 		if event := n.AdjustForClient(c); event != nil {
 			data, err = json.Marshal(event)
@@ -167,7 +188,17 @@ func (s *replaySession) run(existing bool) {
 		if existing {
 			s.client.mu.Lock()
 			s.again = false
+			afterAck := s.afterAck
+			s.afterAck = nil
 			s.client.mu.Unlock()
+			if afterAck != nil {
+				select {
+				case <-afterAck:
+				case <-s.ctx.Done():
+					err = s.ctx.Err()
+					continue
+				}
+			}
 			if err = s.load(); err != nil {
 				break
 			}
@@ -202,6 +233,7 @@ func (s *replaySession) run(existing bool) {
 				continue
 			}
 			s.active = false
+			s.releaseWatches(true)
 			if len(s.snapshots) == 0 {
 				s.client.replay = nil
 			}

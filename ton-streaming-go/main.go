@@ -83,10 +83,8 @@ func main() {
 	v2Manager := streamingv2.NewClientManager(rdb)
 	go v2Manager.Run()
 
-	go streamingv2.SubscribeToTransactionHints(ctx, rdb, v2Manager, *transactionHintsChannel)
-	go streamingv2.SubscribeToActionHints(ctx, rdb, v2Manager, *actionHintsChannel)
+	go streamingv2.SubscribeToTraceUpdates(ctx, rdb, v2Manager, *transactionHintsChannel, *actionHintsChannel, "invalidated_traces")
 	go streamingv2.SubscribeToAccountStateHints(ctx, rdb, v2Manager, *accountStateHintsChannel)
-	go streamingv2.SubscribeToInvalidatedTraces(ctx, rdb, v2Manager, "invalidated_traces")
 
 	app := fiber.New(fiber.Config{
 		AppName:     "TON Streaming API",

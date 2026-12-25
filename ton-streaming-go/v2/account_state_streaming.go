@@ -48,9 +48,10 @@ func SubscribeToAccountStateHints(ctx context.Context, rdb *redis.Client, manage
 }
 
 func hasAccountStateSubscribers(manager *ClientManager, hint accountStateHint) bool {
-	stateTargets := manager.subscribersForAddresses(EventAccountStateChange, []indexModels.AccountAddress{hint.Account}, hint.Finality)
-	jettonTargets := manager.subscribersForEvent(EventJettonsChange, hint.Finality)
-	return len(stateTargets) > 0 || len(jettonTargets) > 0
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	return manager.hasEligibleClientLocked(manager.addressSubscribers[EventAccountStateChange][hint.Account], hint.Finality) ||
+		manager.hasEligibleClientLocked(manager.eventSubscribers[EventJettonsChange], hint.Finality)
 }
 
 func ProcessAccountStateHint(ctx context.Context, rdb *redis.Client, hint accountStateHint, manager *ClientManager) {
@@ -71,7 +72,7 @@ func ProcessAccountStateHint(ctx context.Context, rdb *redis.Client, hint accoun
 		return
 	}
 
-	withJettons := len(manager.subscribersForEvent(EventJettonsChange, hint.Finality)) > 0
+	withJettons := manager.hasEventSubscribers(EventJettonsChange, hint.Finality)
 	state, jetton, err := buildAccountNotifications(rawState, hint, withJettons)
 	if err != nil {
 		log.Printf("[v2] Error unmarshalling account state for %s: %v", hint.Account, err)

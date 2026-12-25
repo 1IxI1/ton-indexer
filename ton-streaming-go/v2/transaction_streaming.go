@@ -15,48 +15,31 @@ import (
 )
 
 func SubscribeToTransactionHints(ctx context.Context, rdb *redis.Client, manager *ClientManager, channel string) {
-	pubsub := rdb.Subscribe(ctx, channel)
-	defer pubsub.Close()
-
-	log.Printf("[v2] Subscribed to Redis channel (transaction hints): %s", channel)
-
-	pool := newKeyedWorkerPool(ctx, "transactions", streamingWorkerCount, streamingQueueSizePerWorker,
-		func(ctx context.Context, hint transactionHint) {
-			ProcessTransactionHint(ctx, rdb, hint, manager, channel)
-		})
-
-	for {
-		msg, err := pubsub.ReceiveMessage(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("[v2] Error receiving transaction hint: %v", err)
-			continue
-		}
-
-		hint, err := decodeTransactionHint(msg.Payload)
-		if err != nil {
-			log.Printf("[v2] Invalid transaction hint: %v", err)
-			continue
-		}
-		if !hasTransactionSubscribers(manager, hint) {
-			continue
-		}
-		if !pool.Enqueue(ctx, hint.TraceKey.String(), hint.jobKey(), hint.priority(), hint) {
-			return
-		}
-	}
+	SubscribeToTraceUpdates(ctx, rdb, manager, channel, "", "")
 }
 
 func hasTransactionSubscribers(manager *ClientManager, hint transactionHint) bool {
-	return len(manager.subscribersForAddresses(EventTransactions, hint.Accounts, hint.TraceFinality)) > 0
+	if hint.TraceFinality == indexModels.FinalityStateFinalized && manager.invalidations.interested(hint.TraceKey) {
+		return true
+	}
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	for _, account := range hint.Accounts {
+		if manager.hasEligibleClientLocked(manager.addressSubscribers[EventTransactions][account], hint.TraceFinality) {
+			return true
+		}
+	}
+	return false
 }
 
 func ProcessTransactionHint(ctx context.Context, rdb *redis.Client, hint transactionHint, manager *ClientManager, channel string) {
 	// Subscriptions may have changed while the hint waited in the queue.
 	if !hasTransactionSubscribers(manager, hint) {
 		return
+	}
+	if hint.TraceFinality != indexModels.FinalityStateFinalized {
+		manager.invalidations.begin(hint.TraceKey)
+		defer manager.invalidations.end(hint.TraceKey)
 	}
 
 	startTimeUnix := observability.NowUnixNano()

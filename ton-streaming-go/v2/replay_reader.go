@@ -51,6 +51,13 @@ func (s *replaySession) load() error {
 	}
 	slices.Sort(keys)
 	for _, key := range keys {
+		s.client.mu.Lock()
+		if !s.client.Connected {
+			s.client.mu.Unlock()
+			return s.ctx.Err()
+		}
+		s.watch(indexModels.HashType(key))
+		s.client.mu.Unlock()
 		started := time.Now().UnixNano()
 		raw, err := rdb.HGetAll(s.ctx, key).Result()
 		if err != nil {

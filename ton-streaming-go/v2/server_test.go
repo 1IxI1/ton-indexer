@@ -186,6 +186,5 @@ func addTestClient(manager *ClientManager, client *Client) {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 
-	manager.clients[client.ID] = client
-	manager.addSubscriptionToIndexesLocked(client.ID, &client.Subscription)
+	manager.addClientLocked(client)
 }

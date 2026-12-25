@@ -469,6 +469,7 @@ func TestReplayInvalidationAllowsSequenceRestart(t *testing.T) {
 	for _, duringReplay := range []bool{true, false} {
 		t.Run(fmt.Sprintf("during_replay=%v", duringReplay), func(t *testing.T) {
 			manager := NewClientManager()
+			manager.broadcast = make(chan notificationDelivery, 3)
 			c, s := replayClient(manager, Subscription{SubscribedAddresses: AddressSet{replayAddress(1): {}}, EventTypes: makeEventSet([]EventType{EventTransactions})})
 			defer s.cancel()
 			if err := s.send(replayTransaction(7), true); err != nil {
@@ -483,18 +484,10 @@ func TestReplayInvalidationAllowsSequenceRestart(t *testing.T) {
 			// Invalidation precedes the recreated trace in live delivery order.
 			recreated := replayTransaction(1)
 			recreated.Transactions[0].Hash = replayHash(4)
-			for _, n := range []Notification{
-				&TraceInvalidatedNotification{Type: EventTraceInvalidated, TraceExternalHashNorm: replayHash(9)},
-				recreated,
-				recreated, // The reset must still deduplicate subsequent live events.
-			} {
-				c.mu.Lock()
-				err := c.acceptNotificationLocked(n)
-				c.mu.Unlock()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
+			manager.sendNotification(&TraceInvalidatedNotification{Type: EventTraceInvalidated, TraceExternalHashNorm: replayHash(9)}, nil)
+			manager.sendNotification(recreated, clientSet{c.ID: {}})
+			manager.sendNotification(recreated, clientSet{c.ID: {}}) // Deduplicate even after a reset.
+			drainDeliveries(manager)
 			var events []map[string]any
 			if duringReplay {
 				events = runReplay(t, s, false)
@@ -543,7 +536,7 @@ func TestMessageBodyHashValidation(t *testing.T) {
 		{[]models.AccountAddress{replayAddress(1)}, []EventType{EventActions}, hash, false},
 		{[]models.AccountAddress{replayAddress(1)}, []EventType{EventTransactions}, "no", false},
 	} {
-		_, err := validateMessageBodyHash(&tc.hash, tc.addresses, tc.types)
+		_, err := validateMessageBodyHash(&tc.hash, len(tc.addresses), tc.types)
 		if (err == nil) != tc.valid {
 			t.Fatalf("unexpected validation: %v", err)
 		}
