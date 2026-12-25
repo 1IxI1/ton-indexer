@@ -2,7 +2,62 @@
 #include <td/actor/MultiPromise.h>
 #include "Statistics.h"
 #include "AccountStateHistory.h"
+#include "DataParser.h"
+#include "safe-parse.h"
 #include "smc-interfaces/AccountLookupContext.h"
+#include "tokens-tlb.h"
+#include "vm/db/DynamicBagOfCellsDb.h"
+
+namespace {
+
+schema::JettonWalletDataV2 wallet_interface(const JettonWalletDetectorR::Result& wallet,
+                                            td::Bits256 code_hash, td::Bits256 data_hash,
+                                            uint64_t lt, uint32_t now) {
+  schema::JettonWalletDataV2 data;
+  data.address = wallet.address;
+  data.balance = wallet.balance;
+  data.owner = wallet.owner;
+  data.jetton = wallet.jetton;
+  data.mintless_is_claimed = wallet.mintless_is_claimed;
+  data.last_transaction_lt = lt;
+  data.last_transaction_now = now;
+  data.code_hash = code_hash;
+  data.data_hash = data_hash;
+  return data;
+}
+
+using ActiveStates = std::unordered_map<td::Bits256, const schema::AccountState*>;
+
+td::Result<schema::AccountState> event_state(const ParsedBlock& block, const ActiveStates& states,
+                                            const schema::Transaction& tx) {
+  if (tx.orig_status == schema::AccountStatus::active) {
+    auto it = states.find(tx.account_state_hash_before);
+    if (it != states.end() && it->second->account == tx.account && it->second->last_trans_lt < tx.lt) {
+      return *it->second;
+    }
+    if (block.cell_db_reader_) {
+      auto cell = block.cell_db_reader_->load_cell(tx.account_state_hash_before.as_slice());
+      if (cell.is_ok()) {
+        TRY_RESULT(state, ParseQuery::parse_account(cell.move_as_ok(), tx.now, tx.prev_trans_hash, tx.prev_trans_lt));
+        if (state.hash != tx.account_state_hash_before || state.account != tx.account ||
+            state.account_status != "active") {
+          return td::Status::Error("Jetton event pre-state mismatch");
+        }
+        return state;
+      }
+    }
+  }
+  // Intermediate pre-states within one shard block need not exist in CellDB.
+  // Only accept the exact active output of this transaction as a fallback.
+  auto it = states.find(tx.account_state_hash_after);
+  if (tx.end_status == schema::AccountStatus::active && it != states.end() &&
+      it->second->account == tx.account && it->second->last_trans_lt == tx.lt) {
+    return *it->second;
+  }
+  return td::Status::Error("Jetton event state unavailable");
+}
+
+}  // namespace
 
 // class methods
 void BlockInterfaceProcessor::start_up() {
@@ -36,6 +91,7 @@ void BlockInterfaceProcessor::start_up() {
   auto ig = mp.init_guard();
   ig.add_promise(std::move(P));
 
+  std::unordered_set<block::StdAddress> closed;
   for (const auto &[_, state] : account_states_to_detect) {
     const auto& account_state = *state;
     if (dex_snapshots_enabled() && (!account_state.code_hash || account_state.code.is_null() ||
@@ -51,6 +107,10 @@ void BlockInterfaceProcessor::start_up() {
     interfaces_[account_state.account] = {};
     if (!account_state.code_hash || !account_state.data_hash ||
         account_state.code.is_null() || account_state.data.is_null()) {
+      if (!trace_ids_ && (account_state.account_status == "nonexist" || account_state.account_status == "uninit" ||
+                          account_state.account_status == "frozen")) {
+        closed.insert(account_state.account);
+      }
       continue;
     }
     auto code_hash = account_state.code_hash.value();
@@ -74,6 +134,43 @@ void BlockInterfaceProcessor::start_up() {
                                             account_state.code_hash.value(), account_state.data_hash.value(), account_state.last_trans_lt,
                                             account_state.timestamp, *token_detection, std::move(promise));
             }), token_detection, DetectionOptions{true, lookup}).release();
+  }
+
+  if (closed.empty()) return;
+  ActiveStates active;
+  for (const auto& state : block_->account_states_) {
+    if (state.account_status == "active" && closed.contains(state.account)) active.emplace(state.hash, &state);
+  }
+  for (const auto& shard : block_->blocks_) {
+    for (const auto& tx : shard.transactions) {
+      if (!tx.in_msg || tx.in_msg->body.is_null() || !closed.contains(tx.account)) continue;
+      const auto tag = tokens::gen::t_InternalMsgBody.check_tag(vm::load_cell_slice(tx.in_msg->body));
+      if (tag != tokens::gen::InternalMsgBody::transfer_jetton && tag != tokens::gen::InternalMsgBody::burn) continue;
+
+      auto state = safe_parse::guard("Jetton event state", [&] { return event_state(*block_, active, tx); });
+      if (state.is_error()) {
+        LOG(DEBUG) << "Cannot verify wallet for " << tx.hash.to_hex() << ": " << state.move_as_error();
+        continue;
+      }
+      const auto& account = state.ok();
+      if (account.code.is_null() || account.data.is_null() || !account.code_hash || !account.data_hash) continue;
+      auto done = td::PromiseCreator::lambda(
+          [this, self = actor_id(this), hash = tx.hash, code_hash = *account.code_hash, data_hash = *account.data_hash,
+           lt = account.last_trans_lt, now = account.timestamp, promise = ig.get_promise()]
+          (td::Result<JettonWalletDetectorR::Result> result) mutable {
+            if (result.is_error()) {
+              promise.set_value(td::Unit());
+              return;
+            }
+            td::actor::send_lambda(self, [this, hash, data = wallet_interface(result.ok(), code_hash, data_hash, lt, now),
+                                          promise = std::move(promise)]() mutable {
+              event_wallets_.emplace(hash, std::move(data));
+              promise.set_value(td::Unit());
+            });
+          });
+      td::actor::create_actor<JettonWalletDetectorR>("EventWallet", tx.account, account.code, account.data,
+          shard_states, block_->mc_block_.config_, std::move(done), lookup).release();
+    }
   }
 }
 void BlockInterfaceProcessor::process_address_interfaces(
@@ -111,17 +208,7 @@ void BlockInterfaceProcessor::process_address_interfaces(
             interfaces_[address].push_back(jetton_master_data);
           } else if constexpr (std::is_same_v<T,
                                               JettonWalletDetectorR::Result>) {
-            schema::JettonWalletDataV2 jetton_wallet_data;
-            jetton_wallet_data.balance = arg.balance;
-            jetton_wallet_data.address = address;
-            jetton_wallet_data.owner = arg.owner;
-            jetton_wallet_data.jetton = arg.jetton;
-            jetton_wallet_data.mintless_is_claimed = arg.mintless_is_claimed;
-            jetton_wallet_data.last_transaction_lt = last_trans_lt;
-            jetton_wallet_data.last_transaction_now = last_trans_now;
-            jetton_wallet_data.code_hash = code_hash;
-            jetton_wallet_data.data_hash = data_hash;
-            interfaces_[address].push_back(jetton_wallet_data);
+            interfaces_[address].push_back(wallet_interface(arg, code_hash, data_hash, last_trans_lt, last_trans_now));
           } else if constexpr (std::is_same_v<T,
                                               NftCollectionDetectorR::Result>) {
             schema::NFTCollectionDataV2 nft_collection_data;
@@ -357,6 +444,7 @@ void BlockInterfaceProcessor::finish(td::Result<td::Unit> status) {
     promise_.set_error(status.move_as_error_prefix("Failed to detect interfaces: "));
   } else {
     block_->account_interfaces_ = std::move(interfaces_);
+    block_->event_wallets_ = std::move(event_wallets_);
     block_->token_detection_ = std::move(token_detection_);
     block_->contract_methods_ = std::move(contract_methods_);
     block_->dex_pool_snapshots_ = std::move(dex_pool_snapshots_);

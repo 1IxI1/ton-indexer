@@ -1,4 +1,5 @@
 #include "execute-smc.h"
+#include "Statistics.h"
 #include "safe-parse.h"
 
 
@@ -19,6 +20,7 @@ td::Result<std::vector<vm::StackEntry>> execute_smc_method(const block::StdAddre
     args.set_address(address);
     args.set_stack(std::move(input));
     args.set_method_id(method_id);
+    g_statistics.record_count(DETECTOR_GETTER_RUN);
     auto res = smc.run_get_method(args);
     if (!res.success) {
       return td::Status::Error(res.code == 11 && !res.missing_library ? SMC_METHOD_NOT_FOUND : 10000,

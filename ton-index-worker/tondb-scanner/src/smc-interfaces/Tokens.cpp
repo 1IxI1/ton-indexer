@@ -13,7 +13,6 @@
 #include "parse_token_data.h"
 #include "safe-parse.h"
 #include "parse_contract_methods.h"
-#include <algorithm>
 #include "smc-interfaces/execute-smc.h"
 #include "tokens-tlb.h"
 #include "common/checksum.h"
@@ -35,10 +34,10 @@ td::Status classify_token_getter_error(td::Status error, const td::Ref<vm::Cell>
                                       const block::ConfigInfo* config,
                                       unsigned long long method, int non_match) {
   if (error.code() == SMC_METHOD_NOT_FOUND) {
-    auto methods = parse_contract_methods(code, config);
+    auto methods = get_contract_method_info(code, config);
     // An exported getter can itself throw 11. Failed method inspection also
-    // cannot prove absence (including unresolved code libraries).
-    if (methods.is_ok() && std::find(methods.ok().begin(), methods.ok().end(), method) == methods.ok().end()) {
+    // cannot prove absence, nor can a custom missing-key path.
+    if (methods.is_ok() && methods.ok()->exhaustive && !methods.ok()->has(method)) {
       return td::Status::Error(non_match, "Token data getter is not exported");
     }
   }
@@ -69,12 +68,9 @@ td::Status verify_jetton_wallet_with_master(td::Ref<vm::Cell> master_code, td::R
   return td::Status::OK();
 }
 
-}  // namespace
-
-td::Result<JettonWalletDetectorR::Result> JettonWalletDetectorR::detect(
+td::Result<JettonWalletDetectorR::Result> read_jetton_wallet(
     const block::StdAddress& address, const td::Ref<vm::Cell>& code_cell, const td::Ref<vm::Cell>& data_cell,
-    const AllShardStates& shard_states, const std::shared_ptr<block::ConfigInfo>& config,
-    AccountLookupContext* lookup) {
+    const std::shared_ptr<block::ConfigInfo>& config) {
   if (code_cell.is_null() || data_cell.is_null()) {
     return td::Status::Error("Code or data null");
   }
@@ -83,10 +79,10 @@ td::Result<JettonWalletDetectorR::Result> JettonWalletDetectorR::detect(
     {vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_cell});
   if (stack_r.is_error()) {
     return classify_token_getter_error(stack_r.move_as_error(), code_cell, config.get(),
-                                       DATA_METHOD_ID, NOT_JETTON_WALLET);
+                                       JettonWalletDetectorR::DATA_METHOD_ID, JettonWalletDetectorR::NOT_JETTON_WALLET);
   }
   auto stack = stack_r.move_as_ok();
-  Result data;
+  JettonWalletDetectorR::Result data;
   data.address = address;
   data.balance = stack[0].as_int();
   if (data.balance.is_null() || !data.balance->is_valid() || data.balance->sgn() < 0) {
@@ -94,15 +90,40 @@ td::Result<JettonWalletDetectorR::Result> JettonWalletDetectorR::detect(
   }
   TRY_RESULT_ASSIGN(data.owner, convert::to_std_address(stack[1].as_slice()));
   TRY_RESULT_ASSIGN(data.jetton, convert::to_std_address(stack[2].as_slice()));
+  return data;
+}
 
-  TRY_RESULT(master, lookup_account(shard_states, data.jetton, lookup));
+td::Result<JettonWalletDetectorR::Result> verify_wallet(JettonWalletDetectorR::Result data,
+    td::Result<schema::AccountState> parent, const std::shared_ptr<block::ConfigInfo>& config) {
+  TRY_RESULT(master, std::move(parent));
   TRY_STATUS(verify_jetton_wallet_with_master(master.code, master.data, config, data));
   return data;
 }
 
+}  // namespace
+
+td::Result<JettonWalletDetectorR::Result> JettonWalletDetectorR::detect(
+    const block::StdAddress& address, const td::Ref<vm::Cell>& code_cell, const td::Ref<vm::Cell>& data_cell,
+    const AllShardStates& shard_states, const std::shared_ptr<block::ConfigInfo>& config,
+    AccountLookupContext* lookup) {
+  TRY_RESULT(data, read_jetton_wallet(address, code_cell, data_cell, config));
+  auto parent = lookup_account(shard_states, data.jetton, lookup);
+  return verify_wallet(std::move(data), std::move(parent), config);
+}
+
 void JettonWalletDetectorR::start_up() {
-  promise_.set_result(detect(address_, code_cell_, data_cell_, shard_states_, config_, lookup_.get()));
-  stop();
+  auto wallet = read_jetton_wallet(address_, code_cell_, data_cell_, config_);
+  if (wallet.is_error()) {
+    promise_.set_error(wallet.move_as_error());
+    stop();
+    return;
+  }
+  const auto master = wallet.ok().jetton;
+  lookup_account_async(shard_states_, master, lookup_.get(), actor_id(this),
+      [this, data = wallet.move_as_ok()](td::Result<schema::AccountState> parent) mutable {
+        promise_.set_result(verify_wallet(std::move(data), std::move(parent), config_));
+        stop();
+      });
 }
 
 
@@ -150,12 +171,11 @@ void JettonMasterDetectorR::start_up() {
   }
   
   auto jetton_content = parse_token_data(stack[3].as_cell());
-  if (jetton_content.is_error()) {
-    promise_.set_error(jetton_content.move_as_error_prefix("get_jetton_data jetton_content parsing failed: "));
-    stop();
-    return;
+  if (jetton_content.is_ok()) {
+    data.jetton_content = jetton_content.move_as_ok();
+  } else {
+    LOG(DEBUG) << "Jetton metadata unavailable for " << address_ << ": " << jetton_content.move_as_error();
   }
-  data.jetton_content = jetton_content.move_as_ok();
   data.jetton_wallet_code_hash = stack[4].as_cell()->get_hash();
 
   promise_.set_value(std::move(data));
@@ -172,10 +192,16 @@ NftItemDetectorR::NftItemDetectorR(block::StdAddress address,
    lookup_(std::move(lookup)), address_(std::move(address)), code_cell_(std::move(code_cell)), data_cell_(std::move(data_cell)),
   shard_states_(std::move(shard_states)), config_(std::move(config)), promise_(std::move(promise)) {}
 
-td::Result<NftItemDetectorR::Result> NftItemDetectorR::detect(
+namespace {
+
+struct NftDetails {
+  NftItemDetectorR::Result item;
+  td::Ref<vm::Cell> content;
+};
+
+td::Result<NftDetails> read_nft(
     const block::StdAddress& address, const td::Ref<vm::Cell>& code_cell,
-    const td::Ref<vm::Cell>& data_cell, const AllShardStates& shard_states,
-    const std::shared_ptr<block::ConfigInfo>& config, AccountLookupContext* lookup) {
+    const td::Ref<vm::Cell>& data_cell, const std::shared_ptr<block::ConfigInfo>& config) {
   if (code_cell.is_null() || data_cell.is_null()) {
     return td::Status::Error("Code or data null");
   }
@@ -186,13 +212,14 @@ td::Result<NftItemDetectorR::Result> NftItemDetectorR::detect(
       {vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice});
   if (stack_r.is_error()) {
     return classify_token_getter_error(stack_r.move_as_error(), code_cell, config.get(),
-                                       DATA_METHOD_ID, NOT_NFT_ITEM);
+                                       NftItemDetectorR::DATA_METHOD_ID, NftItemDetectorR::NOT_NFT_ITEM);
   }
   auto stack = stack_r.move_as_ok();
   if (!stack[0].as_int()->is_valid() || !stack[1].as_int()->is_valid() || stack[1].as_int()->sgn() < 0) {
     return td::Status::Error("Invalid NFT init/index");
   }
-  Result data{};
+  NftDetails details{};
+  auto& data = details.item;
   data.address = address;
   data.init = stack[0].as_int()->sgn() != 0;
   data.index = stack[1].as_int();
@@ -217,19 +244,23 @@ td::Result<NftItemDetectorR::Result> NftItemDetectorR::detect(
       TRY_RESULT(owner, convert::to_std_address(owner_addr_cs));
       data.owner_address = owner;
     }
+    if (stack.size() >= 5 && stack[4].type() == vm::StackEntry::Type::t_cell) {
+      details.content = stack[4].as_cell();
+    }
   }
+  return details;
+}
 
-  td::Ref<vm::Cell> collection_code, collection_data;
+td::Result<NftItemDetectorR::Result> verify_nft(NftDetails details, const schema::AccountState* collection,
+                                               const std::shared_ptr<block::ConfigInfo>& config) {
+  auto& data = details.item;
   if (data.collection_address) {
-    TRY_RESULT(collection, lookup_account(shard_states, *data.collection_address, lookup));
-    collection_code = collection.code;
-    collection_data = collection.data;
-    TRY_RESULT(address_stack, execute_smc_method<1>(*data.collection_address, collection_code,
-        collection_data, config, "get_nft_address_by_index", {vm::StackEntry(data.index)},
+    TRY_RESULT(address_stack, execute_smc_method<1>(*data.collection_address, collection->code,
+        collection->data, config, "get_nft_address_by_index", {vm::StackEntry(data.index)},
         {vm::StackEntry::Type::t_slice}));
     TRY_RESULT(nft_address, convert::to_std_address(address_stack[0].as_slice()));
-    if (!(nft_address == address)) {
-      return td::Status::Error(NOT_NFT_ITEM, "NFT Item doesn't belong to the referred collection");
+    if (!(nft_address == data.address)) {
+      return td::Status::Error(NftItemDetectorR::NOT_NFT_ITEM, "NFT Item doesn't belong to the referred collection");
     }
   }
 
@@ -237,13 +268,13 @@ td::Result<NftItemDetectorR::Result> NftItemDetectorR::detect(
     return data;
   }
   auto content = safe_parse::guard("NFT metadata", [&]() -> td::Result<std::map<std::string, std::string>> {
-    if (stack.size() < 5 || stack[4].type() != vm::StackEntry::Type::t_cell) {
+    if (details.content.is_null()) {
       return td::Status::Error("Invalid NFT content result");
     }
-    auto content_cell = stack[4].as_cell();
+    auto content_cell = details.content;
     if (data.collection_address) {
-      TRY_RESULT(content_stack, execute_smc_method<1>(*data.collection_address, collection_code,
-          collection_data, config, "get_nft_content",
+      TRY_RESULT(content_stack, execute_smc_method<1>(*data.collection_address, collection->code,
+          collection->data, config, "get_nft_content",
           {vm::StackEntry(data.index), vm::StackEntry(content_cell)}, {vm::StackEntry::Type::t_cell}));
       content_cell = content_stack[0].as_cell();
     }
@@ -252,13 +283,42 @@ td::Result<NftItemDetectorR::Result> NftItemDetectorR::detect(
   if (content.is_ok()) {
     data.content = content.move_as_ok();
   } else {
-    LOG(DEBUG) << "NFT metadata unavailable for " << address << ": " << content.move_as_error();
+    LOG(DEBUG) << "NFT metadata unavailable for " << data.address << ": " << content.move_as_error();
   }
-  return data;
+  return std::move(data);
+}
+
+}  // namespace
+
+td::Result<NftItemDetectorR::Result> NftItemDetectorR::detect(
+    const block::StdAddress& address, const td::Ref<vm::Cell>& code_cell,
+    const td::Ref<vm::Cell>& data_cell, const AllShardStates& shard_states,
+    const std::shared_ptr<block::ConfigInfo>& config, AccountLookupContext* lookup) {
+  TRY_RESULT(details, read_nft(address, code_cell, data_cell, config));
+  if (!details.item.collection_address) return verify_nft(std::move(details), nullptr, config);
+  TRY_RESULT(collection, lookup_account(shard_states, *details.item.collection_address, lookup));
+  return verify_nft(std::move(details), &collection, config);
 }
 
 void NftItemDetectorR::start_up() {
-  auto result = detect(address_, code_cell_, data_cell_, shard_states_, config_, lookup_.get());
+  auto details = read_nft(address_, code_cell_, data_cell_, config_);
+  if (details.is_error()) {
+    finish(details.move_as_error());
+    return;
+  }
+  const auto collection = details.ok().item.collection_address;
+  if (!collection) {
+    finish(verify_nft(details.move_as_ok(), nullptr, config_));
+    return;
+  }
+  lookup_account_async(shard_states_, *collection, lookup_.get(), actor_id(this),
+      [this, data = details.move_as_ok()](td::Result<schema::AccountState> parent) mutable {
+        if (parent.is_error()) finish(parent.move_as_error());
+        else finish(verify_nft(std::move(data), &parent.ok(), config_));
+      });
+}
+
+void NftItemDetectorR::finish(td::Result<Result> result) {
   if (result.is_error()) {
     promise_.set_error(result.move_as_error());
     stop();
@@ -537,12 +597,11 @@ void NftCollectionDetectorR::start_up() {
     data.owner_address = owner_address.move_as_ok();
   }
   auto collection_content = parse_token_data(stack[1].as_cell());
-  if (collection_content.is_error()) {
-    promise_.set_error(collection_content.move_as_error_prefix("get_collection_data collection_content parsing failed: "));
-    stop();
-    return;
+  if (collection_content.is_ok()) {
+    data.collection_content = collection_content.move_as_ok();
+  } else {
+    LOG(DEBUG) << "Collection metadata unavailable for " << address_ << ": " << collection_content.move_as_error();
   }
-  data.collection_content = collection_content.move_as_ok();
   promise_.set_value(std::move(data));
   stop();
 }
@@ -716,18 +775,28 @@ td::Status read_dedust_v2(const block::StdAddress &address, const td::Ref<vm::Ce
 
 }  // namespace
 
-td::Result<DedustPoolDetector::Result> DedustPoolDetector::detect(
+td::Result<bool> DedustPoolDetector::needs_factory(
     const block::StdAddress &address, const td::Ref<vm::Cell> &code_cell, const td::Ref<vm::Cell> &data_cell,
-    const AllShardStates &shard_states, const std::shared_ptr<block::ConfigInfo> &config, AccountLookupContext* lookup) {
-  Result data;
+    const std::shared_ptr<block::ConfigInfo> &config, Result& data) {
   TRY_STATUS(read_pool(address, code_cell, data_cell, config, data));
   const td::Bits256 code_hash = code_cell->get_hash().bits();
   auto& cache = dex_pool_cache();
   auto known = cache.get(address);
-  if (!known || known->identity.code_hash != code_hash) {
-    TRY_STATUS(verify_identity(address, data_cell, shard_states, config, data, lookup));
-    cache.put(data, code_hash);
-  }
+  if (known && known->identity.code_hash == code_hash) return false;
+  if (data.version != 2) return true;
+  TRY_STATUS(verify_dedust_v2_pool(address, data_cell));
+  cache.put(data, code_hash);
+  return false;
+}
+
+td::Result<DedustPoolDetector::Result> DedustPoolDetector::detect(
+    const block::StdAddress &address, const td::Ref<vm::Cell> &code_cell, const td::Ref<vm::Cell> &data_cell,
+    const AllShardStates &shard_states, const std::shared_ptr<block::ConfigInfo> &config, AccountLookupContext* lookup) {
+  Result data;
+  TRY_RESULT(check, needs_factory(address, code_cell, data_cell, config, data));
+  if (!check) return data;
+  TRY_STATUS(verify_identity(address, data_cell, shard_states, config, data, lookup));
+  dex_pool_cache().put(data, td::Bits256(code_cell->get_hash().bits()));
   return data;
 }
 
@@ -846,6 +915,25 @@ td::Status DedustPoolDetector::verify_identity(const block::StdAddress &address,
 }
 
 void DedustPoolDetector::start_up() {
-  promise_.set_result(detect(address_, code_cell_, data_cell_, shard_states_, config_, lookup_.get()));
-  stop();
+  Result data;
+  auto check = needs_factory(address_, code_cell_, data_cell_, config_, data);
+  if (check.is_error() || !check.ok()) {
+    if (check.is_error()) promise_.set_error(check.move_as_error());
+    else promise_.set_value(std::move(data));
+    stop();
+    return;
+  }
+  lookup_account_async(shard_states_, dex_constants::dedust_v1_factory, lookup_.get(), actor_id(this),
+      [this, data = std::move(data)](td::Result<schema::AccountState> factory) mutable {
+        auto status = factory.is_error() ? factory.move_as_error() :
+            verify_dedust_with_factory(dex_constants::dedust_v1_factory, factory.ok().code, factory.ok().data,
+                                       config_, address_, data);
+        if (status.is_error()) {
+          promise_.set_error(std::move(status));
+        } else {
+          dex_pool_cache().put(data, td::Bits256(code_cell_->get_hash().bits()));
+          promise_.set_value(std::move(data));
+        }
+        stop();
+      });
 }

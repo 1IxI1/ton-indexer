@@ -1,6 +1,7 @@
 #include "NftSale.h"
 #include "convert-utils.h"
 #include "execute-smc.h"
+#include "parse_contract_methods.h"
 
 
 GetGemsNftFixPriceSale::GetGemsNftFixPriceSale(block::StdAddress address, 
@@ -15,17 +16,33 @@ GetGemsNftFixPriceSale::GetGemsNftFixPriceSale(block::StdAddress address,
 td::Result<GetGemsNftFixPriceSale::Result> GetGemsNftFixPriceSale::detect(
     const block::StdAddress& address, const td::Ref<vm::Cell>& code_cell,
     const td::Ref<vm::Cell>& data_cell, const std::shared_ptr<block::ConfigInfo>& config) {
-  if (code_cell.is_null() || data_cell.is_null()) {
+  return GetGemsSaleProbe(address, code_cell, data_cell, config, nullptr).fixed_price();
+}
+
+td::Status GetGemsSaleProbe::load_sale() {
+  if (code_.is_null() || data_.is_null()) {
     return td::Status::Error("Code or data null");
   }
+  if (methods_ && methods_->exhaustive && !methods_->has(72748)) {
+    return td::Status::Error("get_sale_data is not exported");
+  }
+  if (!sale_) {
+    // Both formats have the same 11-entry prefix. Additional fields are
+    // checked only for auctions; fixed-price contracts may add extensions.
+    using T = vm::StackEntry::Type;
+    sale_.emplace(execute_smc_method<11>(address_, code_, data_, config_, "get_sale_data", {},
+        {T::t_int, T::t_int, T::t_int, T::t_slice, T::t_slice, T::t_slice, T::t_int, T::t_slice,
+         T::t_int, T::t_slice, T::t_int}));
+  }
+  if (sale_->is_error()) return sale_->error().clone();
+  return td::Status::OK();
+}
 
-  TRY_RESULT(stack, execute_smc_method<11>(address, code_cell, data_cell, config, "get_sale_data", {},
-            {vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice,
-            vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice,
-            vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_int}));
-
-  Result data;
-  data.address = address;
+td::Result<GetGemsNftFixPriceSale::Result> GetGemsSaleProbe::fixed_price() {
+  TRY_STATUS(load_sale());
+  const auto& stack = sale_->ok();
+  GetGemsNftFixPriceSale::Result data;
+  data.address = address_;
   if (stack[0].as_int()->to_long() != 0x46495850) {
     return td::Status::Error("get_sale_data: invalid magic");
   }
@@ -87,126 +104,43 @@ GetGemsNftAuction::GetGemsNftAuction(block::StdAddress address,
 td::Result<GetGemsNftAuction::Result> GetGemsNftAuction::detect(
     const block::StdAddress& address, const td::Ref<vm::Cell>& code_cell,
     const td::Ref<vm::Cell>& data_cell, const std::shared_ptr<block::ConfigInfo>& config) {
-  if (code_cell.is_null() || data_cell.is_null()) {
+  auto methods = get_contract_method_info(code_cell, config.get());
+  return GetGemsSaleProbe(address, code_cell, data_cell, config,
+                          methods.is_ok() ? methods.ok().get() : nullptr).auction();
+}
+
+td::Result<GetGemsNftAuction::Result> GetGemsSaleProbe::auction() {
+  if (code_.is_null() || data_.is_null()) {
     return td::Status::Error("Code or data null");
   }
 
-  auto stack_v4_r = execute_smc_method<26>(address, code_cell, data_cell, config, "get_auction_data_v4", {},
-            {vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice,
-            vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice,
-            vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int,
-            vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int,
-            vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int,
-            vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_slice,
-            vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int});
-
-  if (stack_v4_r.is_ok()) {
-    auto stack = stack_v4_r.move_as_ok();
-    Result data;
-    data.address = address;
-
-    // No magic number check for V4
-    data.activated = stack[0].as_int()->to_long() != 0;
-    data.end = stack[1].as_int()->to_long() != 0;
-    data.end_time = stack[2].as_int()->to_long();
-    auto marketplace_address = convert::to_std_address(stack[3].as_slice());
-    if (marketplace_address.is_error()) {
-      return marketplace_address.move_as_error_prefix("marketplace address parsing failed: ");
-    }
-    data.mp_addr = marketplace_address.move_as_ok();
-    auto nft_address = convert::to_std_address(stack[4].as_slice());
-    if (nft_address.is_error()) {
-      return nft_address.move_as_error_prefix("nft address parsing failed: ");
-    }
-    data.nft_addr = nft_address.move_as_ok();
-    auto nft_owner_address_cs = stack[5].as_slice();
-    if (nft_owner_address_cs->size() == 2 && nft_owner_address_cs->prefetch_ulong(2) == 0) {
-      data.nft_owner = std::nullopt;
-    } else {
-      auto nft_owner_address = convert::to_std_address(stack[5].as_slice());
-      if (nft_owner_address.is_error()) {
-        return nft_owner_address.move_as_error_prefix("nft owner address parsing failed: ");
-      }
-      data.nft_owner = nft_owner_address.move_as_ok();
-    }
-    data.last_bid = stack[6].as_int();
-    auto last_member_address_cs = stack[7].as_slice();
-    if (last_member_address_cs->size() == 2 && last_member_address_cs->prefetch_ulong(2) == 0) {
-      data.last_member = std::nullopt;
-    } else {
-      auto last_member_address = convert::to_std_address(stack[7].as_slice());
-      if (last_member_address.is_error()) {
-        return last_member_address.move_as_error_prefix("last member address parsing failed: ");
-      }
-      data.last_member = last_member_address.move_as_ok();
-    }
-    data.min_step = stack[8].as_int()->to_long();
-    auto mp_fee_address = convert::to_std_address(stack[9].as_slice());
-    if (mp_fee_address.is_error()) {
-      return mp_fee_address.move_as_error_prefix("marketplace fee address parsing failed: ");
-    }
-    data.mp_fee_addr = mp_fee_address.move_as_ok();
-    data.mp_fee_factor = stack[10].as_int()->to_long();
-    data.mp_fee_base = stack[11].as_int()->to_long();
-    auto royalty_fee_address = convert::to_std_address(stack[12].as_slice());
-    if (royalty_fee_address.is_error()) {
-      return royalty_fee_address.move_as_error_prefix("royalty fee address parsing failed: ");
-    }
-    data.royalty_fee_addr = royalty_fee_address.move_as_ok();
-    data.royalty_fee_factor = stack[13].as_int()->to_long();
-    data.royalty_fee_base = stack[14].as_int()->to_long();
-    data.max_bid = stack[15].as_int();
-    data.min_bid = stack[16].as_int();
-    data.created_at = stack[17].as_int()->to_long();
-    data.last_bid_at = stack[18].as_int()->to_long();
-    data.is_canceled = stack[19].as_int()->to_long() != 0;
-    data.step_time = stack[20].as_int()->to_long();
-    TRY_RESULT_ASSIGN(data.last_query_id, convert::to_uint64(stack[21].as_int()));
-
-    auto jetton_wallet_cs = stack[22].as_slice();
-    if (jetton_wallet_cs->size() == 2 && jetton_wallet_cs->prefetch_ulong(2) == 0) {
-      data.jetton_wallet = std::nullopt;
-    } else {
-      auto jetton_wallet = convert::to_std_address(stack[22].as_slice());
-      if (jetton_wallet.is_error()) {
-        return jetton_wallet.move_as_error_prefix("jetton wallet address parsing failed: ");
-      }
-      data.jetton_wallet = jetton_wallet.move_as_ok();
-    }
-
-    auto jetton_master_cs = stack[23].as_slice();
-    if (jetton_master_cs->size() == 2 && jetton_master_cs->prefetch_ulong(2) == 0) {
-      data.jetton_master = std::nullopt;
-    } else {
-      auto jetton_master = convert::to_std_address(stack[23].as_slice());
-      if (jetton_master.is_error()) {
-        return jetton_master.move_as_error_prefix("jetton master address parsing failed: ");
-      }
-      data.jetton_master = jetton_master.move_as_ok();
-    }
-
-    data.is_broken_state = stack[24].as_int()->to_long() != 0;
-    data.public_key = stack[25].as_int();
-    return data;
+  using T = vm::StackEntry::Type;
+  std::optional<std::vector<vm::StackEntry>> v4;
+  if (!methods_ || !methods_->exhaustive || methods_->has(123140)) {
+    auto result = execute_smc_method<26>(address_, code_, data_, config_, "get_auction_data_v4", {},
+        {T::t_int, T::t_int, T::t_int, T::t_slice, T::t_slice, T::t_slice, T::t_int, T::t_slice,
+         T::t_int, T::t_slice, T::t_int, T::t_int, T::t_slice, T::t_int, T::t_int, T::t_int,
+         T::t_int, T::t_int, T::t_int, T::t_int, T::t_int, T::t_int, T::t_slice, T::t_slice,
+         T::t_int, T::t_int});
+    if (result.is_ok()) v4 = result.move_as_ok();
   }
 
-  auto stack_r = execute_smc_method<20>(address, code_cell, data_cell, config, "get_sale_data", {},
-            {vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice,
-            vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice,
-            vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int,
-            vm::StackEntry::Type::t_slice, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int,
-            vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int});
-
-  if (stack_r.is_error()) {
-    return stack_r.move_as_error();
+  if (!v4) {
+    TRY_STATUS(load_sale());
+    const auto& legacy = sale_->ok();
+    if (legacy[0].as_int()->to_long() != 0x415543 || legacy.size() < 20) {
+      return td::Status::Error("get_sale_data: invalid auction result");
+    }
+    for (size_t i = 11; i < 20; ++i) {
+      if (legacy[i].type() != (i == 12 ? T::t_slice : T::t_int)) {
+        return td::Status::Error("get_sale_data: unexpected auction field type");
+      }
+    }
   }
-  auto stack = stack_r.move_as_ok();
-
-  Result data;
-  data.address = address;
-  if (stack[0].as_int()->to_long() != 0x415543) {
-    return td::Status::Error("get_sale_data: invalid magic");
-  }
+  // Fields 1..19 have the same layout in both versions.
+  const auto& stack = v4 ? *v4 : sale_->ok();
+  GetGemsNftAuction::Result data;
+  data.address = address_;
   data.end = stack[1].as_int()->to_long() != 0;
   data.end_time = stack[2].as_int()->to_long();
   auto marketplace_address = convert::to_std_address(stack[3].as_slice());
@@ -261,14 +195,15 @@ td::Result<GetGemsNftAuction::Result> GetGemsNftAuction::detect(
   data.last_bid_at = stack[18].as_int()->to_long();
   data.is_canceled = stack[19].as_int()->to_long() != 0;
 
-  data.activated = std::nullopt;
-  data.step_time = std::nullopt;
-  data.last_query_id = std::nullopt;
-  data.jetton_wallet = std::nullopt;
-  data.jetton_master = std::nullopt;
-  data.is_broken_state = std::nullopt;
-  data.public_key = std::nullopt;
-
+  if (v4) {
+    data.activated = stack[0].as_int()->to_long() != 0;
+    data.step_time = stack[20].as_int()->to_long();
+    TRY_RESULT_ASSIGN(data.last_query_id, convert::to_uint64(stack[21].as_int()));
+    TRY_RESULT_ASSIGN(data.jetton_wallet, convert::to_optional_std_address(stack[22].as_slice()));
+    TRY_RESULT_ASSIGN(data.jetton_master, convert::to_optional_std_address(stack[23].as_slice()));
+    data.is_broken_state = stack[24].as_int()->to_long() != 0;
+    data.public_key = stack[25].as_int();
+  }
   return data;
 }
 

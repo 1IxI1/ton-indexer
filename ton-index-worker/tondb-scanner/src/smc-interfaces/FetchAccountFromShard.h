@@ -10,11 +10,27 @@
 
 using AllShardStates = std::vector<td::Ref<vm::Cell>>;
 
-// Performs the synchronous shard-state dictionary lookup and TLB unpack used by
-// both actors and direct callers.
+// Synchronous entry point for direct callers.
 td::Result<schema::AccountState> lookup_account(const AllShardStates& shard_states,
                                                 const block::StdAddress& address,
                                                 AccountLookupContext* context = nullptr);
+
+// Never run a follower's getter on the loading actor. Its continuation belongs
+// to the requesting actor even when the lookup completes immediately.
+template<class Actor, class Callback>
+void lookup_account_async(const AllShardStates& roots, const block::StdAddress& address,
+                          AccountLookupContext* context, td::actor::ActorId<Actor> self, Callback callback) {
+    if (!context || !context->matches(roots)) {
+        callback(lookup_account(roots, address));
+        return;
+    }
+    context->lookup_async(address, td::PromiseCreator::lambda(
+        [self, callback = std::move(callback)](td::Result<schema::AccountState> result) mutable {
+            td::actor::send_lambda(self, [callback = std::move(callback), result = std::move(result)]() mutable {
+                callback(std::move(result));
+            });
+        }));
+}
 
 // Found = engaged; absent from the covering dictionary or account_none = nullopt.
 // Missing shard coverage, unpack failure or an unknown account tag = error.

@@ -1015,6 +1015,9 @@ struct ParsedBlock {
   std::vector<schema::ValidatorComplaint> validator_complaints_;
 
   std::unordered_map<block::StdAddress, std::vector<schema::BlockchainInterfaceV2>> account_interfaces_;
+  // Verified wallets for individual transfer/burn transactions whose account
+  // closed in this MC. Never publish these as current interfaces.
+  std::unordered_map<td::Bits256, schema::JettonWalletDataV2> event_wallets_;
   // Final-state token probes: true = verified, false = proven non-match,
   // nullopt = failed/indeterminate. Absence from this map means not probed.
   std::unordered_map<block::StdAddress, TokenDetectionStatus> token_detection_;

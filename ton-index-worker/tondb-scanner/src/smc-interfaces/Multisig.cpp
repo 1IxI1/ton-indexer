@@ -101,10 +101,11 @@ MultisigOrder::MultisigOrder(block::StdAddress address,
    lookup_(std::move(lookup)), address_(std::move(address)), code_cell_(std::move(code_cell)), data_cell_(std::move(data_cell)),
   shard_states_(std::move(shard_states)), config_(std::move(config)), promise_(std::move(promise)) {}
 
-td::Result<MultisigOrder::Result> MultisigOrder::detect(
+namespace {
+
+td::Result<MultisigOrder::Result> read_order(
     const block::StdAddress& address, const td::Ref<vm::Cell>& code_cell,
-    const td::Ref<vm::Cell>& data_cell, const AllShardStates& shard_states,
-    const std::shared_ptr<block::ConfigInfo>& config, AccountLookupContext* lookup) {
+    const td::Ref<vm::Cell>& data_cell, const std::shared_ptr<block::ConfigInfo>& config) {
   if (code_cell.is_null() || data_cell.is_null()) {
     return td::Status::Error("Code or data null");
   }
@@ -114,7 +115,7 @@ td::Result<MultisigOrder::Result> MultisigOrder::detect(
             vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_cell, vm::StackEntry::Type::t_int,
             vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_int, vm::StackEntry::Type::t_cell}));
 
-  Result data;
+  MultisigOrder::Result data;
   data.address = address;
   auto multisig_addr = convert::to_std_address(stack[0].as_slice());
   if (multisig_addr.is_error()) {
@@ -130,16 +131,41 @@ td::Result<MultisigOrder::Result> MultisigOrder::detect(
   data.order = stack[8].as_cell();
 
   TRY_RESULT_ASSIGN(data.signers, parse_address_dict(stack[4].as_cell()));
-
-  TRY_RESULT(multisig, lookup_account(shard_states, data.multisig_address, lookup));
-  TRY_STATUS(verify_multisig_order(address, data.multisig_address, multisig.code, multisig.data,
-                                   data.order_seqno, config));
   return data;
 }
 
+td::Result<MultisigOrder::Result> verify_order(MultisigOrder::Result data,
+    td::Result<schema::AccountState> parent, const std::shared_ptr<block::ConfigInfo>& config) {
+  TRY_RESULT(multisig, std::move(parent));
+  TRY_STATUS(MultisigOrder::verify_multisig_order(data.address, data.multisig_address, multisig.code,
+                                                  multisig.data, data.order_seqno, config));
+  return data;
+}
+
+}  // namespace
+
+td::Result<MultisigOrder::Result> MultisigOrder::detect(
+    const block::StdAddress& address, const td::Ref<vm::Cell>& code_cell,
+    const td::Ref<vm::Cell>& data_cell, const AllShardStates& shard_states,
+    const std::shared_ptr<block::ConfigInfo>& config, AccountLookupContext* lookup) {
+  TRY_RESULT(data, read_order(address, code_cell, data_cell, config));
+  auto parent = lookup_account(shard_states, data.multisig_address, lookup);
+  return verify_order(std::move(data), std::move(parent), config);
+}
+
 void MultisigOrder::start_up() {
-  promise_.set_result(detect(address_, code_cell_, data_cell_, shard_states_, config_, lookup_.get()));
-  stop();
+  auto order = read_order(address_, code_cell_, data_cell_, config_);
+  if (order.is_error()) {
+    promise_.set_error(order.move_as_error());
+    stop();
+    return;
+  }
+  const auto multisig = order.ok().multisig_address;
+  lookup_account_async(shard_states_, multisig, lookup_.get(), actor_id(this),
+      [this, data = order.move_as_ok()](td::Result<schema::AccountState> parent) mutable {
+        promise_.set_result(verify_order(std::move(data), std::move(parent), config_));
+        stop();
+      });
 }
 
 td::Status MultisigOrder::verify_multisig_order(const block::StdAddress& order_address,

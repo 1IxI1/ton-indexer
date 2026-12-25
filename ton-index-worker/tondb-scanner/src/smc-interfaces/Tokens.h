@@ -133,6 +133,7 @@ public:
                                    AccountLookupContext* lookup = nullptr);
 
 private:
+  void finish(td::Result<Result> result);
   void process_domain_and_dns_data(const block::StdAddress& root_address, const std::function<td::Result<std::string>()>& get_domain_function, Result& item_data);
   td::Result<NftItemDetectorR::Result::DNSEntry> get_dns_entry_data();
   td::Status get_auction_info(Result::DNSEntry& entry);
@@ -226,6 +227,9 @@ public:
 
 private:
   std::shared_ptr<AccountLookupContext> lookup_;
+  static td::Result<bool> needs_factory(const block::StdAddress& address, const td::Ref<vm::Cell>& code_cell,
+                                       const td::Ref<vm::Cell>& data_cell,
+                                       const std::shared_ptr<block::ConfigInfo>& config, Result& data);
   static td::Status read_pool(const block::StdAddress& address,
                               const td::Ref<vm::Cell>& code_cell,
                               const td::Ref<vm::Cell>& data_cell,

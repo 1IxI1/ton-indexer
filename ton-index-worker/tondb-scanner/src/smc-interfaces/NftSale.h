@@ -2,6 +2,7 @@
 #include <block/block.h>
 #include <td/actor/actor.h>
 #include <mc-config.h>
+#include "vm/stack.hpp"
 
 using AllShardStates = std::vector<td::Ref<vm::Cell>>;
 
@@ -95,4 +96,28 @@ private:
   AllShardStates shard_states_;
   std::shared_ptr<block::ConfigInfo> config_;
   td::Promise<Result> promise_;
+};
+
+struct ContractMethodInfo;
+
+// One probe per account. Both legacy formats use get_sale_data; keep its
+// result (including a getter failure) only for the two parsers in this run.
+class GetGemsSaleProbe {
+ public:
+  GetGemsSaleProbe(const block::StdAddress& address, const td::Ref<vm::Cell>& code,
+                   const td::Ref<vm::Cell>& data, const std::shared_ptr<block::ConfigInfo>& config,
+                   const ContractMethodInfo* methods)
+      : address_(address), code_(code), data_(data), config_(config), methods_(methods) {}
+
+  td::Result<GetGemsNftFixPriceSale::Result> fixed_price();
+  td::Result<GetGemsNftAuction::Result> auction();
+
+ private:
+  td::Status load_sale();
+  const block::StdAddress& address_;
+  const td::Ref<vm::Cell>& code_;
+  const td::Ref<vm::Cell>& data_;
+  const std::shared_ptr<block::ConfigInfo>& config_;
+  const ContractMethodInfo* methods_;
+  std::optional<td::Result<std::vector<vm::StackEntry>>> sale_;
 };

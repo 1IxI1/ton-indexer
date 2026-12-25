@@ -85,7 +85,7 @@ public:
   }
 
   void process_tx(const schema::Transaction& transaction) {
-    if (!transaction.in_msg) {
+    if (!transaction.in_msg || transaction.in_msg->body.is_null()) {
       return;
     }
 
@@ -94,27 +94,19 @@ public:
     if (interfaces_it == block_->account_interfaces_.end()) {
       return;
     }
-    auto interfaces = interfaces_it->second;
+    const auto& interfaces = interfaces_it->second;
+    if (interfaces.empty()) {
+      auto wallet = block_->event_wallets_.find(transaction.hash);
+      if (wallet != block_->event_wallets_.end() && wallet->second.address == transaction.account) {
+        process_jetton(wallet->second, transaction, vm::load_cell_slice_ref(transaction.in_msg->body));
+      }
+      return;
+    }
 
-    auto in_msg_body_cs = vm::load_cell_slice_ref(transaction.in_msg.value().body);
-
-    for (auto& v : interfaces) {
-      if (auto jetton_wallet_ptr = std::get_if<schema::JettonWalletDataV2>(&v)) {
-        if (tokens::gen::t_InternalMsgBody.check_tag(*in_msg_body_cs) == tokens::gen::InternalMsgBody::transfer_jetton) {
-          auto transfer = parse_jetton_transfer(*jetton_wallet_ptr, transaction, in_msg_body_cs);
-          if (transfer.is_error()) {
-            LOG(DEBUG) << "Failed to parse jetton transfer: " << transfer.move_as_error();
-          } else {
-            block_->events_.push_back(transfer.move_as_ok());
-          }
-        } else if (tokens::gen::t_InternalMsgBody.check_tag(*in_msg_body_cs) == tokens::gen::InternalMsgBody::burn) {
-          auto burn = parse_jetton_burn(*jetton_wallet_ptr, transaction, in_msg_body_cs);
-          if (burn.is_error()) {
-            LOG(DEBUG) << "Failed to parse jetton burn: " << burn.move_as_error();
-          } else {
-            block_->events_.push_back(burn.move_as_ok());
-          }
-        }
+    auto in_msg_body_cs = vm::load_cell_slice_ref(transaction.in_msg->body);
+    for (const auto& v : interfaces) {
+      if (auto wallet = std::get_if<schema::JettonWalletDataV2>(&v)) {
+        process_jetton(*wallet, transaction, in_msg_body_cs);
       }
 
       if (auto nft_item_ptr = std::get_if<schema::NFTItemDataV2>(&v)) {
@@ -563,6 +555,26 @@ public:
   }
 
 private:
+  void process_jetton(const schema::JettonWalletDataV2& wallet, const schema::Transaction& transaction,
+                      const td::Ref<vm::CellSlice>& body) {
+    const auto tag = tokens::gen::t_InternalMsgBody.check_tag(*body);
+    if (tag == tokens::gen::InternalMsgBody::transfer_jetton) {
+      auto transfer = parse_jetton_transfer(wallet, transaction, body);
+      if (transfer.is_error()) {
+        LOG(DEBUG) << "Failed to parse jetton transfer: " << transfer.move_as_error();
+      } else {
+        block_->events_.push_back(transfer.move_as_ok());
+      }
+    } else if (tag == tokens::gen::InternalMsgBody::burn) {
+      auto burn = parse_jetton_burn(wallet, transaction, body);
+      if (burn.is_error()) {
+        LOG(DEBUG) << "Failed to parse jetton burn: " << burn.move_as_error();
+      } else {
+        block_->events_.push_back(burn.move_as_ok());
+      }
+    }
+  }
+
   void process_dns_auction_block(const schema::Block& block,
                                  const std::unordered_map<block::StdAddress, block::StdAddress>& dot_ton_collections) {
     std::unordered_map<block::StdAddress, std::vector<const schema::Transaction*>> item_txs;

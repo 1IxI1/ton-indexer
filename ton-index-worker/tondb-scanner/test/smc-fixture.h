@@ -80,6 +80,13 @@ inline td::Ref<vm::Cell> test_address_cell(std::optional<block::StdAddress> addr
         .store_bits(address->addr.bits(), 256).finalize();
 }
 
+inline td::Ref<vm::Cell> test_wallet_body(const block::StdAddress& owner, const block::StdAddress& master) {
+    return vm::CellBuilder().store_long(0x802a, 16)  // 42 jettons
+        .store_long(0x89, 8).store_ref(test_address_cell(owner))
+        .store_long(0x89, 8).store_ref(test_address_cell(master))
+        .store_long(0x88, 8).store_ref(vm::CellBuilder().finalize()).finalize();
+}
+
 inline td::Ref<vm::Cell> test_nft_code(bool init, td::Ref<vm::Cell> owner,
                                      td::Ref<vm::Cell> content, td::Ref<vm::Cell> collection = {}) {
     vm::CellBuilder body;
@@ -100,7 +107,8 @@ inline td::Ref<vm::Cell> test_nft_code(bool init, td::Ref<vm::Cell> owner,
 }
 
 inline td::Ref<vm::Cell> test_shard_with_accounts(
-    const std::vector<std::pair<block::StdAddress, td::Ref<vm::Cell>>>& entries) {
+    const std::vector<std::pair<block::StdAddress, td::Ref<vm::Cell>>>& entries,
+    uint32_t now = 1700000000, unsigned prefix_bits = 0, uint64_t prefix = 0) {
     auto empty = vm::CellBuilder().finalize();
     vm::AugmentedDictionary accounts{256, block::tlb::aug_ShardAccounts};
     const int workchain = entries.empty() ? 0 : entries.front().first.workchain;
@@ -112,8 +120,8 @@ inline td::Ref<vm::Cell> test_shard_with_accounts(
     }
     auto aux = vm::CellBuilder().store_zeroes(128 + 5 + 5 + 1 + 1).finalize();
     return vm::CellBuilder().store_long(0x9023afe2, 32).store_long(-3, 32)
-        .store_long(0, 8).store_long(workchain, 32).store_zeroes(64 + 64)
-        .store_long(1700000000, 32).store_zeroes(64 + 32)
+        .store_long(prefix_bits, 8).store_long(workchain, 32).store_long(prefix, 64).store_zeroes(64)
+        .store_long(now, 32).store_zeroes(64 + 32)
         .store_ref(empty).store_long(0, 1).store_ref(accounts.get_wrapped_dict_root())
         .store_ref(aux).store_long(0, 1).finalize();
 }

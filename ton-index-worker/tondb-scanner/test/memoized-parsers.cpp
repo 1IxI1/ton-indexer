@@ -2,14 +2,17 @@
 #include "ValidatorElection.h"
 #include "StakingEventProcessor.h"
 #include "parse_contract_methods.h"
+#include "cell-reader.h"
 #include "smc-fixture.h"
 #include "smc-interfaces/FetchAccountFromShard.h"
+#include "smc-interfaces/ParentAccountCache.h"
 #include "td/utils/base64.h"
 #include "vm/boc.h"
 #include "vm/cp0.h"
 
 #include <atomic>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <thread>
@@ -95,13 +98,16 @@ void check_coalescing(bool fail) {
 class ReadFaultCell final : public vm::Cell {
   td::Ref<vm::Cell> inner_;
   std::shared_ptr<std::atomic<bool>> fail_;
+  std::function<void()> on_load_;
  public:
-  ReadFaultCell(td::Ref<vm::Cell> inner, std::shared_ptr<std::atomic<bool>> fail)
-      : inner_(std::move(inner)), fail_(std::move(fail)) {}
+  ReadFaultCell(td::Ref<vm::Cell> inner, std::shared_ptr<std::atomic<bool>> fail,
+                std::function<void()> on_load = {})
+      : inner_(std::move(inner)), fail_(std::move(fail)), on_load_(std::move(on_load)) {}
   td::Status set_data_cell(td::Ref<vm::DataCell>&& cell) const override {
     return inner_->set_data_cell(std::move(cell));
   }
   td::Result<LoadedCell> load_cell() const override {
+    if (on_load_) on_load_();
     if (*fail_) return td::Status::Error("injected CellDB read failure");
     return inner_->load_cell();
   }
@@ -205,7 +211,14 @@ void check_account_lookup() {
   auto absent = block::StdAddress(0, td::Bits256::ones());
   CHECK(lookup_account(flaky, absent, &retry).is_error());
   CHECK(lookup_account(flaky, absent, &retry).is_error());
-  CHECK(retry.stats().computations == 4 && retry.stats().entries == 1);
+  CHECK(retry.stats().computations == 3 && retry.stats().entries == 2 && retry.stats().errors == 1);
+  CHECK(!try_lookup_account(flaky, absent).move_as_ok().has_value());
+  AccountLookupContext next({test_shard_with_account(absent, code_b)});
+  CHECK(next.lookup(absent).move_as_ok().code->get_hash() == code_b->get_hash());
+  // Missing coverage is a read error, not evidence that the account is absent.
+  const block::StdAddress uncovered(-1, td::Bits256::ones());
+  CHECK(retry.lookup(uncovered).is_error() && retry.lookup(uncovered).is_error());
+  CHECK(retry.stats().computations == 5 && retry.stats().entries == 2 && retry.stats().errors == 3);
 
   AccountLookupContext concurrent(roots_a);
   std::promise<void> start;
@@ -233,6 +246,101 @@ void check_account_lookup() {
   for (const auto& [addr, _] : accounts) CHECK(lookup_account(large, addr, &bounded).is_ok());
   CHECK(bounded.stats().entries == 1024 && bounded.stats().evictions == 36);
   CHECK(bounded.stats().bytes <= 4 * 1024 * 1024);
+}
+
+void check_shard_headers() {
+  const block::StdAddress left(0, td::Bits256::zero()), right(0, td::Bits256::ones());
+  auto another = td::Bits256::ones();
+  (another.bits() + 224).store_uint(42, 32);
+  const block::StdAddress collection(0, another);
+  auto code = vm::CellBuilder().store_long(42, 8).finalize();
+  auto parents = std::make_shared<ParentAccountCache>();
+  auto reader = std::make_shared<TestCellDbReader>();
+  auto fail = std::make_shared<std::atomic<bool>>(false);
+  auto previous = td::Bits256::zero();
+  for (uint32_t mc = 1; mc <= 3; ++mc) {
+    auto hash = td::Bits256::zero();
+    (hash.bits() + 224).store_uint(mc, 32);
+    auto view = std::make_shared<const ParentAccountView>(parents->advance(mc, hash, previous, {}));
+    previous = hash;
+    const uint32_t now = 1700000000 + mc;
+    unsigned reads = 0;
+    AllShardStates roots;
+    auto add = [&](td::Ref<vm::Cell> root) {
+      reader->add(root);
+      roots.push_back(td::make_ref<ReadFaultCell>(root, fail, [&] { ++reads; }));
+    };
+    if (mc < 3) {
+      add(test_shard_with_accounts({{left, code}}, now - 1, 1, 0));
+      add(test_shard_with_accounts({{right, code}}, now, 1, uint64_t(1) << 63));
+    } else {
+      add(test_shard_with_accounts({{left, code}, {right, code}, {collection, code}}, now));
+    }
+    AccountLookupContext context(roots, parents, view, reader);
+    CHECK(context.lookup(right).move_as_ok().timestamp == now);
+    CHECK(reads == roots.size());
+    CHECK(context.lookup(left).move_as_ok().timestamp == (mc < 3 ? now - 1 : now));
+    if (mc < 3) {
+      CHECK(context.lookup(collection).is_error() && context.lookup(collection).is_error());
+      CHECK(context.stats().computations == 3 && context.stats().hits == 1);
+      CHECK(parents->state_stats().entries == 2);
+    } else {
+      CHECK(context.lookup(collection).move_as_ok().timestamp == now);
+    }
+    CHECK(reads == roots.size());
+  }
+  CHECK(parents->state_stats().hits == 4);
+}
+
+void check_actor_lookup() {
+  const block::StdAddress master(0, td::Bits256::ones()), wallet(0, td::Bits256::zero());
+  auto master_code = test_method_dispatcher(103289, vm::CellBuilder().store_long(0, 8).finalize());
+  auto code = test_method_dispatcher(97026, test_wallet_body(wallet, master));
+  auto config = test_smc_config(1700000000);
+  std::promise<void> release;
+  auto barrier = release.get_future().share();
+  std::atomic<unsigned> reads{0}, finished{0};
+  auto fail = std::make_shared<std::atomic<bool>>(false);
+  AllShardStates roots{td::make_ref<ReadFaultCell>(test_shard_with_account(master, master_code), fail, [&] {
+    ++reads;
+    CHECK(barrier.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  })};
+  auto lookup = std::make_shared<AccountLookupContext>(roots);
+  td::actor::Scheduler scheduler({td::actor::Scheduler::NodeInfo{2, 1}});
+  auto run_until = [&](auto ready) {
+    auto deadline = td::Timestamp::in(5);
+    while (!ready() && !deadline.is_in_past()) scheduler.run(0.01);
+    CHECK(ready());
+  };
+  auto launch = [&] {
+    td::actor::create_actor<JettonWalletDetectorR>("wallet", wallet, code, vm::CellBuilder().finalize(), roots, config,
+        td::PromiseCreator::lambda([&](td::Result<JettonWalletDetectorR::Result> result) {
+          CHECK(result.move_as_ok().jetton == master);
+          ++finished;
+        }), lookup).release();
+  };
+  scheduler.run_in_context([&] { launch(); });
+  run_until([&] { return reads == 1; });
+  scheduler.run_in_context([&] { for (int i = 0; i < 4; ++i) launch(); });
+  run_until([&] { return lookup->stats().coalesced == 4; });
+  // One worker is still in the loader. Followers must leave the other worker
+  // available for a standalone NFT, which needs no parent lookup.
+  std::atomic<bool> independent{false};
+  scheduler.run_in_context([&] {
+    td::actor::create_actor<NftItemDetectorR>("independent", wallet, test_nft_code(false, {}, {}),
+        vm::CellBuilder().finalize(), roots, config,
+        td::PromiseCreator::lambda([&](td::Result<NftItemDetectorR::Result> result) {
+          CHECK(result.is_ok());
+          independent = true;
+        }), lookup).release();
+  });
+  run_until([&] { return independent.load(); });
+  CHECK(finished == 0);
+  release.set_value();
+  run_until([&] { return finished == 5; });
+  CHECK(reads == 1 && lookup->stats().computations == 1);
+  scheduler.run_in_context([] { td::actor::SchedulerContext::get().stop(); });
+  scheduler.run();
 }
 
 td::Ref<vm::Cell> elector_code(bool legacy = false) {
@@ -504,6 +612,8 @@ int main() {
   check_coalescing(true);
   check_methods();
   check_account_lookup();
+  check_shard_headers();
+  check_actor_lookup();
   check_parent_cache();
   check_elections();
   check_elections(true);

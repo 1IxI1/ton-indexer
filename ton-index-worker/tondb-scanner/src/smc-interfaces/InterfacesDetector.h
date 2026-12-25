@@ -57,7 +57,8 @@ public:
     auto ig = mp.init_guard();
     ig.add_promise(std::move(P));
 
-    start_detection<Detectors...>(ig);
+    GetGemsSaleProbe sales(address_, code_cell_, data_cell_, config_, methods_.get());
+    (detect_interface<Detectors>(ig.get_promise(), sales), ...);
   }
 private:
   block::StdAddress address_;
@@ -112,17 +113,8 @@ private:
     }
   }
 
-  template<typename FirstDetector, typename... RemainingDetectors>
-  void start_detection(td::MultiPromise::InitGuard& ig) {
-    detect_interface<FirstDetector>(ig.get_promise());
-
-    if constexpr (sizeof...(RemainingDetectors) > 0) {
-        start_detection<RemainingDetectors...>(ig);
-    }
-  }
-
   template<typename Detector>
-  void detect_interface(td::Promise<td::Unit> promise) {
+  void detect_interface(td::Promise<td::Unit> promise, GetGemsSaleProbe& sales) {
     if (!is_candidate<Detector>()) {
       g_statistics.record_count(DETECTOR_SKIPPED);
       if constexpr (std::is_same_v<Detector, JettonWalletDetectorR>) {
@@ -134,6 +126,17 @@ private:
       return;
     }
     g_statistics.record_count(DETECTOR_STARTED);
+    if constexpr (std::is_same_v<Detector, GetGemsNftAuction> || std::is_same_v<Detector, GetGemsNftFixPriceSale>) {
+      // Parse in this actor so the two detectors can share one immutable stack
+      // without waiting on one another, regardless of template argument order.
+      auto result = [&] {
+        if constexpr (std::is_same_v<Detector, GetGemsNftAuction>) return sales.auction();
+        else return sales.fixed_price();
+      }();
+      if (result.is_ok()) found_interfaces_->emplace_back(result.move_as_ok());
+      promise.set_value(td::Unit());
+      return;
+    }
     auto P = td::PromiseCreator::lambda([&, SelfId = actor_id(this), promise = std::move(promise)](td::Result<typename Detector::Result> data) mutable {
       if (data.is_ok()) {
         LOG(DEBUG) << "Detected interface " << typeid(typename Detector::Result).name() << " for " << address_;
