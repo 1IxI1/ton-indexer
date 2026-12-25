@@ -205,6 +205,10 @@ def run_suite(env, binary, migrate, worker, psql):
             run(binary, role, db=role)
         assert sql(progress, role) == "12"
         assert sql("SELECT trace_mc_seqno_end FROM actions", role) == "12"
+        # Both observations of the same wallet survive the out-of-order batch.
+        for event_table in ("jetton_transfers", "jetton_burns", "nft_transfers", "dns_auction_events",
+                            "nominator_pool_events", "nominator_pool_validator_events", "validator_events"):
+            assert sql(f"SELECT array_agg(tx_lt ORDER BY mc_seqno) FROM {event_table}", role) == "{50,51}"
         statement = sql("SELECT statement FROM body_writes", role)
         if role == "hot":
             assert statement.startswith("COPY message_contents_hot ") and "FORMAT binary" in statement, statement

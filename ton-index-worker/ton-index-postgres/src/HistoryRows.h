@@ -5,9 +5,10 @@
 #include "Storage.h"
 
 struct HistoryEvents;
+// Rows borrow events from the parsed blocks. Keep them alive and unchanged
+// through populate_history; the resulting COPY batch owns its encoded data.
 std::shared_ptr<HistoryEvents> prepare_history_events(const std::vector<InsertTaskStruct>& tasks);
 
-// The caller owns tasks and the event payloads until all rows are formatted.
 void populate_history(PostgresTableTarget target, const std::vector<InsertTaskStruct>& tasks,
                       const HistoryEvents& events, bool direct_copy, bool gramstat,
                       storage::Bodies bodies = storage::Bodies::ByHash);

@@ -1,11 +1,16 @@
+#include "HistoryRows.h"
 #include "HistoryWriter.h"
 #include "LeaderLease.h"
 #include "ClassifyCore.h"
+#include "CopyBinaryRows.h"
 #include "CreatePqKeys.h"
 #include "convert-utils.h"
 #include "td/utils/base64.h"
 #include "vm/cells/CellBuilder.h"
 #include "vm/boc.h"
+
+#include <map>
+#include <string_view>
 
 namespace {
 const auto coins = td::dec_string_to_int256(std::string("1329227995784915872903807060280344575"));  // 2^120 - 1
@@ -77,13 +82,19 @@ InsertTaskStruct fixture(std::uint32_t seqno) {
     tx.out_msgs.push_back(publication(-239, 5));
     tx.out_msgs.back().source = tx.out_msgs.back().destination = "0:" + std::string(64, '1');
     parsed.events_.emplace_back(schema::DnsAuctionEvent{
-        tx.hash, tx.lt, tx.now, seqno, tx.account, true, true,
+        tx.hash, tx.lt, tx.now, 0, tx.account, true, true,  // History takes the height from the task.
         schema::DnsAuctionBid{tx.account, coins, "release", UINT32_MAX, schema::DnsAuctionOutbid{tx.account, coins}}});
     parsed.events_.emplace_back(schema::JettonBurn{
         {}, tx.hash, tx.lt, tx.now, false, seqno, UINT64_MAX, wallet, wallet, wallet, coins, wallet, tx.in_msg->body});
+    parsed.events_.emplace_back(schema::NFTTransfer{
+        tx.trace_id, tx.hash, tx.lt, tx.now, true, seqno, 17, tx.account, td::make_refint(42), wallet,
+        wallet, wallet, wallet, tx.in_msg->body, coins, {}});
     parsed.events_.emplace_back(schema::NominatorPoolEvent{
         {}, tx.hash, tx.lt, tx.now, seqno, wallet, wallet, 0, "deposit", coins, coins, coins,
         coins, coins, coins, coins, false, false});
+    parsed.events_.emplace_back(schema::JettonTransfer{
+        tx.trace_id, tx.hash, tx.lt, tx.now, false, seqno, UINT64_MAX, coins, wallet, wallet, wallet, wallet,
+        wallet, {}, td::make_refint(1), tx.in_msg->body});
     parsed.events_.emplace_back(schema::NominatorPoolValidatorEvent{
         tx.hash, tx.lt, tx.now, seqno, wallet, wallet, "stake", coins, coins, coins, coins, UINT64_MAX, 100, 1});
     parsed.events_.emplace_back(schema::ValidatorEvent{
@@ -180,6 +191,67 @@ InsertTaskStruct fixture(std::uint32_t seqno) {
     trace(110, mch::TraceOutcome::skipped_lone_tick_tock);
   }
   return task;
+}
+
+void check_empty_event_streams() {
+  std::vector<InsertTaskStruct> tasks;
+  tasks.push_back(fixture(5));
+  tasks.front().parsed_block_->events_.emplace_back(schema::DnsWalletWrite{});  // State only.
+  const auto batch = prepare_history(tasks, false, storage::Bodies::ByHash);
+
+  // Statement triggers also see a synchronous COPY with zero rows. Roll back
+  // the triggers and the fixture together when leaving this transaction.
+  pqxx::connection db;
+  pqxx::work tx(db);
+  tx.exec("CREATE FUNCTION reject_event_write() RETURNS trigger LANGUAGE plpgsql AS $$ "
+          "BEGIN RAISE EXCEPTION 'Unexpected write to %', TG_TABLE_NAME; END $$");
+  for (const std::string table : {"jetton_transfers", "jetton_burns", "nft_transfers", "dns_auction_events",
+                                  "nominator_pool_events", "nominator_pool_validator_events", "validator_events"}) {
+    for (const auto& cmd : batch.commands) CHECK(cmd.sql.find(table) == std::string::npos);
+    tx.exec("CREATE TRIGGER reject_event_write BEFORE INSERT ON " + table +
+            " FOR EACH STATEMENT EXECUTE FUNCTION reject_event_write()");
+  }
+  populate_history(tx, tasks, *prepare_history_events(tasks), true, false);
+}
+
+void check_message_contents() {
+  // Two valid serializations of one StateInit distinguish first-seen from
+  // last-seen and lowest-height selection, even before ON CONFLICT runs.
+  const auto init = vm::CellBuilder{}.store_long(0, 5).finalize();
+  const auto plain = vm::std_boc_serialize(init, 0).move_as_ok().as_slice().str();
+  const auto crc = vm::std_boc_serialize(init, vm::BagOfCells::Mode::WithCRC32C).move_as_ok().as_slice().str();
+  std::vector<InsertTaskStruct> tasks;
+  for (auto seqno : {12u, 11u}) {
+    tasks.push_back(fixture(seqno));
+    auto& tx = tasks.back().parsed_block_->blocks_.front().transactions.front();
+    tx.out_msgs.resize(1);  // Same body as the incoming message.
+    tx.in_msg->init_state = init;
+    tx.in_msg->init_state_boc = seqno == 12 ? crc : plain;
+    tx.out_msgs.front().init_state = init;
+    tx.out_msgs.front().init_state_boc = plain;
+  }
+
+  CopyBinaryRows cold, hot;
+  for (const auto* task : {&tasks.back(), &tasks.front()}) {  // COPY is ordered by primary key.
+    const auto& msg = *task->parsed_block_->blocks_.front().transactions.front().in_msg;
+    const std::map<td::Bits256, std::string_view> unique{
+        {msg.body->get_hash().bits(), msg.body_boc}, {init->get_hash().bits(), *msg.init_state_boc}};
+    for (const auto& [key, boc] : unique) {
+      hot.write(task->mc_seqno_, key, boc);
+      if (task->mc_seqno_ == 12) cold.write(key, boc);
+    }
+  }
+  for (auto layout : {storage::Bodies::ByHash, storage::Bodies::ByBlock}) {
+    const auto batch = prepare_history(tasks, false, layout);
+    const auto expected = layout == storage::Bodies::ByHash ? cold.take() : hot.take();
+    int copies = 0;
+    for (const auto& cmd : batch.commands) {
+      if (!cmd.chunks || cmd.sql.find("message_contents") == std::string::npos) continue;
+      CHECK(*cmd.chunks == *expected.chunks);
+      ++copies;
+    }
+    CHECK(copies == 1);
+  }
 }
 
 class Test : public td::actor::Actor {
@@ -367,6 +439,11 @@ class Test : public td::actor::Actor {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string_view(argv[1]) == "history-rows") {
+    check_empty_event_streams();
+    check_message_contents();
+    return 0;
+  }
   td::actor::Scheduler scheduler({2});
   scheduler.run_in_context([&] {
     td::actor::create_actor<Test>("HistoryTest", argc > 1 ? argv[1] : "lost-commit").release();

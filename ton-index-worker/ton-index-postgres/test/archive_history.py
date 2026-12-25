@@ -13,6 +13,8 @@ def exercise(binary, env, psql):
         return subprocess.check_output([psql, "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", query],
                                        env=env, text=True).strip()
 
+    subprocess.run([binary, "history-rows"], env=env, check=True, timeout=20)
+
     # Failed input and even an error after successful history/action inserts
     # must leave the entire sparse batch absent, including the empty block.
     sql("ALTER TABLE action_accounts ADD CONSTRAINT reject_all CHECK (false)")
@@ -103,6 +105,12 @@ def exercise(binary, env, psql):
         assert sql(f"SELECT query_id,amount,tx_now FROM {table}") == f"{uint64}|{coins}|{stamp}"
     assert sql("SELECT custom_payload = body FROM jetton_burns JOIN messages USING(tx_hash) "
                "JOIN message_contents ON hash=body_hash WHERE direction='in'") == "t"
+    assert sql("""SELECT j.query_id,j.amount,j.forward_ton_amount,j.custom_payload IS NULL,
+                         j.forward_payload=b.custom_payload,n.query_id,n.nft_item_index,n.tx_aborted,
+                         n.custom_payload=b.custom_payload,n.forward_amount,n.forward_payload IS NULL
+                  FROM jetton_transfers j JOIN nft_transfers n USING(tx_hash,tx_lt,mc_seqno,trace_id)
+                  JOIN jetton_burns b USING(tx_hash,tx_lt,mc_seqno)""") == (
+        f"{uint64}|{coins}|1|t|t|17|42|t|t|{coins}|t")
     for table, field in (("validator_elections", "total_stake"), ("validator_election_participants", "stake"),
                          ("validator_cycles", "total_stake"), ("validator_cycle_members", "stake")):
         assert sql(f"SELECT source_mc_seqno,{field} FROM {table}") == f"11|{coins}"

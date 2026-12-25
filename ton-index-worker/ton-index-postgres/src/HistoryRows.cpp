@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <map>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
+#include <variant>
 
 static std::optional<td::Bits256> vm_state_hash(const td::Bits256& hash) {
   if (hash.is_zero()) return std::nullopt;
@@ -26,68 +28,79 @@ static std::optional<td::Bits256> vm_state_hash(const td::Bits256& hash) {
     return std::tie(__VA_ARGS__); \
   }
 struct PreparedJettonTransferRow {
-  td::Bits256 tx_hash;
-  uint64_t tx_lt;
-  uint32_t tx_now;
-  bool tx_aborted;
-  uint32_t mc_seqno;
-  uint64_t query_id;
-  td::RefInt256 amount;
-  std::string source;
-  std::string destination;
-  std::string jetton_wallet_address;
-  std::string jetton_master_address;
-  std::string response_destination;
+  const schema::JettonTransfer& event;
   std::optional<std::string> custom_payload;
-  td::RefInt256 forward_ton_amount;
   std::optional<std::string> forward_payload;
-  td::Bits256 trace_id;
 
-  PREPARED_ROW_AS_TUPLE(tx_hash, tx_lt, tx_now, tx_aborted, mc_seqno, query_id, amount, source, destination,
-                        jetton_wallet_address, jetton_master_address, response_destination, custom_payload,
-                        forward_ton_amount, forward_payload, trace_id);
+  PREPARED_ROW_AS_TUPLE(event.transaction_hash, event.transaction_lt, event.transaction_now, event.transaction_aborted,
+                        event.mc_seqno, event.query_id, event.amount, event.source, event.destination,
+                        event.jetton_wallet, event.jetton_master, event.response_destination, custom_payload,
+                        event.forward_ton_amount, forward_payload, event.trace_id);
 };
 
 struct PreparedJettonBurnRow {
-  td::Bits256 tx_hash;
-  uint64_t tx_lt;
-  uint32_t tx_now;
-  bool tx_aborted;
-  uint32_t mc_seqno;
-  uint64_t query_id;
-  std::string owner;
-  std::string jetton_wallet_address;
-  std::string jetton_master_address;
-  td::RefInt256 amount;
-  std::string response_destination;
+  const schema::JettonBurn& event;
   std::optional<std::string> custom_payload;
-  td::Bits256 trace_id;
 
-  PREPARED_ROW_AS_TUPLE(tx_hash, tx_lt, tx_now, tx_aborted, mc_seqno, query_id, owner, jetton_wallet_address,
-                        jetton_master_address, amount, response_destination, custom_payload, trace_id);
+  PREPARED_ROW_AS_TUPLE(event.transaction_hash, event.transaction_lt, event.transaction_now, event.transaction_aborted,
+                        event.mc_seqno, event.query_id, event.owner, event.jetton_wallet, event.jetton_master,
+                        event.amount, event.response_destination, custom_payload, event.trace_id);
 };
 
 struct PreparedNftTransferRow {
-  td::Bits256 tx_hash;
-  uint64_t tx_lt;
-  uint32_t tx_now;
-  bool tx_aborted;
-  uint32_t mc_seqno;
-  uint64_t query_id;
-  block::StdAddress nft_item_address;
-  td::RefInt256 nft_item_index;
-  std::optional<std::string> nft_collection_address;
-  std::string old_owner;
-  std::string new_owner;
-  std::string response_destination;
+  const schema::NFTTransfer& event;
   std::optional<std::string> custom_payload;
-  td::RefInt256 forward_amount;
   std::optional<std::string> forward_payload;
-  td::Bits256 trace_id;
 
-  PREPARED_ROW_AS_TUPLE(tx_hash, tx_lt, tx_now, tx_aborted, mc_seqno, query_id, nft_item_address,
-                        nft_item_index, nft_collection_address, old_owner, new_owner, response_destination,
-                        custom_payload, forward_amount, forward_payload, trace_id);
+  PREPARED_ROW_AS_TUPLE(event.transaction_hash, event.transaction_lt, event.transaction_now, event.transaction_aborted,
+                        event.mc_seqno, event.query_id, event.nft_item, event.nft_item_index, event.nft_collection,
+                        event.old_owner, event.new_owner, event.response_destination, custom_payload,
+                        event.forward_amount, forward_payload, event.trace_id);
+};
+
+struct PreparedDnsAuctionRow {
+  const schema::DnsAuctionEvent& event;
+  std::uint32_t mc_seqno;
+
+  auto as_tuple() const {
+    const auto& bid = event.bid;
+    const auto* outbid = bid && bid->outbid ? &*bid->outbid : nullptr;
+    return std::make_tuple(
+        event.transaction_hash, event.transaction_lt, event.transaction_now, mc_seqno,
+        event.nft_item_address, event.claim, event.release,
+        bid ? std::optional{bid->bidder} : std::nullopt,
+        bid ? std::optional{bid->amount->to_dec_string()} : std::nullopt,
+        bid ? bid->opens : std::nullopt, bid ? bid->auction_end_time : std::nullopt,
+        outbid ? std::optional{outbid->address} : std::nullopt,
+        outbid ? std::optional{outbid->amount->to_dec_string()} : std::nullopt);
+  }
+};
+
+struct PreparedNominatorPoolEventRow {
+  const schema::NominatorPoolEvent& event;
+
+  PREPARED_ROW_AS_TUPLE(event.transaction_hash, event.transaction_lt, event.transaction_now, event.mc_seqno,
+                        event.trace_id, event.pool_address, event.nominator_address, event.event_index,
+                        event.event_type, event.amount, event.balance_delta, event.pending_balance_delta,
+                        event.balance_before, event.balance_after, event.pending_balance_before,
+                        event.pending_balance_after, event.withdraw_request_before, event.withdraw_request_after);
+};
+
+struct PreparedNominatorPoolValidatorEventRow {
+  const schema::NominatorPoolValidatorEvent& event;
+
+  PREPARED_ROW_AS_TUPLE(event.transaction_hash, event.transaction_lt, event.transaction_now, event.mc_seqno,
+                        event.pool_address, event.validator_address, event.event_type, event.amount,
+                        event.balance_delta, event.balance_before, event.balance_after, event.query_id,
+                        event.cycle_start, event.validator_reward_share);
+};
+
+struct PreparedValidatorEventRow {
+  const schema::ValidatorEvent& event;
+
+  PREPARED_ROW_AS_TUPLE(event.transaction_hash, event.transaction_lt, event.transaction_now, event.mc_seqno,
+                        event.event_type, event.stake_holder_address, event.validator_pubkey, event.adnl_addr,
+                        event.election_id, event.query_id, event.amount, event.reason);
 };
 
 struct PreparedTraceRow {
@@ -114,6 +127,10 @@ struct HistoryEvents {
   std::vector<PreparedJettonTransferRow> jetton_transfers;
   std::vector<PreparedJettonBurnRow> jetton_burns;
   std::vector<PreparedNftTransferRow> nft_transfers;
+  std::vector<PreparedDnsAuctionRow> dns_auction_events;
+  std::vector<PreparedNominatorPoolEventRow> nominator_pool_events;
+  std::vector<PreparedNominatorPoolValidatorEventRow> nominator_pool_validator_events;
+  std::vector<PreparedValidatorEventRow> validator_events;
 
   std::vector<PreparedTraceRow> traces;
 };
@@ -128,81 +145,32 @@ static std::optional<std::string> payload_boc(const td::Ref<vm::Cell>& cell) {
 
 std::shared_ptr<HistoryEvents> prepare_history_events(const std::vector<InsertTaskStruct>& insert_tasks) {
   auto events = std::make_shared<HistoryEvents>();
-  auto& prepared_batch = *events;
-  for (const auto& task : insert_tasks) {
-    for (const auto& transfer : task.parsed_block_->get_events<schema::JettonTransfer>()) {
-      auto custom_payload_boc = payload_boc(transfer.custom_payload);
-
-      auto forward_payload_boc = payload_boc(transfer.forward_payload);
-
-      prepared_batch.jetton_transfers.push_back(PreparedJettonTransferRow{
-        .tx_hash = transfer.transaction_hash,
-        .tx_lt = transfer.transaction_lt,
-        .tx_now = transfer.transaction_now,
-        .tx_aborted = transfer.transaction_aborted,
-        .mc_seqno = transfer.mc_seqno,
-        .query_id = transfer.query_id,
-        .amount = transfer.amount,
-        .source = transfer.source,
-        .destination = transfer.destination,
-        .jetton_wallet_address = transfer.jetton_wallet,
-        .jetton_master_address = transfer.jetton_master,
-        .response_destination = transfer.response_destination,
-        .custom_payload = std::move(custom_payload_boc),
-        .forward_ton_amount = transfer.forward_ton_amount,
-        .forward_payload = std::move(forward_payload_boc),
-        .trace_id = transfer.trace_id,
-      });
-    }
-
-    for (const auto& burn : task.parsed_block_->get_events<schema::JettonBurn>()) {
-      auto custom_payload_boc = payload_boc(burn.custom_payload);
-
-      prepared_batch.jetton_burns.push_back(PreparedJettonBurnRow{
-        .tx_hash = burn.transaction_hash,
-        .tx_lt = burn.transaction_lt,
-        .tx_now = burn.transaction_now,
-        .tx_aborted = burn.transaction_aborted,
-        .mc_seqno = burn.mc_seqno,
-        .query_id = burn.query_id,
-        .owner = burn.owner,
-        .jetton_wallet_address = burn.jetton_wallet,
-        .jetton_master_address = burn.jetton_master,
-        .amount = burn.amount,
-        .response_destination = burn.response_destination,
-        .custom_payload = std::move(custom_payload_boc),
-        .trace_id = burn.trace_id,
-      });
-    }
-
-    for (const auto& transfer : task.parsed_block_->get_events<schema::NFTTransfer>()) {
-      auto custom_payload_boc = payload_boc(transfer.custom_payload);
-
-      auto forward_payload_boc = payload_boc(transfer.forward_payload);
-
-      prepared_batch.nft_transfers.push_back(PreparedNftTransferRow{
-        .tx_hash = transfer.transaction_hash,
-        .tx_lt = transfer.transaction_lt,
-        .tx_now = transfer.transaction_now,
-        .tx_aborted = transfer.transaction_aborted,
-        .mc_seqno = transfer.mc_seqno,
-        .query_id = transfer.query_id,
-        .nft_item_address = transfer.nft_item,
-        .nft_item_index = transfer.nft_item_index,
-        .nft_collection_address = transfer.nft_collection,
-        .old_owner = transfer.old_owner,
-        .new_owner = transfer.new_owner,
-        .response_destination = transfer.response_destination,
-        .custom_payload = std::move(custom_payload_boc),
-        .forward_amount = transfer.forward_amount,
-        .forward_payload = std::move(forward_payload_boc),
-        .trace_id = transfer.trace_id,
-      });
-    }
-  }
-
   std::map<td::Bits256, const schema::Trace*> completed;
   for (const auto& task : insert_tasks) {
+    for (const auto& item : task.parsed_block_->events_) {
+      std::visit([&](const auto& event) {
+        using T = std::decay_t<decltype(event)>;
+        if constexpr (std::is_same_v<T, schema::JettonTransfer>) {
+          events->jetton_transfers.push_back(
+              {event, payload_boc(event.custom_payload), payload_boc(event.forward_payload)});
+        } else if constexpr (std::is_same_v<T, schema::JettonBurn>) {
+          events->jetton_burns.push_back({event, payload_boc(event.custom_payload)});
+        } else if constexpr (std::is_same_v<T, schema::NFTTransfer>) {
+          events->nft_transfers.push_back(
+              {event, payload_boc(event.custom_payload), payload_boc(event.forward_payload)});
+        } else if constexpr (std::is_same_v<T, schema::DnsAuctionEvent>) {
+          events->dns_auction_events.push_back({event, task.mc_seqno_});
+        } else if constexpr (std::is_same_v<T, schema::NominatorPoolEvent>) {
+          events->nominator_pool_events.push_back({event});
+        } else if constexpr (std::is_same_v<T, schema::NominatorPoolValidatorEvent>) {
+          events->nominator_pool_validator_events.push_back({event});
+        } else if constexpr (std::is_same_v<T, schema::ValidatorEvent>) {
+          events->validator_events.push_back({event});
+        } else {
+          static_assert(std::is_same_v<T, schema::DnsWalletWrite>);  // State only.
+        }
+      }, item);
+    }
     for (const auto& trace : task.parsed_block_->traces_) {
       if (trace.state != schema::Trace::State::complete) continue;
       auto& current = completed[trace.trace_id];
@@ -211,7 +179,7 @@ std::shared_ptr<HistoryEvents> prepare_history_events(const std::vector<InsertTa
   }
   for (const auto& [_, trace_ptr] : completed) {
     const auto& trace = *trace_ptr;
-    prepared_batch.traces.push_back(PreparedTraceRow{
+    events->traces.push_back(PreparedTraceRow{
       .trace_id = trace.trace_id,
       .root_account = trace.root_account,
       .external_hash = trace.external_hash,
@@ -776,150 +744,49 @@ void insert_messages(PostgresTableTarget txn, const std::vector<InsertTaskStruct
   }
 }
 
-void insert_jetton_transfers(PostgresTableTarget txn, const HistoryEvents& events, bool with_copy) {
-  std::initializer_list<std::string_view> columns = {
+void insert_events(PostgresTableTarget txn, const HistoryEvents& events, bool with_copy) {
+  auto insert = [&](std::string_view table, const auto& rows, bool copy,
+                    std::initializer_list<std::string_view> columns) {
+    // The synchronous target opens COPY as soon as the stream is constructed.
+    if (rows.empty()) return;
+    PopulateTableStream stream(txn, table, columns, 1000, copy);
+    if (!copy) stream.setConflictDoNothing();
+    for (const auto& row : rows) stream.insert_row(row);
+    stream.finish();
+  };
+
+  insert("jetton_transfers", events.jetton_transfers, with_copy, {
     "tx_hash", "tx_lt", "tx_now", "tx_aborted", "mc_seqno", "query_id", "amount", "source", "destination", "jetton_wallet_address",
     "jetton_master_address", "response_destination", "custom_payload", "forward_ton_amount", "forward_payload", "trace_id"
-  };
-  PopulateTableStream stream(txn, "jetton_transfers", columns, 1000, with_copy);
-  if (!with_copy) {
-    stream.setConflictDoNothing();
-  }
-
-  for (const auto& row : events.jetton_transfers) {
-    stream.insert_row(row);
-  }
-  stream.finish();
-}
-
-void insert_dns_auction_events(PostgresTableTarget txn, const std::vector<InsertTaskStruct>& tasks) {
-  PopulateTableStream stream(txn, "dns_auction_events", {
-      "tx_hash", "tx_lt", "tx_now", "mc_seqno", "nft_item_address", "claimed", "released",
-      "bidder", "bid_amount", "opens", "auction_end_time", "outbid_address", "refund_amount"}, 1000, false);
-  stream.setConflictDoNothing();
-  for (const auto& task : tasks) {
-    for (const auto& event : task.parsed_block_->get_events<schema::DnsAuctionEvent>()) {
-      const auto& bid = event.bid;
-      const auto* outbid = bid && bid->outbid ? &*bid->outbid : nullptr;
-      stream.insert_row(std::make_tuple(
-          event.transaction_hash, event.transaction_lt, event.transaction_now, task.mc_seqno_,
-          event.nft_item_address, event.claim, event.release,
-          bid ? std::optional{bid->bidder} : std::nullopt,
-          bid ? std::optional{bid->amount->to_dec_string()} : std::nullopt,
-          bid ? bid->opens : std::nullopt, bid ? bid->auction_end_time : std::nullopt,
-          outbid ? std::optional{outbid->address} : std::nullopt,
-          outbid ? std::optional{outbid->amount->to_dec_string()} : std::nullopt));
-    }
-  }
-  stream.finish();
-}
-
-void insert_nominator_pool_events(PostgresTableTarget txn, const std::vector<InsertTaskStruct>& tasks, bool with_copy) {
-  std::initializer_list<std::string_view> columns = {
+  });
+  insert("jetton_burns", events.jetton_burns, with_copy, {
+    "tx_hash", "tx_lt", "tx_now", "tx_aborted", "mc_seqno", "query_id", "owner", "jetton_wallet_address", "jetton_master_address",
+    "amount", "response_destination", "custom_payload", "trace_id"
+  });
+  insert("nft_transfers", events.nft_transfers, with_copy, {
+    "tx_hash", "tx_lt", "tx_now", "tx_aborted", "mc_seqno", "query_id", "nft_item_address", "nft_item_index", "nft_collection_address",
+    "old_owner", "new_owner", "response_destination", "custom_payload", "forward_amount", "forward_payload", "trace_id"
+  });
+  insert("dns_auction_events", events.dns_auction_events, false, {
+    "tx_hash", "tx_lt", "tx_now", "mc_seqno", "nft_item_address", "claimed", "released",
+    "bidder", "bid_amount", "opens", "auction_end_time", "outbid_address", "refund_amount"
+  });
+  insert("nominator_pool_events", events.nominator_pool_events, with_copy, {
     "tx_hash", "tx_lt", "tx_now", "mc_seqno", "trace_id", "pool_address", "nominator_address",
     "event_index", "event_type", "amount", "balance_delta", "pending_balance_delta",
     "balance_before", "balance_after", "pending_balance_before", "pending_balance_after",
     "withdraw_request_before", "withdraw_request_after"
-  };
-  PopulateTableStream stream(txn, "nominator_pool_events", columns, 1000, with_copy);
-  if (!with_copy) {
-    stream.setConflictDoNothing();
-  }
-
-  for (const auto& task : tasks) {
-    for (const auto& event : task.parsed_block_->get_events<schema::NominatorPoolEvent>()) {
-      auto tuple = std::make_tuple(
-        event.transaction_hash,
-        event.transaction_lt,
-        event.transaction_now,
-        event.mc_seqno,
-        event.trace_id,
-        event.pool_address,
-        event.nominator_address,
-        event.event_index,
-        event.event_type,
-        event.amount,
-        event.balance_delta,
-        event.pending_balance_delta,
-        event.balance_before,
-        event.balance_after,
-        event.pending_balance_before,
-        event.pending_balance_after,
-        event.withdraw_request_before,
-        event.withdraw_request_after
-      );
-      stream.insert_row(std::move(tuple));
-    }
-  }
-  stream.finish();
-}
-
-void insert_nominator_pool_validator_events(PostgresTableTarget txn, const std::vector<InsertTaskStruct>& tasks, bool with_copy) {
-  std::initializer_list<std::string_view> columns = {
+  });
+  insert("nominator_pool_validator_events", events.nominator_pool_validator_events, with_copy, {
     "tx_hash", "tx_lt", "tx_now", "mc_seqno", "pool_address", "validator_address",
     "event_type", "amount", "balance_delta", "balance_before", "balance_after",
     "query_id", "cycle_start", "validator_reward_share"
-  };
-  PopulateTableStream stream(txn, "nominator_pool_validator_events", columns, 1000, with_copy);
-  if (!with_copy) {
-    stream.setConflictDoNothing();
-  }
-
-  for (const auto& task : tasks) {
-    for (const auto& event : task.parsed_block_->get_events<schema::NominatorPoolValidatorEvent>()) {
-      auto tuple = std::make_tuple(
-        event.transaction_hash,
-        event.transaction_lt,
-        event.transaction_now,
-        event.mc_seqno,
-        event.pool_address,
-        event.validator_address,
-        event.event_type,
-        event.amount,
-        event.balance_delta,
-        event.balance_before,
-        event.balance_after,
-        event.query_id,
-        event.cycle_start,
-        event.validator_reward_share
-      );
-      stream.insert_row(std::move(tuple));
-    }
-  }
-  stream.finish();
-}
-
-void insert_validator_events(PostgresTableTarget txn, const std::vector<InsertTaskStruct>& tasks, bool with_copy) {
-  std::initializer_list<std::string_view> columns = {
+  });
+  insert("validator_events", events.validator_events, with_copy, {
     "tx_hash", "tx_lt", "tx_now", "mc_seqno", "event_type",
     "stake_holder_address", "validator_pubkey",
     "adnl_addr", "election_id", "query_id", "amount", "reason"
-  };
-  PopulateTableStream stream(txn, "validator_events", columns, 1000, with_copy);
-  if (!with_copy) {
-    stream.setConflictDoNothing();
-  }
-
-  for (const auto& task : tasks) {
-    for (const auto& event : task.parsed_block_->get_events<schema::ValidatorEvent>()) {
-      auto tuple = std::make_tuple(
-        event.transaction_hash,
-        event.transaction_lt,
-        event.transaction_now,
-        event.mc_seqno,
-        event.event_type,
-        event.stake_holder_address,
-        event.validator_pubkey,
-        event.adnl_addr,
-        event.election_id,
-        event.query_id,
-        event.amount,
-        event.reason
-      );
-      stream.insert_row(std::move(tuple));
-    }
-  }
-  stream.finish();
+  });
 }
 
 void insert_validator_snapshots(PostgresTableTarget txn, const std::vector<InsertTaskStruct>& tasks) {
@@ -1196,38 +1063,6 @@ void insert_validator_snapshots(PostgresTableTarget txn, const std::vector<Inser
 }
 
 
-void insert_jetton_burns(PostgresTableTarget txn, const HistoryEvents& events, bool with_copy) {
-  std::initializer_list<std::string_view> columns = {
-    "tx_hash", "tx_lt", "tx_now", "tx_aborted", "mc_seqno", "query_id", "owner", "jetton_wallet_address", "jetton_master_address",
-    "amount", "response_destination", "custom_payload", "trace_id"
-  };
-  PopulateTableStream stream(txn, "jetton_burns", columns, 1000, with_copy);
-  if (!with_copy) {
-    stream.setConflictDoNothing();
-  }
-
-  for (const auto& row : events.jetton_burns) {
-    stream.insert_row(row);
-  }
-  stream.finish();
-}
-
-void insert_nft_transfers(PostgresTableTarget txn, const HistoryEvents& events, bool with_copy) {
-  std::initializer_list<std::string_view> columns = {
-    "tx_hash", "tx_lt", "tx_now", "tx_aborted", "mc_seqno", "query_id", "nft_item_address", "nft_item_index", "nft_collection_address",
-    "old_owner", "new_owner", "response_destination", "custom_payload", "forward_amount", "forward_payload", "trace_id"
-  };
-  PopulateTableStream stream(txn, "nft_transfers", columns, 1000, with_copy);
-  if (!with_copy) {
-    stream.setConflictDoNothing();
-  }
-
-  for (const auto& row : events.nft_transfers) {
-    stream.insert_row(row);
-  }
-  stream.finish();
-}
-
 void insert_traces(PostgresTableTarget txn, const HistoryEvents& events, bool with_copy) {
   std::initializer_list<std::string_view> columns = { "trace_id", "root_account", "external_hash", "external_hash_norm", "mc_seqno_start", "mc_seqno_end",
     "start_lt", "start_utime", "end_lt", "end_utime", "msg_count", "tx_count" };
@@ -1259,13 +1094,7 @@ void populate_history(PostgresTableTarget txn, const std::vector<InsertTaskStruc
   insert_shard_state(txn, tasks, direct_copy);
   insert_transactions(txn, tasks, direct_copy);
   insert_messages(txn, tasks, direct_copy, bodies);
-  insert_jetton_transfers(txn, events, direct_copy);
-  insert_jetton_burns(txn, events, direct_copy);
-  insert_nft_transfers(txn, events, direct_copy);
-  insert_dns_auction_events(txn, tasks);
-  insert_nominator_pool_events(txn, tasks, direct_copy);
-  insert_nominator_pool_validator_events(txn, tasks, direct_copy);
-  insert_validator_events(txn, tasks, direct_copy);
+  insert_events(txn, events, direct_copy);
   insert_traces(txn, events, direct_copy);
   insert_validator_snapshots(txn, tasks);
 }
