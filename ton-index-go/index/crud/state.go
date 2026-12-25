@@ -38,6 +38,12 @@ func (db *DbClient) enrichPage(addresses []models.AccountAddress, settings model
 // QueryEnrichment reads both sets from one snapshot. Jetton notifications
 // include the wallet in the address book but omit it from metadata.
 func (db *DbClient) QueryEnrichment(book, metadata []models.AccountAddress, settings models.RequestSettings) (models.AddressBook, models.Metadata, error) {
+	if settings.NoAddressBook {
+		book = nil
+	}
+	if settings.NoMetadata {
+		metadata = nil
+	}
 	sameAddresses := slices.Equal(book, metadata)
 	book = uniqueAccountAddresses(book)
 	if sameAddresses {
@@ -45,7 +51,7 @@ func (db *DbClient) QueryEnrichment(book, metadata []models.AccountAddress, sett
 	} else {
 		metadata = uniqueAccountAddresses(metadata)
 	}
-	if (settings.NoAddressBook || len(book) == 0) && (settings.NoMetadata || len(metadata) == 0) {
+	if len(book) == 0 && len(metadata) == 0 {
 		return models.AddressBook{}, models.Metadata{}, nil
 	}
 	if db == nil || db.StatePool == nil {
@@ -60,6 +66,16 @@ func (db *DbClient) QueryEnrichment(book, metadata []models.AccountAddress, sett
 }
 
 func uniqueAccountAddresses(addresses []models.AccountAddress) []models.AccountAddress {
+	if len(addresses) == 0 {
+		return nil
+	}
+	if len(addresses) == 1 {
+		if addresses[0].IsAddressNone() {
+			return nil
+		}
+		// Metadata may append jetton masters. Keep the caller's backing array intact.
+		return slices.Clip(addresses)
+	}
 	seen := make(map[models.AccountAddress]bool, len(addresses))
 	list := make([]models.AccountAddress, 0, len(addresses))
 	for _, a := range addresses {

@@ -1662,6 +1662,8 @@ func GetV2WalletInformation(c *fiber.Ctx) error {
 	var res *models.V2WalletInformation
 	if !use_v2 {
 		account_req := models.AccountRequest{AccountAddress: []models.AccountAddress{acc_req.AccountAddress}}
+		request_settings.NoAddressBook = true
+		request_settings.NoMetadata = true
 		loc, _, _, err := pool.QueryWalletStates(account_req, request_settings)
 		if err != nil {
 			return err
@@ -1736,6 +1738,8 @@ func GetV2AddressInformation(c *fiber.Ctx) error {
 		res = loc
 	} else {
 		account_req := models.AccountRequest{AccountAddress: []models.AccountAddress{acc_req.AccountAddress}}
+		request_settings.NoAddressBook = true
+		request_settings.NoMetadata = true
 		loc, _, _, err := pool.QueryAccountStates(account_req, request_settings)
 		if err != nil {
 			return err

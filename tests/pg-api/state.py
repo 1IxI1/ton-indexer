@@ -5,7 +5,7 @@ import json
 import os
 import time
 
-from history import ACCOUNT, BOC, api, block, database, key, state_fixture
+from history import ACCOUNT, BOC, ZERO_HASH, api, block, database, key, state_fixture
 
 
 def addr(n):
@@ -215,6 +215,26 @@ def check_wallet(get, published=True):
     assert wallet["pq_keys_published"] is published
 
 
+def check_account_information(db, get):
+    db.execute("""INSERT INTO latest_account_states(source_mc_seqno,account,hash,balance,account_status,
+        last_trans_hash,last_trans_lt,code_hash,data_boc) VALUES (104,%s,%s,7,'active',%s,104,%s,%s)""",
+               (MASTER, key(35), key(104), key(36), BOC))
+    active = dict(status="active", balance=str(BIG), last_transaction_hash=key(104), last_transaction_lt="104")
+    missing = dict(status="uninit", balance="0", last_transaction_hash=ZERO_HASH, last_transaction_lt="0")
+    with db.transaction():
+        # Any address book or metadata query would block until the request times out.
+        db.execute("LOCK TABLE dns_entries, jetton_wallets, address_metadata IN ACCESS EXCLUSIVE MODE")
+        assert get("walletInformation", address=ACCOUNT) == dict(
+            active, wallet_type="wallet v5 r1", seqno=1, wallet_id=2147483409)
+        assert get("addressInformation", address=ACCOUNT) == dict(active, code=BOC, data=DATA, frozen_hash=None)
+        assert get("walletInformation", address=MASTER, use_v2=False, status=409) == {"error": "not a wallet"}
+        assert get("addressInformation", address=MASTER, use_v2=False) == dict(
+            active, balance="7", code=None, data=BOC, frozen_hash=None)
+        assert get("walletInformation", address=addr(32)) == missing
+        assert get("addressInformation", address=addr(32)) == dict(missing, code=None, data=None, frozen_hash=None)
+    db.execute("DELETE FROM latest_account_states WHERE account=%s", (MASTER,))
+
+
 def check_history(get, height):
     for path, table, asset in [("jetton/transfers", "jetton_transfers", MASTER),
                                ("jetton/burns", "jetton_burns", MASTER), ("nft/transfers", "nft_transfers", ITEM)]:
@@ -364,6 +384,7 @@ def run(role, archive=False):
             history.execute("ALTER TABLE _ton_hot_cold_split RENAME TO unpublished")
         with api(pg, state_pg, hot_pg, extra_args=["-dns-self-assigned-only"]) as get:
             check_state(get)
+            check_account_information(state, get)
             check_wallet(get)
             check_history(get, 100)
             if role == "hot":
