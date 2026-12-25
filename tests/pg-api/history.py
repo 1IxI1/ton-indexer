@@ -199,7 +199,7 @@ def block(db, height, hot):
     db.execute("""INSERT INTO messages(tx_hash,tx_lt,mc_seqno,msg_hash,direction,destination,created_at,
         value,fwd_fee,ihr_fee,extra_flags,import_fee,body_hash,init_state_hash,trace_id)
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-        (h, height, height, key(height + 1000), "out" if height == 103 else "in", ACCOUNT, ts,
+        (h, height, height, key(height + 1000), "out" if height == 103 else "in", ACCOUNT, ts if height == 103 else None,
          fee, fee, fee, fee, fee, EMPTY, BODY, trace))
     if height == 100:
         db.execute("""UPDATE transactions SET descr='tick_tock', compute_skipped=false,
@@ -230,9 +230,12 @@ def block(db, height, hot):
             (h, height, height, key(900), "out" if height == 101 else "in", ACCOUNT, ACCOUNT, BODY, EMPTY,
              trace, MAX_GRAMS, 2**64, 2**63))
     if height == 104:
-        for n in (903, 904):
-            db.execute("""INSERT INTO messages(tx_hash,tx_lt,mc_seqno,msg_hash,direction,source,body_hash,trace_id)
-                VALUES (%s,104,104,%s,'out',%s,%s,%s)""", (h, key(n), ACCOUNT, EMPTY, trace))
+        # Two external-out logs in the same second, with opposite hash and LT orders.
+        logs = sorted((key(903), key(904)), key=b64decode, reverse=True)
+        for lt, msg in enumerate(logs, start=105):
+            db.execute("""INSERT INTO messages(tx_hash,tx_lt,mc_seqno,msg_hash,direction,source,body_hash,trace_id,
+                created_lt,created_at) VALUES (%s,104,104,%s,'out',%s,%s,%s,%s,%s)""",
+                       (h, msg, ACCOUNT, EMPTY, trace, lt, ts))
     if hot:
         db.execute("INSERT INTO message_contents_hot VALUES (%s,%s,%s)", (height, BODY, BOC))
     staking_events(db, height)
@@ -351,6 +354,13 @@ def check_amounts(get, txs):
     check_delta(-linked - 4 * 2**64, 3 * 2**64, trace_id=key(101))
 
 
+def check_message_links(get):
+    for direction, received, sent in ((None, key(103), key(101)), ("in", key(103), None), ("out", None, key(101))):
+        pair, = get("messages", msg_hash=key(900), direction=direction)["messages"]
+        assert (pair.get("in_msg_tx_hash"), pair.get("out_msg_tx_hash")) == (received, sent)
+        assert pair["message_content"]["body"] == BOC
+
+
 def check_complete(get):
     assert get("masterchainInfo")["last"]["seqno"] == 104
     block, = get("blocks", root_hash=key(103))["blocks"]
@@ -391,8 +401,17 @@ def check_complete(get):
         assert msg["value_extra_currencies"] == (None if fee is None else extra)
         for field in ("value", "fwd_fee", "ihr_fee", "import_fee", "extra_flags"):
             assert msg[field] == (str(fee) if fee is not None else None), (field, msg[field])
-    pair, = get("messages", msg_hash=key(900))["messages"]
-    assert pair["in_msg_tx_hash"] == key(103) and pair["out_msg_tx_hash"] == key(101)
+    check_message_links(get)
+    external, = get("messages", msg_hash=key(1100), only_externals=True)["messages"]
+    assert external["in_msg_tx_hash"] == key(100)
+    assert external["created_lt"] is None and external["created_at"] is None
+    logs = dict(msg_hash=[key(903), key(904)], sort="desc", limit=1)
+    assert not get("messages", **logs, only_externals=True)["messages"]
+    assert get("messages", **logs, exclude_externals=True)["messages"][0]["created_lt"] == "106"
+    for bound in ("start_utime", "end_utime"):
+        row, = get("messages", **logs, exclude_externals=True, **{bound: 2**31 + 104})["messages"]
+        assert row["created_lt"] == "105"
+    get("messages", only_externals=True, start_lt=0, direction="invalid", status=422)
     assert len(get("transactionsByMessage", msg_hash=key(900))["transactions"]) == 2
     adjacent, = get("adjacentTransactions", hash=key(101))["transactions"]
     assert adjacent["hash"] == key(103)
@@ -663,6 +682,8 @@ def main():
             check_comment(page[0]["out_msgs"][0])
             older, = get("messages", msg_hash=key(1100))["messages"]
             assert older["init_state"]["body"] == BOC
+            # Only cold has the send at 101; only hot has finalized the receive at 103.
+            check_message_links(get)
             for endpoint in ("traces", "actions"):
                 row, = get(endpoint, limit=5)[endpoint]
                 assert row["trace_id"] == key(100)

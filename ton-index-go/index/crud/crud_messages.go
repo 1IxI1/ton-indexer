@@ -1,6 +1,8 @@
 package crud
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
 	"log"
 	"strings"
@@ -65,17 +67,12 @@ func messagesQueryParts(req models.MessageRequest, sortOrder string) msgQueryPar
 		filter_list = append(filter_list, fmt.Sprintf("M.body_hash = '%s'", v.FilterString()))
 	}
 
-	orderCol := messageOrderLtExpr
-	orderByNow := false
+	orderByNow := utime_req.StartUtime != nil || utime_req.EndUtime != nil
 	if v := utime_req.StartUtime; v != nil {
 		filter_list = append(filter_list, fmt.Sprintf("M.created_at >= %d", *v))
-		orderCol = "M.created_at"
-		orderByNow = true
 	}
 	if v := utime_req.EndUtime; v != nil {
 		filter_list = append(filter_list, fmt.Sprintf("M.created_at <= %d", *v))
-		orderCol = "M.created_at"
-		orderByNow = true
 	}
 	hasLtBounds := lt_req.StartLt != nil || lt_req.EndLt != nil
 	if hasLtBounds {
@@ -97,8 +94,8 @@ func messagesQueryParts(req models.MessageRequest, sortOrder string) msgQueryPar
 		filter_list = append(filter_list, "M.created_lt is NULL")
 	}
 
-	// Lead LT ordering with equality-constrained columns so each query shape
-	// exactly matches one of the composite COALESCE(created_lt, tx_lt) indexes.
+	// Lead LT ordering with equality-constrained columns to match the
+	// prefixes of the composite COALESCE(created_lt, tx_lt) indexes.
 	orderCols := []string{}
 	if !orderByNow {
 		switch {
@@ -112,22 +109,31 @@ func messagesQueryParts(req models.MessageRequest, sortOrder string) msgQueryPar
 			orderCols = append(orderCols, "M.opcode")
 		}
 	}
-	orderCols = append(orderCols, orderCol, "M.msg_hash")
-	for i := range orderCols {
-		orderCols[i] += " " + sortOrder
+	// Both SELECTs and the hot/cold merge must agree even when the same
+	// message hash occurs in multiple traces.
+	orderBy := func(cols []string, lt string) string {
+		if orderByNow {
+			cols = append(cols, "M.created_at", "M.msg_hash")
+		} else {
+			cols = append(cols, lt, "M.msg_hash")
+		}
+		if len(req.MessageHash) > 0 {
+			if orderByNow {
+				cols = append(cols, lt)
+			}
+			cols = append(cols, "M.trace_id")
+		}
+		for i := range cols {
+			cols[i] += " " + sortOrder
+		}
+		return " order by " + strings.Join(cols, ", ")
 	}
-
-	outerOrderCol := "M.tx_lt"
-	if orderByNow {
-		outerOrderCol = "M.created_at"
-	}
-	outerOrder := fmt.Sprintf(" order by %s %s, M.msg_hash %s", outerOrderCol, sortOrder, sortOrder)
 
 	return msgQueryParts{
 		filterList: filter_list,
 		args:       args,
-		orderBy:    " order by " + strings.Join(orderCols, ", "),
-		outerOrder: outerOrder,
+		orderBy:    orderBy(orderCols, messageOrderLtExpr),
+		outerOrder: orderBy(nil, "M.tx_lt"),
 		orderByNow: orderByNow,
 	}
 }
@@ -190,19 +196,81 @@ func messageOrderKey(orderByNow bool) func(*models.Message) *uint64 {
 	}
 }
 
-// trace_id distinguishes grouped rows when the same message appears in multiple traces.
-type messageKey struct {
-	msgHash  models.HashType
-	orderKey int64
-	traceId  models.HashType
+// PostgreSQL orders tonhash by its bytes. Decode only on a sort-key tie.
+func compareMessageHashes(a, b models.HashType) (int, error) {
+	if a == b {
+		return 0, nil
+	}
+	left, err := models.ParseHashBytes(string(a))
+	if err != nil {
+		return 0, err
+	}
+	right, err := models.ParseHashBytes(string(b))
+	if err != nil {
+		return 0, err
+	}
+	return bytes.Compare(left, right), nil
 }
 
-func messageMergeKey(m *models.Message) messageKey {
-	var tid models.HashType
-	if m.TraceId != nil {
-		tid = *m.TraceId
+func compareMessageGroups(a, b *models.Message, byTime bool) (int, error) {
+	left, right := a.TxLt, b.TxLt
+	if byTime {
+		// The created_at bounds exclude NULLs on both sides.
+		left, right = int64(*a.CreatedAt), int64(*b.CreatedAt)
 	}
-	return messageKey{m.MsgHash, m.TxLt, tid}
+	if left != right {
+		return cmp.Compare(left, right), nil
+	}
+	if a.MsgHash != b.MsgHash {
+		return compareMessageHashes(a.MsgHash, b.MsgHash)
+	}
+	if a.TxLt != b.TxLt {
+		return cmp.Compare(a.TxLt, b.TxLt), nil
+	}
+	// Indexed messages always have a non-NULL trace_id.
+	return compareMessageHashes(*a.TraceId, *b.TraceId)
+}
+
+// Each database already groups and orders its prefix. Consume equal groups
+// together so they count once toward the offset as well as the page size.
+func mergeMessagePage(hot, cold []models.Message, w routeWindow, offset, limit int) ([]models.Message, error) {
+	page := make([]models.Message, 0, min(limit, len(hot)+len(cold)))
+	for len(hot) > 0 && len(cold) > 0 && len(page) < limit {
+		order, err := compareMessageGroups(&hot[0], &cold[0], w.orderByNow)
+		if err != nil {
+			return nil, err
+		}
+		if w.sortDesc {
+			order = -order
+		}
+		var m models.Message
+		if order > 0 {
+			m, cold = cold[0], cold[1:]
+		} else {
+			m, hot = hot[0], hot[1:]
+		}
+		if order == 0 {
+			// Retention can remove the send from hot, while either
+			// worker may still be catching up to the receive.
+			if m.InMsgTxHash == nil {
+				m.InMsgTxHash = cold[0].InMsgTxHash
+			}
+			if m.OutMsgTxHash == nil {
+				m.OutMsgTxHash = cold[0].OutMsgTxHash
+			}
+			cold = cold[1:]
+		}
+		if offset > 0 {
+			offset--
+			continue
+		}
+		page = append(page, m)
+	}
+	tail := hot
+	if len(tail) == 0 {
+		tail = cold
+	}
+	return append(page, slicePage(tail, offset, limit-len(page))...), nil
 }
 
 func messageRouteWindow(req models.MessageRequest, parts msgQueryParts, sortOrder string) routeWindow {
@@ -223,27 +291,15 @@ func queryMessagesRouted(
 	parts msgQueryParts,
 	sortOrder string,
 	offset, limit int,
-	settings models.RequestSettings,
+	fetch func(conn *pgxpool.Conn, offset, limit int) ([]models.Message, error),
 ) ([]models.Message, error) {
 	w := messageRouteWindow(req, parts, sortOrder)
-	idRoute, singleLeg := idSingleLeg(w, fc.split, fc.utimeMargin)
-	byHash := fc.federated && len(req.MessageHash) > 0 && offset+limit <= idMergeMaxRows
-	fetch := func(conn *pgxpool.Conn, offset, limit int) ([]models.Message, error) {
-		page := parts
-		if byHash && !singleLeg && conn == fc.hotConn {
-			// Below the split hot may have kept only the receiving transaction.
-			page.filterList = append(page.filterList, fmt.Sprintf("%s >= %d", messageOrderLtExpr, fc.split.Lt))
+	if fc.federated && len(req.MessageHash) > 0 && offset+limit <= idMergeMaxRows {
+		idRoute, singleLeg := idSingleLeg(w, fc.split, fc.utimeMargin)
+		// The LT predicate still applies when a time bound selects created_at ordering.
+		if w.startLt != nil && *w.startLt >= fc.split.Lt {
+			idRoute, singleLeg = routeHot, true
 		}
-		query := buildMessagesOffsetQuery(page, offset, limit, fc.hotContents(conn))
-		if settings.DebugRequest {
-			log.Println("Debug query:", query)
-		}
-		ctx, cancel := requestContext(settings)
-		defer cancel()
-		return rowdata.QueryMessages(ctx, conn, query, parts.args...)
-	}
-
-	if byHash {
 		if singleLeg {
 			msgs, _, err := routedPage(fc, idRoute,
 				func(conn *pgxpool.Conn) ([]models.Message, error) { return fetch(conn, offset, limit) },
@@ -251,14 +307,23 @@ func queryMessagesRouted(
 			return msgs, err
 		}
 
-		desc := sortOrder == "desc"
-		msgs, err := hotThenCold(fc, -1,
-			func(conn *pgxpool.Conn) ([]models.Message, error) { return fetch(conn, 0, offset+limit) },
-			messageMergeKey, &desc)
+		// Keep receives in hot even if their creation LT precedes the split.
+		read := func(cold bool) ([]models.Message, error) {
+			conn, err := fc.conn(cold)
+			if err != nil {
+				return nil, err
+			}
+			return fetch(conn, 0, offset+limit)
+		}
+		hot, hotErr := read(false)
+		cold, err := read(true)
 		if err != nil {
 			return nil, err
 		}
-		return slicePage(msgs, offset, limit), nil
+		if hotErr != nil {
+			return slicePage(cold, offset, limit), nil
+		}
+		return mergeMessagePage(hot, cold, w, offset, limit)
 	}
 
 	// Single pool: read cold directly, no classification.
@@ -305,15 +370,29 @@ func (db *DbClient) QueryMessages(
 		}
 	}
 
-	parts := messagesQueryParts(req, sortOrder)
+	// External-in messages have neither created_lt nor created_at.
+	if req.OnlyExternals != nil && *req.OnlyExternals &&
+		(req.StartLt != nil || req.EndLt != nil || req.StartUtime != nil || req.EndUtime != nil) {
+		return []models.Message{}, models.AddressBook{}, models.Metadata{}, nil
+	}
 
+	parts := messagesQueryParts(req, sortOrder)
 	fc, release, err := db.acquireFedForRequest(settings)
 	if err != nil {
 		return nil, nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 	defer release()
 
-	msgs, err := queryMessagesRouted(fc, req, parts, sortOrder, offset, int(limit), settings)
+	fetch := func(conn *pgxpool.Conn, offset, limit int) ([]models.Message, error) {
+		query := buildMessagesOffsetQuery(parts, offset, limit, fc.hotContents(conn))
+		if settings.DebugRequest {
+			log.Println("Debug query:", query)
+		}
+		ctx, cancel := requestContext(settings)
+		defer cancel()
+		return rowdata.QueryMessages(ctx, conn, query, parts.args...)
+	}
+	msgs, err := queryMessagesRouted(fc, req, parts, sortOrder, offset, int(limit), fetch)
 	if err != nil {
 		return nil, nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}

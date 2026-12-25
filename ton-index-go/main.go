@@ -489,19 +489,19 @@ func GetTransactionsByMessage(c *fiber.Ctx) error {
 // @failure		400	{object}	models.RequestError
 // @param msg_hash query []string false "Message hash. Acceptable in hex, base64 and base64url forms." collectionFormat(multi)
 // @param body_hash query string false "Hash of message body."
-// @param source query string false "The source account address. Can be sent in hex, base64 or base64url form. Use value `null` to get external messages."
-// @param destination query string false "The destination account address. Can be sent in hex, base64 or base64url form. Use value `null` to get log messages."
+// @param source query string false "The source account address. Can be sent in hex, base64 or base64url form. Use `null` for external-in messages."
+// @param destination query string false "The destination account address. Can be sent in hex, base64 or base64url form. Use `null` for external-out messages (logs)."
 // @param opcode query string false "Opcode of message in hex or signed 32-bit decimal form."
 // @param start_utime query int32 false "Query messages with `created_at >= start_utime`." minimum(0)
-// @param end_utime query int32 false "Query messages with `created_at >= start_utime`." minimum(0)
+// @param end_utime query int32 false "Query messages with `created_at <= end_utime`." minimum(0)
 // @param start_lt query int64 false "Query messages with `created_lt >= start_lt`." minimum(0)
 // @param end_lt query int64 false "Query messages with `created_lt <= end_lt`." minimum(0)
 // @param direction query string false "Direction of message." Enums(in, out)
-// @param exclude_externals query bool false "Exclude external messages."
-// @param only_externals query bool false "Return only external messages."
+// @param exclude_externals query bool false "Exclude external-in messages. External-out messages (logs) remain eligible."
+// @param only_externals query bool false "Return only external-in messages. They have no `created_lt` or `created_at`, so any LT or Unix time bound yields an empty page."
 // @param limit query int32 false "Limit number of queried rows. Use with *offset* to batch read." minimum(1) maximum(1000) default(10)
 // @param offset query int32 false "Skip first N rows. Use with *limit* to batch read." minimum(0) default(0)
-// @param sort query string false "Sort messages by effective LT: `created_lt` for internal/external-out messages and the receiving transaction LT for external-in messages." Enums(asc, desc) default(desc)
+// @param sort query string false "With `start_utime` or `end_utime`, sort by `created_at`. Otherwise sort by `created_lt` for internal and external-out messages or by the receiving transaction LT for external-in messages. Break ties by `msg_hash` in the same direction." Enums(asc, desc) default(desc)
 // @router			/api/v3/messages [get]
 // @security		APIKeyHeader
 // @security		APIKeyQuery
@@ -510,6 +510,9 @@ func GetMessages(c *fiber.Ctx) error {
 	req := models.MessageRequest{}
 	if err := c.QueryParser(&req); err != nil {
 		return models.IndexError{Code: 422, Message: err.Error()}
+	}
+	if err := validateDirection(req.Direction); err != nil {
+		return err
 	}
 	if req.LegacyMessageHash != nil && len(req.LegacyMessageHash) > 0 {
 		if req.MessageHash != nil && len(req.MessageHash) > 0 {
