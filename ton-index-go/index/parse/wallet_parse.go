@@ -4,9 +4,28 @@ import (
 	b64 "encoding/base64"
 	"log"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
+
+// ScanWalletAccount reads the fields used by ParseWalletState. Only the
+// address book needs the optional method IDs for interface detection.
+func ScanWalletAccount(row pgx.Row, withMethods bool) (*models.AccountStateFull, error) {
+	var state models.AccountStateFull
+	fields := []any{&state.AccountAddress, &state.Balance, &state.BalanceExtraCurrencies,
+		&state.AccountStatus, &state.LastTransactionHash, &state.LastTransactionLt,
+		&state.CodeHash, &state.DataBoc, &state.ContractMethods}
+	if !withMethods {
+		fields = fields[:len(fields)-1]
+	}
+	if err := row.Scan(fields...); err != nil {
+		return nil, err
+	}
+	state.BalanceExtraCurrencies = currenciesOrEmpty(state.BalanceExtraCurrencies)
+	trimQuotes((*string)(state.DataBoc))
+	return &state, nil
+}
 
 // Parse wallet info
 type walletInfoParserFunc func(string, *models.WalletState) error
@@ -52,17 +71,26 @@ func ParseWalletV5(data string, state *models.WalletState) error {
 	if err != nil {
 		return err
 	}
-	if c, err := cell.FromBOC(boc); err == nil {
-		l := c.BeginParse()
-		state.IsSignatureAllowed = new(bool)
-		state.Seqno = new(int64)
-		state.WalletId = new(int64)
-		*state.IsSignatureAllowed = l.MustLoadBoolBit()
-		*state.Seqno = int64(l.MustLoadUInt(32))
-		*state.WalletId = int64(l.MustLoadUInt(32))
-	} else {
+	c, err := cell.FromBOC(boc)
+	if err != nil {
 		return err
 	}
+	l := c.BeginParse()
+	allowed, err := l.LoadUInt(1)
+	if err != nil {
+		return err
+	}
+	seqno, err := l.LoadUInt(32)
+	if err != nil {
+		return err
+	}
+	walletID, err := l.LoadUInt(32)
+	if err != nil {
+		return err
+	}
+	state.IsSignatureAllowed = new(allowed != 0)
+	state.Seqno = new(int64(seqno))
+	state.WalletId = new(int64(walletID))
 	return nil
 }
 
@@ -119,7 +147,10 @@ var walletParsersMap = map[string]walletInfoParser{
 	"hNr6RJ+Ypph3ibojI1gHK8D3bcRSQAKl0JGLmnXS1Zk=": {Name: "wallet v3 r2", ParseFunc: ParseWalletV3},
 	"ZN1UgFUixb6KnbWc6gEFzPDQh4bKeb64y3nogKjXMi0=": {Name: "wallet v4 r1", ParseFunc: ParseWalletV3},
 	"/rX/aCDi/w2Ug+fg1iyBfYRniftK5YDIeIZtlZ2r1cA=": {Name: "wallet v4 r2", ParseFunc: ParseWalletV3},
+	// The first hash is the library reference to the second (inline code).
+	// Both forms of V5 Beta use the same persistent data.
 	"89fKU0k97trCizgZhqhJQDy6w9LFhHea8IEGWvCsS5M=": {Name: "wallet v5 beta", ParseFunc: ParseWalletV5},
+	"5M87L0xtamHqDytUR9JmeFsmrzY32y3u5rzRqoJvNBI=": {Name: "wallet v5 beta", ParseFunc: ParseWalletV5},
 	"IINLe3KxEhR+Gy+0V7hOdNGjDwT3N9T2KmaOlVLSty8=": {Name: "wallet v5 r1", ParseFunc: ParseWalletV5},
 	"kUmuUcHkaJcQzr94MCl7Fqz7rbNjqSClN4k+f/7sp2g=": {Name: "tg-wallet", ParseFunc: ParseWalletTg},
 	"4wkRQgvvEZHAnc5Yud8rTKTC2cODzDtqkRcDSf+nDiw=": {Name: "tg-wallet", ParseFunc: ParseWalletTg},

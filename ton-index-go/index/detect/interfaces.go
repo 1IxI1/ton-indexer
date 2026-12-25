@@ -1,16 +1,18 @@
 package detect
 
 import (
-	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
+	"encoding/binary"
 	"slices"
 	"sort"
 	"sync"
 
+	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/xssnick/tonutils-go/tlb"
 )
 
 var (
 	interfacesCache []Interface
+	interfaceByHash map[string]string
 	interfacesOnce  sync.Once
 )
 
@@ -893,6 +895,15 @@ func getInterfaces() []Interface {
 				},
 			},
 		}
+		interfaceByHash = make(map[string]string)
+		for _, iface := range interfacesCache {
+			for _, hash := range iface.CodeHashes {
+				// Preserve the first match in registry order.
+				if _, exists := interfaceByHash[hash]; !exists {
+					interfaceByHash[hash] = iface.Name
+				}
+			}
+		}
 	})
 	return interfacesCache
 }
@@ -913,24 +924,25 @@ var exoticContractMethods = map[string][]uint32{
 }
 
 func DetectInterface(codeHash string, methodIDs []uint32) []string {
-	var matchingInterfaces []string
+	return detectInterface(codeHash, methodIDs, matchMethods)
+}
+
+type methodMatcher func([]Interface, []uint32) []string
+
+func detectInterface(codeHash string, methodIDs []uint32, match methodMatcher) []string {
 	interfaces := getInterfaces()
-
-	// first check code hash matches
-	if codeHash != "" {
-		for _, iface := range interfaces {
-			if slices.Contains(iface.CodeHashes, codeHash) {
-				return []string{iface.Name} // exact match, return immediately
-			}
-		}
+	if name, ok := interfaceByHash[codeHash]; ok {
+		return []string{name}
 	}
-
-	// if no code hash match, check methods
 	if len(methodIDs) == 0 {
 		return []string{}
 	}
+	return match(interfaces, methodIDs)
+}
 
-	methodSet := make(map[uint32]bool)
+func matchMethods(interfaces []Interface, methodIDs []uint32) []string {
+	var matchingInterfaces []string
+	methodSet := make(map[uint32]bool, len(methodIDs))
 	for _, id := range methodIDs {
 		methodSet[id] = true
 	}
@@ -957,7 +969,27 @@ func DetectInterface(codeHash string, methodIDs []uint32) []string {
 	return matchingInterfaces
 }
 
+// Once exact matches have been ruled out, only the method IDs matter. Keep
+// the cache local to one batch and give each caller its own result slice.
+func cachedMethodMatcher(match methodMatcher) methodMatcher {
+	cache := make(map[string][]string)
+	var key []byte
+	return func(interfaces []Interface, methodIDs []uint32) []string {
+		key = key[:0]
+		for _, id := range methodIDs {
+			key = binary.LittleEndian.AppendUint32(key, id)
+		}
+		names, ok := cache[string(key)]
+		if !ok {
+			names = match(interfaces, methodIDs)
+			cache[string(key)] = names
+		}
+		return slices.Clone(names)
+	}
+}
+
 func MarkAccountStates(states []models.AccountStateFull) error {
+	match := cachedMethodMatcher(matchMethods)
 	for i := range states {
 		var methods []uint32
 		if states[i].ContractMethods != nil {
@@ -973,7 +1005,7 @@ func MarkAccountStates(states []models.AccountStateFull) error {
 				states[i].ContractMethods = &methods
 			}
 		}
-		interfaces := DetectInterface(codeHash, methods)
+		interfaces := detectInterface(codeHash, methods, match)
 		states[i].Interfaces = &interfaces
 	}
 	return nil

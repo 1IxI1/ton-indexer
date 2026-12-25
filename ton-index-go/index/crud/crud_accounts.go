@@ -10,18 +10,28 @@ import (
 	"github.com/toncenter/ton-indexer/ton-index-go/index/rowdata"
 )
 
-func buildAccountStatesQuery(req models.AccountRequest, walletOnly bool) string {
-	bocs := "NULL, NULL"
-	from := `latest_account_states A LEFT JOIN contract_methods C ON A.code_hash = C.code_hash`
+func buildAccountStatesQuery(req models.AccountRequest, walletOnly, withMethods bool) string {
+	var columns string
+	from := `latest_account_states A`
 	if walletOnly {
-		bocs = "A.data_boc, NULL"
-	} else if req.IncludeBOC == nil || *req.IncludeBOC {
-		bocs = "A.data_boc, B.code_boc"
-		from += ` LEFT JOIN account_codes B ON A.code_hash = B.code_hash`
+		// Wallet parsing needs data even when include_boc is false.
+		columns = `A.account, A.balance, A.balance_extra_currencies, A.account_status,
+			A.last_trans_hash, A.last_trans_lt, A.code_hash, A.data_boc`
+	} else {
+		columns = `A.account, A.hash, A.balance, A.balance_extra_currencies, A.account_status,
+			A.frozen_hash, A.last_trans_hash, A.last_trans_lt, A.data_hash, A.code_hash`
+		if req.IncludeBOC == nil || *req.IncludeBOC {
+			columns += `, A.data_boc, B.code_boc`
+			from += ` LEFT JOIN account_codes B ON A.code_hash = B.code_hash`
+		} else {
+			columns += `, NULL, NULL`
+		}
 	}
-	query := `SELECT A.account, A.hash, A.balance, A.balance_extra_currencies, A.account_status,
-		A.frozen_hash, A.last_trans_hash, A.last_trans_lt, A.data_hash, A.code_hash, ` +
-		bocs + `, C.methods FROM ` + from
+	if withMethods {
+		columns += `, C.methods`
+		from += ` LEFT JOIN contract_methods C ON A.code_hash = C.code_hash`
+	}
+	query := `SELECT ` + columns + ` FROM ` + from
 	var filters []string
 	if f := filterByArray("A.account", req.AccountAddress); f != "" {
 		filters = append(filters, f)
@@ -38,7 +48,12 @@ func buildAccountStatesQuery(req models.AccountRequest, walletOnly bool) string 
 	return query + " LIMIT 1000"
 }
 
-func queryAccountStateFullImpl(query string, conn SQLQueryer, settings models.RequestSettings) ([]models.AccountStateFull, error) {
+func readAccountStates(req models.AccountRequest, conn SQLQueryer, settings models.RequestSettings, walletOnly bool) ([]models.AccountStateFull, error) {
+	withMethods := !walletOnly || !settings.NoAddressBook
+	query := buildAccountStatesQuery(req, walletOnly, withMethods)
+	if settings.DebugRequest {
+		log.Println("Debug query:", query)
+	}
 	ctx, cancel := requestContext(settings)
 	defer cancel()
 	rows, err := conn.Query(ctx, query)
@@ -48,7 +63,12 @@ func queryAccountStateFullImpl(query string, conn SQLQueryer, settings models.Re
 	defer rows.Close()
 	states := []models.AccountStateFull{}
 	for rows.Next() {
-		state, err := parse.ScanAccountStateFull(rows)
+		var state *models.AccountStateFull
+		if walletOnly {
+			state, err = parse.ScanWalletAccount(rows, withMethods)
+		} else {
+			state, err = parse.ScanAccountStateFull(rows)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -57,7 +77,82 @@ func queryAccountStateFullImpl(query string, conn SQLQueryer, settings models.Re
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return states, detect.MarkAccountStates(states)
+	if withMethods {
+		return states, detect.MarkAccountStates(states)
+	}
+	return states, nil
+}
+
+// Keep the domain selection in sync with QueryAddressBookImpl. The account
+// rows and their interfaces are already available from the same snapshot.
+func fillAccountDomains(conn SQLQueryer, addresses []models.AccountAddress, book models.AddressBook, settings models.RequestSettings) error {
+	query := `SELECT DISTINCT ON (d.nft_item_owner) d.nft_item_owner, d.domain
+		FROM dns_entries d
+		WHERE d.nft_item_owner = ANY($1::tonaddr[])
+		  AND d.nft_item_owner::text = d.dns_wallet::text`
+	if settings.DnsSelfAssignedOnly {
+		query += ` AND ` + dnsWriterIsOwner
+	}
+	query += ` ORDER BY d.nft_item_owner, length(d.domain), d.domain`
+	ctx, cancel := requestContext(settings)
+	defer cancel()
+	rows, err := conn.Query(ctx, query, tonaddrArrayParam(addresses))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var account models.AccountAddress
+		var domain *string
+		if err := rows.Scan(&account, &domain); err != nil {
+			return err
+		}
+		entry := book[account]
+		entry.Domain = domain
+		book[account] = entry
+	}
+	return rows.Err()
+}
+
+func enrichAccountStates(conn SQLQueryer, states []models.AccountStateFull, settings models.RequestSettings) (models.AddressBook, models.Metadata, error) {
+	if len(states) == 0 || (settings.NoAddressBook && settings.NoMetadata) {
+		return models.AddressBook{}, models.Metadata{}, nil
+	}
+	bookSize := 0
+	if !settings.NoAddressBook {
+		bookSize = len(states)
+	}
+	book := make(models.AddressBook, bookSize)
+	// Account and both joined code hashes are primary keys, so each address
+	// occurs at most once even when the request contained duplicates.
+	addresses := make([]models.AccountAddress, 0, len(states))
+	for i := range states {
+		state := &states[i]
+		if state.AccountAddress == nil || state.AccountAddress.IsAddressNone() {
+			continue
+		}
+		account := *state.AccountAddress
+		addresses = append(addresses, account)
+		if !settings.NoAddressBook {
+			friendly := models.GetAccountAddressFriendly(account, state.CodeHash, settings.IsTestnet)
+			interfaces := state.Interfaces
+			if state.CodeHash == nil {
+				// Known accounts without code have null interfaces in the book.
+				interfaces = new([]string)
+			}
+			book[account] = models.AddressBookRow{UserFriendly: &friendly, Interfaces: interfaces}
+		}
+	}
+	if len(book) > 0 {
+		if err := fillAccountDomains(conn, addresses, book, settings); err != nil {
+			return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
+		}
+	}
+	if len(addresses) > 0 && !settings.NoMetadata {
+		metadata, err := QueryMetadataImpl(addresses, conn, settings)
+		return book, metadata, err
+	}
+	return book, models.Metadata{}, nil
 }
 
 func queryTopAccountBalancesImpl(query string, conn SQLQueryer, settings models.RequestSettings) ([]models.AccountBalance, error) {
@@ -88,28 +183,18 @@ func (db *DbClient) queryAccountStates(
 	settings models.RequestSettings,
 	walletOnly bool,
 ) ([]models.AccountStateFull, models.AddressBook, models.Metadata, error) {
-	query := buildAccountStatesQuery(account_req, walletOnly)
-	if settings.DebugRequest {
-		log.Println("Debug query:", query)
-	}
 	conn, releaseConn, err := db.stateSnapshot(settings)
 	if err != nil {
 		return nil, nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 	defer releaseConn()
 
-	res, err := queryAccountStateFullImpl(query, conn, settings)
+	res, err := readAccountStates(account_req, conn, settings, walletOnly)
 	if err != nil {
 		return nil, nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 
-	addr_list := []models.AccountAddress{}
-	for _, t := range res {
-		if t.AccountAddress != nil {
-			addr_list = append(addr_list, *t.AccountAddress)
-		}
-	}
-	book, metadata, err := enrichState(conn, uniqueAccountAddresses(addr_list), settings)
+	book, metadata, err := enrichAccountStates(conn, res, settings)
 	return res, book, metadata, err
 }
 
@@ -117,14 +202,11 @@ func (db *DbClient) QueryWalletStates(
 	account_req models.AccountRequest,
 	settings models.RequestSettings,
 ) ([]models.WalletState, models.AddressBook, models.Metadata, error) {
-	// include_boc controls the accountStates response. Wallet parsing always
-	// needs the data BOC, even though WalletState never returns the BOC itself.
-	account_req.IncludeBOC = new(true)
 	states, book, metadata, err := db.queryAccountStates(account_req, settings, true)
 	if err != nil {
 		return nil, nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
-	res := []models.WalletState{}
+	res := make([]models.WalletState, 0, len(states))
 	for _, state := range states {
 		loc, err := parse.ParseWalletState(state)
 		if err != nil {
