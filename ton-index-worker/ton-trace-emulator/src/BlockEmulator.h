@@ -1,4 +1,10 @@
 #pragma once
+#include <map>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+
 #include <emulator/transaction-emulator.h>
 #include <td/actor/actor.h>
 #include <ton/ton-types.h>
@@ -40,6 +46,37 @@ struct FinalizedBlockResult {
     std::vector<td::Ref<ton::validator::BlockData>> block_data_owners;
 };
 
+struct BlockTraceIndex {
+    // Positions refer to the final LT-sorted transaction vector. A receiver
+    // sees its sender's resolved IDs even several hops into a local chain.
+    using Positions = std::unordered_map<td::Bits256, std::size_t>;
+    Positions senders;
+    Positions receivers;
+    std::size_t interblock_lookups{0};
+    bool complete{true};
+};
+
+// Owned by one scheduler. Only the serialized head stage of a block accesses
+// the store; tail emulation uses its own immutable transaction positions.
+class InterblockTraceStore {
+    friend struct McBlockEmulatorTest;
+    std::unordered_map<td::Bits256, TraceIds> finalized_;
+    // Each signed version contributes its own entries. Close all versions
+    // together by logical block, including outputs of discarded forks.
+    struct ConfirmedLink {
+        ton::BlockId block;
+        TraceIds ids;
+    };
+    std::unordered_multimap<td::Bits256, ConfirmedLink> confirmed_;
+    std::map<ton::BlockId, std::vector<td::Bits256>> confirmed_outputs_;
+
+    std::optional<TraceIds> lookup(const td::Bits256& hash, bool finalized);
+
+public:
+    BlockTraceIndex resolve(std::vector<TransactionInfo>& txs, std::optional<ton::BlockId> signed_block = {});
+    void close_confirmed(const ton::BlockId& block);
+};
+
 class McBlockEmulator: public td::actor::Actor {
     friend struct McBlockEmulatorTest;
 private:
@@ -53,8 +90,8 @@ private:
     std::vector<td::Ref<vm::Cell>> shard_states_;
     std::shared_ptr<const std::vector<td::Ref<vm::Cell>>> cell_anchor_;
 
-    std::unordered_map<td::Bits256, TransactionInfo> tx_by_in_msg_hash_; // mapping from msg hash to tx that processed it as in_msg
-    std::unordered_map<td::Bits256, TransactionInfo> tx_by_out_msg_hash_; // mapping from msg hash to tx that created it as out_msg
+    std::shared_ptr<InterblockTraceStore> trace_store_;
+    BlockTraceIndex index_;
 
     std::unordered_set<TraceId> trace_ids_in_progress_;
     size_t in_progress_cnt_{0};
@@ -83,7 +120,8 @@ public:
     McBlockEmulator(schema::MasterchainBlockDataState mc_data_state,
                     std::function<void(ton::BlockSeqno)> trace_ids_resolved,
                     std::function<void(td::Promise<td::Unit>)> promote_confirmed,
-                    td::Promise<FinalizedBlockResult> promise);
+                    td::Promise<FinalizedBlockResult> promise,
+                    std::shared_ptr<InterblockTraceStore> trace_store = std::make_shared<InterblockTraceStore>());
 
     virtual void start_up() override;
 };
@@ -100,8 +138,8 @@ private:
     td::Promise<ConfirmedBlockResult> promise_;
     std::vector<ConfirmedTraceSnapshot> snapshots_;
     std::vector<TransactionInfo> txs_;
-    std::unordered_map<td::Bits256, TransactionInfo> tx_by_in_msg_hash_;
-    std::unordered_map<td::Bits256, TransactionInfo> tx_by_out_msg_hash_;
+    std::shared_ptr<InterblockTraceStore> trace_store_;
+    BlockTraceIndex index_;
     size_t in_progress_cnt_{0};
     std::size_t trace_fragments_count_{0};
     std::size_t trace_updates_count_{0};
@@ -140,13 +178,15 @@ public:
                         std::shared_ptr<block::ConfigInfo> config,
                         std::vector<ShardStateSnapshot> shard_states_snapshot,
                         std::function<void(TraceUpdate, td::Promise<ConfirmedTraceSnapshot>)> trace_processor,
-                        std::function<void(ton::BlockIdExt)> head_finished, td::Promise<ConfirmedBlockResult> promise)
+                        std::function<void(ton::BlockIdExt)> head_finished, td::Promise<ConfirmedBlockResult> promise,
+                        std::shared_ptr<InterblockTraceStore> trace_store = std::make_shared<InterblockTraceStore>())
      : finality_(finality)
      , block_data_state_(std::move(block_data_state))
      , config_(std::move(config))
      , shard_states_snapshot_(std::move(shard_states_snapshot))
      , trace_processor_(std::move(trace_processor))
      , head_finished_(std::move(head_finished))
-     , promise_(std::move(promise)) {
+     , promise_(std::move(promise))
+     , trace_store_(std::move(trace_store)) {
  }
 };

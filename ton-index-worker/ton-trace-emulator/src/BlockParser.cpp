@@ -92,6 +92,7 @@ void BlockParser::start_up() {
 
         if (trans.outmsg_cnt != 0) {
           vm::Dictionary dict{trans.r1.out_msgs, 15};
+          tx_info.out_msgs.reserve(trans.outmsg_cnt);
           for (int x = 0; x < trans.outmsg_cnt; x++) {
             auto value = dict.lookup_ref(td::BitArray<15>{x});
             OutMsgInfo out_msg_info;
@@ -103,7 +104,7 @@ void BlockParser::start_up() {
           }
         }
 
-        res.push_back(tx_info);
+        res.push_back(std::move(tx_info));
       }
     }
   } catch (const vm::VmError& err) {

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -257,6 +259,13 @@ std::deque<TraceRequest> resolve_terminal_queue(std::deque<TraceRequest> queued,
     auto work = std::move(queued.front());
     queued.pop_front();
 
+    if (mode == TraceCleanupMode::Invalidation && is_finalized_request(work)) {
+      // The old execution is gone. Keep the FIFO prefix and its promises
+      // until the finalized execution has been applied to the new slot.
+      surviving.push_back(std::move(work));
+      continue;
+    }
+
     if (auto* request = std::get_if<InsertRequest>(&work)) {
       --pending_updates;
       if (mode == TraceCleanupMode::Invalidation && request->completion.confirmed) {
@@ -271,11 +280,7 @@ std::deque<TraceRequest> resolve_terminal_queue(std::deque<TraceRequest> queued,
     }
 
     if (auto* promotion = std::get_if<PromoteConfirmedRequest>(&work)) {
-      if (mode == TraceCleanupMode::Invalidation) {
-        surviving.push_back(std::move(work));
-      } else {
-        promotion->promise.set_value(td::Unit());
-      }
+      promotion->promise.set_value(td::Unit());
     }
   }
   return surviving;
@@ -323,12 +328,17 @@ struct TraceSlot {
   bool cleanup_requested{false};
 
   TraceLifecycle lifecycle{TraceLifecycle::UnknownRoot};
-  td::Timestamp deadline;
+  double deadline{0};
   TraceCleanupMode cleanup_mode{TraceCleanupMode::Retention};
 };
 
 TraceReadyQueue next_ready_queue(const TraceSlot& slot) {
   if (slot.in_flight || (slot.classification && !slot.classification->payload)) {
+    return TraceReadyQueue::None;
+  }
+  if (slot.cleanup_mode == TraceCleanupMode::Invalidation && !slot.cleanup_requested) {
+    // A failed invalidation is waiting for its retry deadline. New finalized
+    // requests must not run against the old state in the meantime.
     return TraceReadyQueue::None;
   }
   if (!slot.classification && !slot.cleanup_requested && slot.queued.empty()) {
@@ -372,9 +382,11 @@ struct TraceProcessorQueueSnapshot {
   std::string max_slot_trace;
 };
 
-TraceProcessorQueueSnapshot collect_queue_snapshot(const std::unordered_map<std::string, TraceSlot>& traces) {
+TraceProcessorQueueSnapshot collect_queue_snapshot(const std::unordered_map<std::string, TraceSlot>& traces,
+                                                   const std::unordered_set<std::string>& active) {
   TraceProcessorQueueSnapshot snapshot;
-  for (const auto& [trace_key, slot] : traces) {
+  for (const auto& trace_key : active) {
+    const auto& slot = traces.at(trace_key);
     std::size_t slot_updates = 0;
     for (const auto& request : slot.queued) {
       if (std::holds_alternative<InsertRequest>(request)) {
@@ -447,7 +459,12 @@ std::string format_queue_snapshot(const TraceProcessorQueueSnapshot& snapshot, s
 }
 
 void real_root_applied(TraceSlot& slot) {
-  if (slot.cleanup_mode != TraceCleanupMode::ReplacedConfirmedTimeout) {
+  // An invalidation queued during classification or a write still refers
+  // to the old candidate. The already started finalized root won that race.
+  const auto* root = slot.current->root();
+  const bool finalized_during_invalidation = slot.cleanup_mode == TraceCleanupMode::Invalidation &&
+                                             root && root->finality == TraceStateFinality::Finalized;
+  if (slot.cleanup_mode != TraceCleanupMode::ReplacedConfirmedTimeout && !finalized_during_invalidation) {
     return;
   }
   slot.cleanup_requested = false;
@@ -773,6 +790,45 @@ constexpr bool cleanup_waits_for_current_updates(TraceCleanupMode mode) {
 static_assert(cleanup_is_terminal(TraceCleanupMode::Oversized));
 static_assert(!publishes_invalidation(TraceCleanupMode::Oversized));
 
+// One entry per live deadline. Keep exact monotonic times on the slots and
+// detach due buckets before re-arming busy traces or sub-second deadlines.
+class TraceDeadlines {
+  std::map<double, std::unordered_set<std::string>> buckets_;
+
+ public:
+  void cancel(const std::string& key, double deadline) {
+    auto it = buckets_.find(std::floor(deadline));
+    if (it != buckets_.end() && it->second.erase(key) && it->second.empty()) {
+      buckets_.erase(it);
+    }
+  }
+
+  void track(const std::string& key, double deadline) {
+    buckets_[std::floor(deadline)].insert(key);
+  }
+
+  void set(const std::string& key, double& deadline, double next) {
+    if (deadline && std::floor(deadline) != std::floor(next)) {
+      cancel(key, deadline);
+    }
+    deadline = next;
+    track(key, deadline);
+  }
+
+  std::vector<std::string> take_due(double now) {
+    std::vector<std::string> keys;
+    while (!buckets_.empty() && buckets_.begin()->first <= now) {
+      auto bucket = buckets_.extract(buckets_.begin());
+      auto& entries = bucket.mapped();
+      while (!entries.empty()) {
+        auto entry = entries.extract(entries.begin());
+        keys.push_back(std::move(entry.value()));
+      }
+    }
+    return keys;
+  }
+};
+
 }  // namespace
 
 struct TraceProcessor::Impl {
@@ -798,7 +854,10 @@ struct TraceProcessor::Impl {
   std::vector<td::actor::ActorOwn<mch::EmuClassifierActor>> classifiers;
   std::deque<std::size_t> idle_classifiers;
   std::unordered_map<std::string, TraceSlot> traces;
-  std::unordered_map<std::string, td::Timestamp> oversized_traces;
+  std::unordered_set<std::string> active_traces;
+  TraceDeadlines deadlines;
+  std::unordered_map<std::string, double> oversized_traces;
+  TraceDeadlines oversized_deadlines;
   CompetingTraceSet candidates;
   TraceReadyQueues ready_queues;
   std::size_t pending_updates{0};
@@ -823,7 +882,7 @@ bool TraceProcessor::touch_oversized_trace(const std::string& trace_key) {
   if (it == impl_->oversized_traces.end()) {
     return false;
   }
-  it->second = td::Timestamp::in(impl_->retention.open_seconds);
+  impl_->oversized_deadlines.set(trace_key, it->second, td::Timestamp::now().at() + impl_->retention.open_seconds);
   return true;
 }
 
@@ -833,6 +892,13 @@ void TraceProcessor::schedule_trace(const std::string& trace_key) {
     return;
   }
   auto& slot = it->second;
+  // Waiting for a classifier or Redis also counts as active, even though
+  // those slots are absent from the ready queues.
+  if (slot.in_flight || slot.classification || !slot.queued.empty() || slot.cleanup_requested) {
+    impl_->active_traces.insert(trace_key);
+  } else {
+    impl_->active_traces.erase(trace_key);
+  }
   const auto queue = next_ready_queue(slot);
   if (slot.scheduled_queue == queue) {
     return;
@@ -864,7 +930,7 @@ void TraceProcessor::request_cleanup(const std::string& trace_key, TraceCleanupM
   schedule_trace(trace_key);
 }
 
-void TraceProcessor::update_lifecycle(const std::string& trace_key) {
+void TraceProcessor::update_lifecycle(const std::string& trace_key, double now) {
   auto it = impl_->traces.find(trace_key);
   if (it == impl_->traces.end()) {
     return;
@@ -918,7 +984,7 @@ void TraceProcessor::update_lifecycle(const std::string& trace_key) {
                                      previous_lifecycle == TraceLifecycle::RootPending && slot.deadline;
   slot.cleanup_mode = next_cleanup_mode;
   if (!keep_pending_deadline) {
-    slot.deadline = td::Timestamp::in(trace_retention_seconds(slot.lifecycle, impl_->retention));
+    impl_->deadlines.set(trace_key, slot.deadline, now + trace_retention_seconds(slot.lifecycle, impl_->retention));
   }
 
   for (const auto& candidate : traces_to_invalidate) {
@@ -945,20 +1011,19 @@ void TraceProcessor::discard_confirmed_updates(std::vector<ton::BlockId> block_i
              return closed.count(fragment.root->block_id) != 0;
            });
   };
-  for (auto it = impl_->traces.begin(); it != impl_->traces.end();) {
-    auto& slot = it->second;
+  for (auto it = impl_->active_traces.begin(); it != impl_->active_traces.end();) {
+    auto entry = impl_->traces.find(*it++);
+    auto& slot = entry->second;
     if (!discard_queued_updates(slot.queued, impl_->pending_updates, discard)) {
-      ++it;
       continue;
     }
-    schedule_trace(it->first);
+    schedule_trace(entry->first);
     // A trace whose first update was skipped must not leave an empty slot
     // without a retention deadline. Prepared work and existing state stay alive.
     if (slot.queued.empty() && !slot.classification && !slot.in_flight && !slot.cleanup_requested &&
         slot.current->nodes.nodes().empty() && slot.dirty.plans.empty()) {
-      it = impl_->traces.erase(it);
-    } else {
-      ++it;
+      impl_->deadlines.cancel(entry->first, slot.deadline);
+      impl_->traces.erase(entry);
     }
   }
   start_next_operations();
@@ -989,7 +1054,8 @@ void TraceProcessor::enqueue_trace_update(TraceUpdate update, bool confirmed, td
 
   const bool real_root = contains_real_root(update);
   auto slot_it = impl_->traces.find(trace_key);
-  if (slot_it != impl_->traces.end() && cleanup_is_terminal(slot_it->second.cleanup_mode)) {
+  if (slot_it != impl_->traces.end() && cleanup_is_terminal(slot_it->second.cleanup_mode) &&
+      !(finalized && slot_it->second.cleanup_mode == TraceCleanupMode::Invalidation)) {
     if (confirmed) {
       completion.set_error(td::Status::Error("Confirmed trace is already being invalidated"));
     } else {
@@ -997,12 +1063,11 @@ void TraceProcessor::enqueue_trace_update(TraceUpdate update, bool confirmed, td
     }
     return;
   }
-  if (trace_update_finality(update) != FinalityState::Finalized &&
-      impl_->pending_updates >= kNonfinalizedBacklogLimit) {
+  if (!finalized && impl_->pending_updates >= kNonfinalizedBacklogLimit) {
     g_statistics.record_count(TRACE_PROCESSOR_QUEUE_FULL);
     if (!impl_->next_queue_full_log || impl_->next_queue_full_log.is_in_past()) {
       impl_->next_queue_full_log = td::Timestamp::in(kQueueFullLogIntervalSeconds);
-      const auto snapshot = collect_queue_snapshot(impl_->traces);
+      const auto snapshot = collect_queue_snapshot(impl_->traces, impl_->active_traces);
       LOG(WARNING) << "Trace processor backlog rejects nonfinalized update: "
                  << format_queue_snapshot(snapshot, impl_->pending_updates, impl_->traces.size(),
                                           impl_->active_writes);
@@ -1019,6 +1084,7 @@ void TraceProcessor::enqueue_trace_update(TraceUpdate update, bool confirmed, td
     // Let the root update run before an expiry that was only queued by the
     // periodic sweep.
     slot.cleanup_requested = false;
+    impl_->deadlines.track(trace_key, slot.deadline);
   }
   enqueue_trace_request(slot.queued, InsertRequest{
       .update = std::move(update),
@@ -1144,7 +1210,8 @@ void TraceProcessor::start_next_operations() {
         LOG(WARNING) << "Dropping oversized trace " << trace_key << " with " << node_count << " nodes; limit is "
                      << kMaxCachedTraceNodes;
         set_update_attribute(update, "ton.trace_state.oversized", true);
-        impl_->oversized_traces.insert_or_assign(trace_key, td::Timestamp::in(impl_->retention.open_seconds));
+        impl_->oversized_deadlines.set(trace_key, impl_->oversized_traces[trace_key],
+                                       td::Timestamp::now().at() + impl_->retention.open_seconds);
         slot.queued =
             resolve_terminal_queue(std::move(slot.queued), impl_->pending_updates, TraceCleanupMode::Oversized);
         request_cleanup(trace_key, TraceCleanupMode::Oversized);
@@ -1408,10 +1475,8 @@ void TraceProcessor::write_finished(std::string trace_key, td::Status status, Re
       LOG(ERROR) << "Redis cleanup failed for trace " << trace_key
                  << "; retrying while the cleanup is still relevant: " << status;
       slot.cleanup_requested = false;
-      slot.deadline = td::Timestamp::in(kCleanupRetrySeconds);
-      if (cleanup_waits_for_current_updates(slot.cleanup_mode)) {
-        schedule_trace(trace_key);
-      }
+      impl_->deadlines.set(trace_key, slot.deadline, td::Timestamp::now().at() + kCleanupRetrySeconds);
+      schedule_trace(trace_key);
     } else {
       if (slot.cleanup_requested && publishes_invalidation(slot.cleanup_mode) &&
           !publishes_invalidation(in_flight.cleanup_mode)) {
@@ -1427,7 +1492,9 @@ void TraceProcessor::write_finished(std::string trace_key, td::Status status, Re
         queued = resolve_terminal_queue(std::move(queued), impl_->pending_updates, slot.cleanup_mode);
       }
 
+      impl_->deadlines.cancel(trace_key, slot.deadline);
       if (queued.empty()) {
+        impl_->active_traces.erase(trace_key);
         impl_->traces.erase(slot_it);
       } else {
         TraceSlot replacement;
@@ -1525,6 +1592,9 @@ void TraceProcessor::promote_confirmed(std::vector<ConfirmedTraceSnapshot> snaps
     // ordinary finalized emulation instead of rebuilding it from a snapshot.
     slot.cleanup_requested = false;
     slot.cleanup_mode = TraceCleanupMode::Retention;
+    if (slot.deadline) {
+      impl_->deadlines.track(trace_key, slot.deadline);
+    }
     enqueue_trace_request(slot.queued, PromoteConfirmedRequest{
         .snapshot = std::move(promotion.snapshot),
         .trace = std::move(promotion.confirmed),
@@ -1542,36 +1612,45 @@ void TraceProcessor::alarm() {
   auto now = td::Timestamp::now();
   if (!impl_->next_queue_stats_log || impl_->next_queue_stats_log.is_in_past(now)) {
     impl_->next_queue_stats_log = td::Timestamp::in(kQueueStatsLogIntervalSeconds);
-    const auto snapshot = collect_queue_snapshot(impl_->traces);
+    const auto snapshot = collect_queue_snapshot(impl_->traces, impl_->active_traces);
     LOG(INFO) << "Trace processor queues: "
               << format_queue_snapshot(snapshot, impl_->pending_updates, impl_->traces.size(), impl_->active_writes);
   }
 
-  std::vector<std::pair<std::string, TraceCleanupMode>> expired;
-  for (const auto& [trace_key, slot] : impl_->traces) {
-    if (slot.cleanup_requested || !slot.deadline || !slot.deadline.is_in_past(now)) {
-      continue;
-    }
-    if (cleanup_waits_for_current_updates(slot.cleanup_mode) &&
-        (slot.classification || slot.in_flight || !slot.queued.empty())) {
-      continue;
-    }
-    expired.emplace_back(trace_key, slot.cleanup_mode);
-  }
-  for (const auto& [trace_key, mode] : expired) {
-    request_cleanup(trace_key, mode);
-  }
-
-  for (auto it = impl_->oversized_traces.begin(); it != impl_->oversized_traces.end();) {
-    if (it->second.is_in_past(now) && impl_->traces.count(it->first) == 0) {
-      it = impl_->oversized_traces.erase(it);
-    } else {
-      ++it;
-    }
-  }
-
+  expire_traces(now.at());
   alarm_timestamp() = td::Timestamp::in(kExpirySweepSeconds);
   start_next_operations();
+}
+
+void TraceProcessor::expire_traces(double now) {
+  for (const auto& trace_key : impl_->deadlines.take_due(now)) {
+    auto it = impl_->traces.find(trace_key);
+    if (it == impl_->traces.end()) {
+      continue;
+    }
+    const auto& slot = it->second;
+    if (slot.cleanup_requested || !slot.deadline) {
+      continue;
+    }
+    if (slot.deadline > now || (cleanup_waits_for_current_updates(slot.cleanup_mode) &&
+                                (slot.classification || slot.in_flight || !slot.queued.empty()))) {
+      impl_->deadlines.track(trace_key, slot.deadline);
+      continue;
+    }
+    request_cleanup(trace_key, slot.cleanup_mode);
+  }
+
+  for (const auto& trace_key : impl_->oversized_deadlines.take_due(now)) {
+    auto it = impl_->oversized_traces.find(trace_key);
+    if (it == impl_->oversized_traces.end()) {
+      continue;
+    }
+    if (it->second <= now && impl_->traces.count(trace_key) == 0) {
+      impl_->oversized_traces.erase(it);
+    } else {
+      impl_->oversized_deadlines.track(trace_key, it->second);
+    }
+  }
 }
 
 void TraceProcessor::invalidate(std::vector<td::Bits256> trace_hashes) {
@@ -1601,7 +1680,8 @@ void TraceProcessor::start_replaced_confirmed_root_ttl(const std::string& trace_
   }
   slot.cleanup_mode = TraceCleanupMode::ReplacedConfirmedTimeout;
   if (!already_waiting) {
-    slot.deadline = td::Timestamp::in(impl_->retention.root_replaced_confirmed_seconds);
+    impl_->deadlines.set(trace_key, slot.deadline,
+                         td::Timestamp::now().at() + impl_->retention.root_replaced_confirmed_seconds);
   }
   slot.cleanup_requested = false;
   update_lifecycle(trace_key);
@@ -1642,7 +1722,10 @@ void TraceProcessor::tear_down() {
     }
   }
   impl_->traces.clear();
+  impl_->active_traces.clear();
+  impl_->deadlines = {};
   impl_->oversized_traces.clear();
+  impl_->oversized_deadlines = {};
   impl_->ready_queues.clear();
   impl_->pending_updates = 0;
 }

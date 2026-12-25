@@ -2,46 +2,108 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
-#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "BlockEmulator.h"
 #include "TraceInterfaceDetector.h"
 
-namespace {
-class InterblockTraceStore {
- public:
-  void put(td::Bits256 key, TraceIds value) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    trace_ids_[key] = std::move(value);
-  }
-
-  bool get(const td::Bits256& key, TraceIds& value) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = trace_ids_.find(key);
-    if (it == trace_ids_.end()) {
-      return false;
+std::optional<TraceIds> InterblockTraceStore::lookup(const td::Bits256& hash, bool finalized) {
+  auto canonical = finalized_.find(hash);
+  if (canonical != finalized_.end()) {
+    auto ids = canonical->second;
+    // A signed receiver may be replaced. Only final inclusion consumes the link.
+    if (finalized) {
+      finalized_.erase(canonical);
     }
-    value = it->second;
-    return true;
+    return ids;
+  }
+  if (finalized) {
+    return std::nullopt;
+  }
+  std::optional<TraceIds> ids;
+  auto [first, last] = confirmed_.equal_range(hash);
+  for (; first != last; ++first) {
+    const auto& candidate = first->second.ids;
+    if (ids && (ids->root_tx_hash != candidate.root_tx_hash ||
+                ids->ext_in_msg_hash != candidate.ext_in_msg_hash ||
+                ids->ext_in_msg_hash_norm != candidate.ext_in_msg_hash_norm)) {
+      // Conflicting signed executions: leave this block to finalized emulation.
+      return std::nullopt;
+    }
+    ids = candidate;
+  }
+  return ids;
+}
+
+void InterblockTraceStore::close_confirmed(const ton::BlockId& block) {
+  auto outputs = confirmed_outputs_.find(block);
+  if (outputs == confirmed_outputs_.end()) {
+    return;
+  }
+  for (const auto& hash : outputs->second) {
+    auto [it, end] = confirmed_.equal_range(hash);
+    while (it != end) {
+      if (it->second.block == block) {
+        it = confirmed_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  confirmed_outputs_.erase(outputs);
+}
+
+BlockTraceIndex InterblockTraceStore::resolve(std::vector<TransactionInfo>& txs,
+                                              std::optional<ton::BlockId> signed_block) {
+  std::sort(txs.begin(), txs.end(), [finalized = !signed_block](const auto& a, const auto& b) {
+    return a.lt != b.lt ? a.lt < b.lt : finalized && a.hash < b.hash;
+  });
+  BlockTraceIndex index;
+  index.receivers.reserve(txs.size());
+  for (std::size_t i = 0; i < txs.size(); ++i) {
+    index.receivers.emplace(txs[i].in_msg_hash, i);
+    for (const auto& msg : txs[i].out_msgs) {
+      if (block::gen::t_CommonMsgInfo.get_tag(vm::load_cell_slice(msg.root)) ==
+          block::gen::CommonMsgInfo::int_msg_info) {
+        index.senders.emplace(msg.hash, i);
+      }
+    }
   }
 
- private:
-  std::mutex mutex_;
-  std::unordered_map<td::Bits256, TraceIds> trace_ids_;
-};
+  for (auto& tx : txs) {
+    if (tx.trace_ids) {
+      continue;  // External-in root.
+    }
+    auto sender = index.senders.find(tx.in_msg_hash);
+    if (sender != index.senders.end()) {
+      tx.trace_ids = txs[sender->second].trace_ids;
+    } else {
+      ++index.interblock_lookups;
+      tx.trace_ids = lookup(tx.in_msg_hash, !signed_block);
+    }
+    if (!tx.trace_ids) {
+      index.complete = false;
+      LOG(WARNING) << "Couldn't resolve trace ids for tx " << tx.hash.to_hex() << ". Skipping.";
+    }
+  }
 
-InterblockTraceStore& finalized_interblock_trace_store() {
-  static InterblockTraceStore store;
-  return store;
+  for (const auto& [hash, sender] : index.senders) {
+    const auto& ids = txs[sender].trace_ids;
+    if (!ids || index.receivers.count(hash)) {
+      continue;
+    }
+    if (signed_block) {
+      confirmed_.emplace(hash, ConfirmedLink{*signed_block, *ids});
+      confirmed_outputs_[*signed_block].push_back(hash);
+    } else {
+      finalized_.insert_or_assign(hash, *ids);
+    }
+  }
+  return index;
 }
 
-InterblockTraceStore& confirmed_interblock_trace_store() {
-  static InterblockTraceStore store;
-  return store;
-}
-
+namespace {
 struct TraceTailUpdate {
   TraceUpdate update;
   std::vector<EmuRequest> requests;
@@ -153,11 +215,13 @@ McBlockEmulator::McBlockEmulator(schema::MasterchainBlockDataState mc_data_state
                                  std::function<void(ton::BlockSeqno)>
                                      trace_ids_resolved,
                                  std::function<void(td::Promise<td::Unit>)> promote_confirmed,
-                                 td::Promise<FinalizedBlockResult> promise)
+                                 td::Promise<FinalizedBlockResult> promise,
+                                 std::shared_ptr<InterblockTraceStore> trace_store)
     : mc_data_state_(std::move(mc_data_state)),
       trace_ids_resolved_(std::move(trace_ids_resolved)),
       promise_(std::move(promise)),
       blocks_left_to_parse_(mc_data_state_.shard_blocks_diff_.size()),
+      trace_store_(std::move(trace_store)),
       promote_confirmed_(std::move(promote_confirmed)) {
 }
 
@@ -210,7 +274,11 @@ void McBlockEmulator::parse_error(ton::BlockId blkid, td::Status error, Measurem
 void McBlockEmulator::block_parsed(
     ton::BlockId,
     std::vector<TransactionInfo> txs) {
-    txs_.insert(txs_.end(), txs.begin(), txs.end());
+    if (txs_.empty()) {
+        txs_ = std::move(txs);
+    } else {
+        txs_.insert(txs_.end(), std::make_move_iterator(txs.begin()), std::make_move_iterator(txs.end()));
+    }
     blocks_left_to_parse_--;
     if (blocks_left_to_parse_ == 0) {
         resolve_trace_ids();
@@ -218,43 +286,7 @@ void McBlockEmulator::block_parsed(
 }
 
 void McBlockEmulator::resolve_trace_ids() {
-    std::sort(txs_.begin(), txs_.end(), [](const TransactionInfo& a, const TransactionInfo& b) {
-        if (a.lt != b.lt) return a.lt < b.lt;
-        return a.hash < b.hash;
-    });
-
-    for (auto& tx : txs_) {
-        for (const auto& out_msg : tx.out_msgs) {
-            tx_by_out_msg_hash_.insert({out_msg.hash, tx});
-        }
-    }
-
-    for (auto& tx : txs_) {
-        if (tx.trace_ids.has_value()) {
-            // we already have trace_ids for this tx
-        } else if (tx_by_out_msg_hash_.find(tx.in_msg_hash) != tx_by_out_msg_hash_.end() && 
-                   tx_by_out_msg_hash_[tx.in_msg_hash].trace_ids.has_value()) {
-            tx.trace_ids = tx_by_out_msg_hash_[tx.in_msg_hash].trace_ids;
-        } else {
-            TraceIds cached_ids;
-            if (finalized_interblock_trace_store().get(
-                    tx.in_msg_hash, cached_ids)) {
-                tx.trace_ids = cached_ids;
-            } else {
-                LOG(WARNING) << "Couldn't get ext_in_msg_hash_norm for tx " << tx.hash.to_hex() << ". This tx will be skipped.";
-            }
-        }
-
-        // write trace_id for out_msgs for interblock chains
-        if (tx.trace_ids.has_value()) {
-            for (const auto& out_msg : tx.out_msgs) {
-                finalized_interblock_trace_store().put(
-                    out_msg.hash, tx.trace_ids.value());
-                confirmed_interblock_trace_store().put(out_msg.hash, tx.trace_ids.value());
-            }
-        }
-        tx_by_in_msg_hash_.insert({tx.in_msg_hash, tx});
-    }
+    index_ = trace_store_->resolve(txs_);
     auto mc_seqno =
         mc_data_state_.shard_blocks_[0].handle->id().seqno();
     trace_ids_resolved_(mc_seqno);
@@ -296,8 +328,8 @@ std::unique_ptr<TraceNode> McBlockEmulator::construct_commited_trace(const Trans
             continue;
         }
 
-        if (auto it = tx_by_in_msg_hash_.find(out_msg.hash); it != tx_by_in_msg_hash_.end()) {
-            TransactionInfo& child_tx = it->second;
+        if (auto it = index_.receivers.find(out_msg.hash); it != index_.receivers.end()) {
+            TransactionInfo& child_tx = txs_[it->second];
             if (!child_tx.trace_ids.has_value()) {
                 LOG(WARNING) << "No trace ids for child tx " << child_tx.hash.to_hex();
                 child_tx.trace_ids = tx.trace_ids;
@@ -329,7 +361,7 @@ void McBlockEmulator::emulate_traces(MeasurementPtr measurement) {
     if (!tx.trace_ids.has_value()) {
       continue;
     }
-    if (tx_by_out_msg_hash_.find(tx.in_msg_hash) != tx_by_out_msg_hash_.end()) {
+    if (index_.senders.count(tx.in_msg_hash)) {
       continue;
     }
     roots_by_trace[tx.trace_ids->ext_in_msg_hash_norm].push_back(&tx);
@@ -558,41 +590,8 @@ void ConfirmedBlockEmulator::block_parsed(std::vector<TransactionInfo> txs, Meas
 }
 
 void ConfirmedBlockEmulator::resolve_trace_ids(MeasurementPtr measurement) {
-    std::sort(txs_.begin(), txs_.end(), [](const TransactionInfo& a, const TransactionInfo& b) {
-        return a.lt < b.lt;
-    });
-
-    for (auto& tx : txs_) {
-        for (const auto& out_msg : tx.out_msgs) {
-            tx_by_out_msg_hash_.insert({out_msg.hash, tx});
-        }
-    }
-
-    for (auto& tx : txs_) {
-        if (tx.trace_ids.has_value()) {
-            // already set
-        } else if (tx_by_out_msg_hash_.find(tx.in_msg_hash) != tx_by_out_msg_hash_.end() &&
-                   tx_by_out_msg_hash_[tx.in_msg_hash].trace_ids.has_value()) {
-            tx.trace_ids = tx_by_out_msg_hash_[tx.in_msg_hash].trace_ids;
-        } else {
-            TraceIds cached_ids;
-            if (confirmed_interblock_trace_store().get(
-                    tx.in_msg_hash, cached_ids)) {
-                tx.trace_ids = cached_ids;
-            } else {
-                LOG(WARNING) << "Couldn't get ext_in_msg_hash_norm for confirmed tx " << tx.hash.to_hex() << ". Skipping.";
-                reusable_ = false;
-            }
-        }
-
-        if (tx.trace_ids.has_value()) {
-            for (const auto& out_msg : tx.out_msgs) {
-                confirmed_interblock_trace_store().put(
-                    out_msg.hash, tx.trace_ids.value());
-            }
-        }
-        tx_by_in_msg_hash_.insert({tx.in_msg_hash, tx});
-    }
+    index_ = trace_store_->resolve(txs_, block_data_state_.block_data->block_id().id);
+    reusable_ = index_.complete;
     head_finished_(block_data_state_.block_data->block_id());
     emulate_traces(measurement);
 }
@@ -605,7 +604,7 @@ void ConfirmedBlockEmulator::emulate_traces(MeasurementPtr measurement) {
     if (!tx.trace_ids.has_value()) {
       continue;
     }
-    if (tx_by_out_msg_hash_.find(tx.in_msg_hash) != tx_by_out_msg_hash_.end()) {
+    if (index_.senders.count(tx.in_msg_hash)) {
       continue;
     }
     roots_by_trace[tx.trace_ids->ext_in_msg_hash_norm].push_back(&tx);
@@ -709,9 +708,9 @@ std::unique_ptr<TraceNode> ConfirmedBlockEmulator::construct_confirmed_trace(con
             continue;
         }
 
-        auto it = tx_by_in_msg_hash_.find(out_msg.hash);
-        if (it != tx_by_in_msg_hash_.end()) {
-            auto child = construct_confirmed_trace(it->second, reqs, nullptr, depth + 1);
+        auto it = index_.receivers.find(out_msg.hash);
+        if (it != index_.receivers.end()) {
+            auto child = construct_confirmed_trace(txs_[it->second], reqs, nullptr, depth + 1);
             trace_node->children.push_back(std::move(child));
         } else {
             size_t idx = trace_node->children.size();

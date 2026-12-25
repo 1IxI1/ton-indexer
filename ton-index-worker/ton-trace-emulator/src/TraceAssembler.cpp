@@ -230,7 +230,7 @@ namespace {
 using ClassifierInterfaces = mch::TieredLookupSource::InterfaceMap;
 
 td::Status apply_fragment(TraceTransition& transition, const Trace& patch, const std::string& trace_key,
-                          std::shared_ptr<ClassifierInterfaces>& mutable_interfaces) {
+                          std::shared_ptr<ClassifierInterfaces>& mutable_interfaces, TraceStateJournal& journal) {
   auto& next = transition.next_trace;
   if (stale_root_update(next, patch)) {
     return td::Status::OK();
@@ -254,7 +254,7 @@ td::Status apply_fragment(TraceTransition& transition, const Trace& patch, const
   const auto previous_root_key = patch.contains_root_transaction()
                                      ? trace_metadata_value(next, "root_node").value_or(std::string{})
                                      : std::string{};
-  next.nodes.apply_update(node_update.state_update, previous_root_key);
+  next.nodes.apply_update(std::move(node_update.state_update), previous_root_key, &journal);
 
   for (const auto& [address, interfaces] : patch.interfaces) {
     auto redis_interfaces = parse_interfaces(interfaces);
@@ -305,13 +305,14 @@ td::Status apply_fragment(TraceTransition& transition, const Trace& patch, const
   return td::Status::OK();
 }
 
-td::Result<TraceTransition> finish_transition(const ActiveTrace& current, TraceTransition transition) {
+td::Result<TraceTransition> finish_transition(const ActiveTrace& current, TraceTransition transition,
+                                             const TraceStateJournal& journal) {
   if (!transition.needs_redis_write) {
     transition.next_trace = ActiveTrace{};
     return transition;
   }
   auto& next = transition.next_trace;
-  transition.node_delta = current.nodes.delta_to(next.nodes);
+  transition.node_delta = current.nodes.delta_to(next.nodes, &journal);
   for (const auto& [field, value] : next.metadata) {
     auto cached = current.metadata.find(field);
     if (cached == current.metadata.end() || cached->second != value) {
@@ -351,13 +352,16 @@ td::Result<TraceTransition> TraceAssembler::apply_update(const ActiveTrace& curr
     return combined;
   }
 
+  // The graph and reference counters share pages with current. Discarding
+  // this transition on any fragment error also discards its private pages.
   combined.next_trace = current;
+  TraceStateJournal journal;
   std::shared_ptr<ClassifierInterfaces> mutable_interfaces;
   bool tx_limit_exceeded = false;
   std::set<std::string> accepted_keys;
   for (const auto& patch : update.fragments) {
     tx_limit_exceeded = tx_limit_exceeded || patch.tx_limit_exceeded;
-    auto status = apply_fragment(combined, patch, trace_key, mutable_interfaces);
+    auto status = apply_fragment(combined, patch, trace_key, mutable_interfaces, journal);
     if (status.is_error()) {
       return status.move_as_error_prefix("Failed to apply trace update fragment: ");
     }
@@ -380,7 +384,7 @@ td::Result<TraceTransition> TraceAssembler::apply_update(const ActiveTrace& curr
       }
     }
   }
-  return finish_transition(current, std::move(combined));
+  return finish_transition(current, std::move(combined), journal);
 }
 
 namespace {

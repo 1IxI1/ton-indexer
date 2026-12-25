@@ -73,14 +73,16 @@ class TestProcessor : public ITraceProcessor {
 
 struct TraceSchedulerTest : TraceEmulatorScheduler {
   int promotion_error;
+  bool bootstrap;
   td::Timestamp deadline;
   td::Promise<td::Unit> first_request;
   std::vector<ton::BlockSeqno> resolved, attempted, completed;
   std::vector<td::actor::ActorId<McBlockEmulator>> emulators;
   unsigned ordinary_writes{0};
 
-  explicit TraceSchedulerTest(int error = 0)
-      : TraceEmulatorScheduler({}, {}, "", "", "redis://127.0.0.1:1", {}, "", ""), promotion_error(error) {
+  explicit TraceSchedulerTest(int error = 0, bool bootstrap = false)
+      : TraceEmulatorScheduler({}, {}, "", "", "redis://127.0.0.1:1", {}, "", ""), promotion_error(error),
+        bootstrap(bootstrap) {
   }
 
   void check_observed_versions() {
@@ -122,6 +124,26 @@ struct TraceSchedulerTest : TraceEmulatorScheduler {
   }
 
   void start_up() override {
+    deadline = td::Timestamp::in(3);
+    alarm_timestamp() = td::Timestamp::in(0.001);
+    if (bootstrap) {
+      got_last_mc_seqno(9);
+      // Simulate the high-water mark advancing before the first requested
+      // block arrives. Empty blocks still run the real resolve/commit pipeline.
+      last_fetched_seqno_ = 11;
+      seqno_fetched(11, empty_test_block(11));
+      ASSERT_EQ(9u, last_started_finalized_seqno_);
+      ASSERT_EQ(0u, finalized_blocks_in_pipeline_);
+      auto signed_head = test_block(8, 'a');
+      confirmed_head_in_progress_ = signed_head;
+      seqno_fetched(10, empty_test_block(10));
+      ASSERT_EQ(0u, finalized_blocks_in_pipeline_);
+      confirmed_block_head_finished(signed_head);
+      ASSERT_EQ(10u, last_started_finalized_seqno_);
+      ASSERT_EQ(1u, blocks_to_emulate_.size());
+      ASSERT_TRUE(blocks_to_emulate_.count(11));
+      return;
+    }
     last_started_finalized_seqno_ = last_fetched_seqno_ = 11;
     finalized_blocks_in_pipeline_ = 2;
     finalized_ready_.reset(10);
@@ -130,8 +152,6 @@ struct TraceSchedulerTest : TraceEmulatorScheduler {
           td::actor::send_closure(self, &TraceSchedulerTest::processor_started, seqno, std::move(promise));
         });
     start_mc(10);
-    deadline = td::Timestamp::in(3);
-    alarm_timestamp() = td::Timestamp::in(0.001);
   }
 
   void check_regular_result_waits() {
@@ -224,6 +244,20 @@ struct TraceSchedulerTest : TraceEmulatorScheduler {
 
   void alarm() override {
     ASSERT_TRUE(!deadline.is_in_past());
+    if (bootstrap) {
+      if (finalized_blocks_in_pipeline_) {
+        alarm_timestamp() = td::Timestamp::in(0.001);
+        return;
+      }
+      ASSERT_EQ(11u, last_started_finalized_seqno_);
+      ASSERT_TRUE(blocks_to_emulate_.empty());
+      ASSERT_TRUE(!finalized_commit_);
+      ASSERT_TRUE(finalized_ready_.insert(12, FinalizedBlockResult{.mc_seqno = 12}));
+      auto next = finalized_ready_.take_next();
+      ASSERT_TRUE(next && next->seqno == 12);
+      td::actor::SchedulerContext::get().stop();
+      return;
+    }
     if (completed.size() != 2 || finalized_commit_) {
       alarm_timestamp() = td::Timestamp::in(0.001);
       return;
@@ -238,6 +272,14 @@ struct TraceSchedulerTest : TraceEmulatorScheduler {
     td::actor::SchedulerContext::get().stop();
   }
 };
+
+TEST(TraceScheduler, first_two_blocks_start_and_commit_in_order_after_reversed_fetches) {
+  td::actor::Scheduler scheduler({1});
+  td::actor::ActorOwn<TraceSchedulerTest> test;
+  scheduler.run_in_context([&] { test = td::actor::create_actor<TraceSchedulerTest>("BootstrapTest", 0, true); });
+  scheduler.run();
+  scheduler.run_in_context([&] { test.reset(); });
+}
 
 TEST(ConfirmedPromotion, multiple_observed_versions_disable_reuse_until_finalization) {
   TraceSchedulerTest test;

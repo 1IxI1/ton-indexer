@@ -39,7 +39,7 @@ class TraceEmulatorScheduler : public td::actor::Actor {
     std::function<void(Trace, td::Promise<td::Unit>, MeasurementPtr)> process_trace_update_;
     td::actor::ActorOwn<DbEventListener> db_event_listener_;
 
-    ton::BlockSeqno last_known_seqno_{0};
+    std::optional<ton::BlockSeqno> last_known_seqno_;
     ton::BlockSeqno last_fetched_seqno_{0};
     ton::BlockSeqno last_started_finalized_seqno_{0};
 
@@ -73,6 +73,7 @@ class TraceEmulatorScheduler : public td::actor::Actor {
     // Signed events are parent-first. Only this short parse/resolve stage is
     // serialized; confirmed tail emulators remain in flight in parallel.
     std::optional<ton::BlockIdExt> confirmed_head_in_progress_;
+    std::shared_ptr<InterblockTraceStore> trace_store_ = std::make_shared<InterblockTraceStore>();
 
     struct FinalizedCommitState {
         ton::BlockSeqno seqno;

@@ -68,7 +68,7 @@ struct TraceTransition {
 
 class TraceAssembler {
  public:
-  // Applies all disconnected fragments in order to one private working copy.
+  // Applies all disconnected fragments in order to one copy-on-write snapshot.
   // Computes one final delta/version; current stays unchanged, including on error.
   td::Result<TraceTransition> apply_update(const ActiveTrace& current, TraceUpdate& update,
                                            const std::string& trace_key) const;

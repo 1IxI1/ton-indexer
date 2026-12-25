@@ -47,8 +47,9 @@ TraceStateUpdate update(std::string root, std::initializer_list<TraceStateNode> 
 TraceStateChange prepare_change(const TraceState& state, const TraceStateUpdate& next,
                                const std::string& previous_root_key = {}) {
     auto working = state;
-    working.apply_update(next, previous_root_key);
-    return TraceStateChange{.delta = state.delta_to(working), .resulting_nodes = working.nodes()};
+    TraceStateJournal journal;
+    working.apply_update(next, previous_root_key, &journal);
+    return TraceStateChange{.delta = state.delta_to(working, &journal), .resulting_nodes = std::move(working)};
 }
 
 TraceStateDelta apply(TraceState& state, const TraceStateUpdate& next) {
@@ -334,6 +335,61 @@ TEST(TraceState, large_trace_leaf_update_is_still_a_single_node_delta) {
     ASSERT_TRUE(change.delta.removed_node_keys.empty());
     ASSERT_TRUE(change.delta.added_index_refs.empty());
     ASSERT_TRUE(change.delta.removed_index_refs.empty());
+    std::size_t changed_entries = 0;
+    for (const auto& [key, original] : state.nodes()) {
+        changed_entries += change.resulting_nodes.find(key) != &original;
+    }
+    ASSERT_EQ(1u, changed_entries);
+    ASSERT_EQ(Finality::Emulated, state.find("leaf-500")->finality);
+    ASSERT_EQ(Finality::Confirmed, change.resulting_nodes.find("leaf-500")->finality);
+}
+
+TEST(TraceState, reference_counts_span_fragments_and_only_emit_the_last_removal) {
+    TraceState original;
+    auto shared = index_for("shared");
+    auto a = node("a", Finality::Emulated);
+    auto b = node("b", Finality::Emulated);
+    a.index_refs = {shared, shared};
+    b.index_refs = {shared};
+    auto initial = original.upsert_nodes({a, b});
+    ASSERT_EQ(std::vector<TraceStateIndexRef>({shared}), initial.delta.added_index_refs);
+    original.apply(std::move(initial));
+
+    TraceState next = original;
+    TraceStateJournal journal;
+    next.apply_update(update("a", {node("a", Finality::Confirmed)}), {}, &journal);
+    ASSERT_TRUE(original.delta_to(next, &journal).removed_index_refs.empty());
+    next.apply_update(update("b", {node("b", Finality::Confirmed)}), {}, &journal);
+    auto delta = original.delta_to(next, &journal);
+    ASSERT_EQ(std::vector<TraceStateIndexRef>({shared}), delta.removed_index_refs);
+    ASSERT_EQ(2u, delta.added_index_refs.size());
+    ASSERT_EQ(original.delta_to(next).removed_index_refs, delta.removed_index_refs);
+
+    b.finality = Finality::Finalized;
+    next.apply_update(update("b", {b}), {}, &journal);
+    ASSERT_TRUE(original.delta_to(next, &journal).removed_index_refs.empty());
+    ASSERT_EQ(1u, original.delta_to(next, &journal).added_index_refs.size());
+}
+
+TEST(TraceState, pruning_whole_pages_keeps_the_original_snapshot_and_sorted_iteration) {
+    TraceState initial;
+    std::vector<TraceStateNode> nodes;
+    std::vector<std::string> leaves;
+    for (int i = 250; i >= 0; --i) {
+        leaves.push_back("leaf-" + std::to_string(i));
+        nodes.push_back(node(leaves.back(), Finality::Emulated));
+    }
+    nodes.push_back(node("root", Finality::Emulated, leaves));
+    initial.apply(initial.upsert_nodes(std::move(nodes)));
+    auto change = prepare_change(initial, update("root", {node("root", Finality::Confirmed, {"leaf-100"})}));
+    ASSERT_EQ(250u, change.delta.removed_node_keys.size());
+    ASSERT_EQ(250u, change.delta.removed_index_refs.size());
+    ASSERT_EQ(252u, initial.nodes().size());
+    ASSERT_TRUE(initial.find("leaf-0") != nullptr);
+    std::vector<std::string> kept;
+    for (const auto& [key, _] : change.resulting_nodes.nodes()) kept.push_back(key);
+    ASSERT_EQ(std::vector<std::string>({"leaf-100", "root"}), kept);
+    ASSERT_TRUE(initial.find("leaf-100") == change.resulting_nodes.find("leaf-100"));
 }
 
 TEST(TraceState, working_copy_preserves_reattached_branches_and_produces_one_final_delta) {

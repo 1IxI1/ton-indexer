@@ -55,7 +55,8 @@ class TraceProcessor : public ITraceProcessor {
   void schedule_trace(const std::string& trace_key);
   void request_cleanup(const std::string& trace_key, TraceCleanupMode mode);
   void start_replaced_confirmed_root_ttl(const std::string& trace_key);
-  void update_lifecycle(const std::string& trace_key);
+  void update_lifecycle(const std::string& trace_key, double now = td::Timestamp::now().at());
+  void expire_traces(double now);
   bool touch_oversized_trace(const std::string& trace_key);
   void enqueue_trace_update(TraceUpdate update, bool confirmed, td::Promise<td::Unit> regular_promise,
                             td::Promise<ConfirmedTraceSnapshot> confirmed_promise);

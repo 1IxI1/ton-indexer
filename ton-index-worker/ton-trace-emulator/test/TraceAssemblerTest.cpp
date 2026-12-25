@@ -243,6 +243,44 @@ TEST(TraceAssembler, invalid_later_fragment_keeps_original_nodes_metadata_and_in
   ASSERT_EQ(1u, current.classifier_interfaces->count(account));
 }
 
+TEST(TraceAssembler, large_leaf_update_shares_untouched_entries_and_rolls_back_a_failed_last_fragment) {
+  using namespace trace_test;
+  auto external = message(300, true);
+  std::vector<td::Ref<vm::Cell>> outputs;
+  for (unsigned i = 0; i < 499; ++i) outputs.push_back(message(301 + i));
+  auto root = trace_test::node(external, outputs, FinalityState::Finalized);
+  td::Bits256 root_hash = root->transaction_root->get_hash().bits();
+  for (const auto& output : outputs) {
+    root->children.push_back(trace_test::node(output, {}, FinalityState::Emulated, 200));
+  }
+  ActiveTrace current;
+  trace_test::apply(current, trace(std::move(root), external));
+  ASSERT_EQ(500u, current.nodes.nodes().size());
+  const auto original = current.nodes;
+  auto count_replaced = [&](const TraceState& state) {
+    std::size_t changed = 0;
+    for (const auto& [key, entry] : original.nodes()) {
+      changed += state.find(key) != &entry;
+    }
+    return changed;
+  };
+  auto patch = trace(trace_test::node(outputs.front(), {}, FinalityState::Finalized, 201), external, root_hash);
+  auto update = make_trace_update(std::move(patch), {});
+  auto transition = TraceAssembler().apply_update(current, update, "trace").move_as_ok();
+  ASSERT_EQ(1u, count_replaced(transition.next_trace.nodes));
+  ASSERT_EQ(1u, transition.node_delta.upserted_nodes.size());
+  ASSERT_EQ(1u, transition.node_delta.removed_index_refs.size());
+  ASSERT_EQ(1u, transition.node_delta.added_index_refs.size());
+
+  auto bad = trace(trace_test::node(outputs.back(), {}, FinalityState::Finalized), external, root_hash);
+  bad.root->transaction_root.clear();
+  update.fragments.push_back(std::move(bad));
+  ASSERT_TRUE(TraceAssembler().apply_update(current, update, "trace").is_error());
+  ASSERT_EQ(0u, count_replaced(current.nodes));
+  ASSERT_EQ(TraceStateFinality::Emulated, current.nodes.find(key(outputs.front()))->finality);
+  ASSERT_EQ(1u, current.update_seq);
+}
+
 TEST(TraceAssembler, update_sequence_increments_once_for_multiple_fragments_near_overflow) {
   using namespace trace_test;
   auto a = message(221, true), b = message(222), c = message(223);

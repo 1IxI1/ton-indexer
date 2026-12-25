@@ -70,9 +70,6 @@ bool TraceEmulatorScheduler::has_pending_db_events() const {
 }
 
 bool TraceEmulatorScheduler::has_ready_finalized_block() const {
-    if (last_started_finalized_seqno_ == 0) {
-        return false;
-    }
     return blocks_to_emulate_.find(last_started_finalized_seqno_ + 1) !=
            blocks_to_emulate_.end();
 }
@@ -164,24 +161,28 @@ void TraceEmulatorScheduler::start_up() {
 }
 
 void TraceEmulatorScheduler::got_last_mc_seqno(ton::BlockSeqno new_last_known_seqno) {
-    if (new_last_known_seqno == last_known_seqno_) {
+    if (last_known_seqno_ && new_last_known_seqno <= *last_known_seqno_) {
         return;
     }
 
     LOG(INFO) << "New masterchain block " << new_last_known_seqno;
 
-    if (last_known_seqno_ == 0) {
+    if (!last_known_seqno_) {
+        // Fetches may finish in any order. Both cursors start at the first
+        // requested height, regardless of which response updates the context.
         last_known_seqno_ = new_last_known_seqno;
         last_fetched_seqno_ = new_last_known_seqno;
+        last_started_finalized_seqno_ = new_last_known_seqno;
+        finalized_ready_.reset(new_last_known_seqno + 1);
         return;
     }
 
-    if (new_last_known_seqno > last_known_seqno_ + 1) {
-        LOG(WARNING) << "More than one new masterchain block appeared. Skipping to the newest one, from " << last_known_seqno_ << " to " << new_last_known_seqno;
+    if (new_last_known_seqno > *last_known_seqno_ + 1) {
+        LOG(WARNING) << "Catching up on masterchain blocks from " << *last_known_seqno_ + 1 << " to " << new_last_known_seqno;
     }
 
-    for (auto seqno = last_known_seqno_ + 1; seqno <= new_last_known_seqno; seqno++) {
-        seqnos_to_fetch_.insert(seqno);
+    for (auto seqno = *last_known_seqno_; seqno < new_last_known_seqno; ) {
+        seqnos_to_fetch_.insert(++seqno);
     }
 
     last_known_seqno_ = new_last_known_seqno;
@@ -223,11 +224,10 @@ void TraceEmulatorScheduler::fetch_error(std::uint32_t seqno, td::Status error) 
 void TraceEmulatorScheduler::seqno_fetched(std::uint32_t seqno, schema::MasterchainBlockDataState mc_data_state) {
     LOG(INFO) << "Fetched seqno " << seqno;
 
-    last_finalized_mc_block_time_ = mc_data_state.shard_blocks_[0].handle->unix_time();
-
     if (seqno > last_fetched_seqno_) {
         LOG(INFO) << "Setting last fetched seqno to " << seqno;
         last_fetched_seqno_ = seqno;
+        last_finalized_mc_block_time_ = mc_data_state.shard_blocks_[0].handle->unix_time();
 
         latest_config_ = mc_data_state.config_;
         latest_shard_states_.clear();
@@ -250,18 +250,15 @@ void TraceEmulatorScheduler::seqno_fetched(std::uint32_t seqno, schema::Masterch
         }
     }
 
-    blocks_to_emulate_[seqno] = mc_data_state;
+    blocks_to_emulate_.emplace(seqno, std::move(mc_data_state));
     start_next_finalized_block();
     process_signed_blocks();
 }
 
 void TraceEmulatorScheduler::start_next_finalized_block() {
-    if (last_started_finalized_seqno_ == 0) {
-        last_started_finalized_seqno_ = last_fetched_seqno_;
-        finalized_ready_.reset(last_fetched_seqno_ + 1);
-    }
-
-    if (finalized_trace_ids_in_progress_ ||
+    // Let an already dispatched signed head publish its links before closing
+    // them. Its tail emulation can continue in parallel with finalization.
+    if (confirmed_head_in_progress_ || finalized_trace_ids_in_progress_ ||
         finalized_blocks_in_pipeline_ >= kMaxFinalizedBlocksInFlight) {
         return;
     }
@@ -284,6 +281,7 @@ void TraceEmulatorScheduler::start_next_finalized_block() {
         if (block_id.is_masterchain()) {
             continue;
         }
+        trace_store_->close_confirmed(block_id.id);
         closed_shard_blocks.push_back(block_id.id);
         if (!has_shard_blocks) {
             reuse_confirmed_state = true;
@@ -339,7 +337,7 @@ void TraceEmulatorScheduler::start_next_finalized_block() {
     auto actor_name = PSLICE() << "McBlockEmulator" << seqno;
     auto block = std::move(it->second);
     td::actor::create_actor<McBlockEmulator>(
-        actor_name, std::move(block), std::move(trace_ids_resolved), std::move(promote), std::move(P)).release();
+        actor_name, std::move(block), std::move(trace_ids_resolved), std::move(promote), std::move(P), trace_store_).release();
 
     blocks_to_emulate_.erase(it);
     last_started_finalized_seqno_++;
@@ -709,7 +707,7 @@ void TraceEmulatorScheduler::process_signed_blocks() {
         td::actor::create_actor<ConfirmedBlockEmulator>(actor_name, FinalityState::Confirmed, std::move(block_data_state), latest_config_,
                                                         std::move(shard_snapshot_copy), std::move(trace_processor),
                                                         std::move(head_finished),
-                                                        std::move(P))
+                                                        std::move(P), trace_store_)
             .release();
         return;
     }

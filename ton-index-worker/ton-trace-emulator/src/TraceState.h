@@ -2,11 +2,13 @@
 
 #include <compare>
 #include <cstdint>
-#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "TraceStateMap.h"
 
 enum class TraceStateFinality : std::uint8_t {
     Emulated = 0,
@@ -64,21 +66,21 @@ struct TraceStateDelta {
     bool empty() const;
 };
 
-// One prepared update contains both the small Redis delta and the complete
-// state which becomes current after Redis accepts that delta.
-struct TraceStateChange {
-    TraceStateDelta delta;
-    std::map<std::string, TraceStateNode> resulting_nodes;
-};
+struct TraceStateChange;
+
+// One journal spans all fragments of an update, including detached branches.
+using TraceStateJournal = std::set<std::string>;
 
 class TraceState {
 public:
-    // Applies a fragment to an exclusively owned working copy, without
-    // copying the graph or computing a delta. Compare with the original state
-    // using delta_to() after all fragments have been applied.
+    using Nodes = TraceStateMap<std::string, TraceStateNode>;
+
+    // Copies of a state share immutable entries. Only touched pages become
+    // private while the fragments are applied.
     // previous_root_key is supplied only when replacing the canonical root,
     // whose raw message hash may differ from update.root_key.
-    void apply_update(const TraceStateUpdate& update, const std::string& previous_root_key = {});
+    void apply_update(TraceStateUpdate update, const std::string& previous_root_key = {},
+                      TraceStateJournal* journal = nullptr);
 
     // Inserts/replaces already accepted nodes without pruning. Promotion
     // validates that only finality changes before calling this method.
@@ -88,11 +90,19 @@ public:
     void apply(TraceStateChange&& change) noexcept;
 
     // Computes the exact Redis-facing delta from this state to resulting.
-    TraceStateDelta delta_to(const TraceState& resulting) const;
+    TraceStateDelta delta_to(const TraceState& resulting, const TraceStateJournal* journal = nullptr) const;
 
     const TraceStateNode* find(const std::string& key) const;
-    const std::map<std::string, TraceStateNode>& nodes() const;
+    const Nodes& nodes() const { return nodes_; }
 
 private:
-    std::map<std::string, TraceStateNode> nodes_;
+    Nodes nodes_;
+    TraceStateMap<TraceStateIndexRef, std::size_t> index_counts_;
+
+    void replace(const std::string& key, TraceStateNode* next, TraceStateJournal* journal);
+};
+
+struct TraceStateChange {
+    TraceStateDelta delta;
+    TraceState resulting_nodes;
 };

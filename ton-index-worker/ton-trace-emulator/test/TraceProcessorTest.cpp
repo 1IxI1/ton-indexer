@@ -188,7 +188,27 @@ struct TraceProcessorTest : TraceProcessor {
   auto& state() { return *impl_; }
   void resume() { start_next_operations(); }
   void schedule(const std::string& key) { schedule_trace(key); }
+  void refresh(const std::string& key, double now) { update_lifecycle(key, now); }
+  void expire(double now) { expire_traces(now); }
   void written(std::string key) { write_finished(std::move(key), td::Status::OK(), {}); }
+  void failed(std::string key) { write_finished(std::move(key), td::Status::Error("test cleanup failure"), {}); }
+  void classify_queued(const std::string& key) {
+    auto& slot = impl_->traces.at(key);
+    auto request = std::move(std::get<InsertRequest>(slot.queued.front()));
+    slot.queued.pop_front();
+    auto transition = TraceAssembler().apply_update(*slot.current, request.update, key).move_as_ok();
+    slot.classification.emplace(ClassificationWork{
+        .update = std::move(request.update),
+        .transition = std::move(transition),
+        .completion = std::move(request.completion),
+        .contains_real_root = request.contains_real_root,
+    });
+    const auto& next = slot.classification->transition.next_trace;
+    mch::EmuActionPayload payload;
+    payload.finality = trace_finality(next);
+    payload.update_seq = next.update_seq;
+    classification_ready(key, std::move(payload));
+  }
   void classified(std::string key, td::Result<mch::EmuClassifyResult> result) {
     classification_finished(std::move(key), std::move(result));
   }
@@ -751,6 +771,127 @@ TEST(TraceProcessor, finalized_overtakes_waiting_nonfinalized_without_duplicate_
   });
 }
 
+TEST(TraceProcessor, finalized_root_waits_for_invalidation_and_its_retries) {
+  for (int arrival : {0, 1, 2}) {
+    TraceProcessorTest::run([&](auto& processor) {
+      using namespace trace_test;
+      auto& state = processor.state();
+      state.classifiers.resize(1);  // Hold general work until cleanup completes.
+      auto msg = message(900, true);
+      auto update = make_trace_update(trace(node(msg, {}, FinalityState::Finalized), msg), {});
+      const auto id = update.fragments.front().ext_in_msg_hash_norm;
+      const auto trace_key = td::base64_encode(id.as_slice());
+      int completed = 0;
+      auto enqueue = [&] {
+        processor.process_trace_update(std::move(update), td::PromiseCreator::lambda([&](td::Result<td::Unit> result) {
+          ASSERT_TRUE(result.is_ok());
+          ++completed;
+        }));
+      };
+      if (arrival == 0) enqueue();
+      processor.invalidate({id});
+      auto& slot = state.traces.at(trace_key);
+      ASSERT_TRUE(slot.in_flight && slot.in_flight->kind == InFlightKind::Cleanup);
+      if (arrival == 2) processor.failed(trace_key);
+      if (arrival != 0) enqueue();
+      if (arrival == 2) {
+        ASSERT_EQ(TraceReadyQueue::None, slot.scheduled_queue);
+        processor.expire(slot.deadline + 1);
+        processor.resume();
+        ASSERT_TRUE(slot.in_flight && slot.in_flight->kind == InFlightKind::Cleanup);
+      }
+      ASSERT_EQ(0, completed);
+      ASSERT_EQ(1u, state.pending_updates);
+      ASSERT_EQ(1u, slot.queued.size());
+      processor.written(trace_key);
+      ASSERT_EQ(TraceReadyQueue::FinalizedGeneral, slot.scheduled_queue);
+      ASSERT_TRUE(!slot.current->root());
+      ASSERT_EQ(0, completed);
+      processor.classify_queued(trace_key);
+      ASSERT_TRUE(slot.in_flight && slot.in_flight->kind == InFlightKind::Update);
+      processor.written(trace_key);
+      ASSERT_EQ(1, completed);
+      ASSERT_EQ(0u, state.pending_updates);
+      ASSERT_TRUE(state.active_traces.empty());
+      ASSERT_TRUE(slot.current->root() != nullptr);
+      ASSERT_EQ(TraceStateFinality::Finalized, slot.current->root()->finality);
+      ASSERT_EQ(key(msg), slot.current->root()->key);
+    });
+  }
+}
+
+TEST(TraceProcessor, invalidation_during_finalized_write_cannot_erase_the_new_root) {
+  TraceProcessorTest::run([](auto& processor) {
+    using namespace trace_test;
+    auto& state = processor.state();
+    state.classifiers.resize(1);
+    auto msg = message(901, true);
+    auto update = make_trace_update(trace(node(msg, {}, FinalityState::Finalized), msg), {});
+    const auto id = update.fragments.front().ext_in_msg_hash_norm;
+    const auto trace_key = td::base64_encode(id.as_slice());
+    processor.process_trace_update(std::move(update), {});
+    processor.classify_queued(trace_key);
+    auto& slot = state.traces.at(trace_key);
+    ASSERT_TRUE(slot.in_flight && slot.in_flight->kind == InFlightKind::Update);
+    processor.invalidate({id});
+    ASSERT_TRUE(slot.cleanup_requested);
+    processor.written(trace_key);
+    ASSERT_TRUE(!slot.cleanup_requested && !slot.in_flight);
+    ASSERT_EQ(TraceStateFinality::Finalized, slot.current->root()->finality);
+    ASSERT_EQ(0u, state.pending_updates);
+  });
+}
+
+TEST(TraceProcessor, oversized_cleanup_still_drops_finalized_requests) {
+  std::deque<TraceRequest> queued;
+  queued.emplace_back(InsertRequest{.update = make_trace_update(trace_fragment('a', FinalityState::Finalized, 1), {})});
+  queued.emplace_back(PromoteConfirmedRequest{});
+  std::size_t pending = 1;
+  ASSERT_TRUE(resolve_terminal_queue(std::move(queued), pending, TraceCleanupMode::Oversized).empty());
+  ASSERT_EQ(0u, pending);
+}
+
+TEST(TraceProcessor, deadline_buckets_renew_open_traces_but_keep_the_first_pending_deadline) {
+  TraceProcessorTest::run([](auto& processor) {
+    auto& state = processor.state();
+    auto& pending = state.traces["pending"];
+    pending.current = std::make_shared<const ActiveTrace>(trace_with_actions(FinalityState::Emulated, {}));
+    auto& open = state.traces["open"];
+    auto active = trace_with_actions(FinalityState::Finalized, {});
+    active.nodes.apply(active.nodes.upsert_nodes({TraceStateNode{.key = "tail"}}));
+    open.current = std::make_shared<const ActiveTrace>(std::move(active));
+    for (double now : {100.25, 120.5}) {
+      processor.refresh("pending", now);
+      processor.refresh("open", now);
+    }
+    ASSERT_EQ(130.25, pending.deadline);
+    ASSERT_EQ(420.5, open.deadline);
+    ASSERT_TRUE(state.deadlines.take_due(129).empty());
+    processor.expire(130.1);  // Same bucket, before the exact deadline.
+    ASSERT_TRUE(!pending.cleanup_requested);
+    processor.expire(130.25);
+    ASSERT_TRUE(pending.cleanup_requested);
+    ASSERT_TRUE(state.deadlines.take_due(401).empty());  // Old open deadline was removed.
+    open.classification.emplace();
+    processor.expire(421);
+    ASSERT_TRUE(!open.cleanup_requested);
+    open.classification.reset();
+    processor.expire(422);
+    ASSERT_TRUE(open.cleanup_requested);
+
+    state.oversized_deadlines.set("large", state.oversized_traces["large"], 500);
+    state.oversized_deadlines.set("large", state.oversized_traces["large"], 510);
+    processor.expire(501);
+    ASSERT_EQ(1u, state.oversized_traces.size());
+    state.traces.try_emplace("large");
+    processor.expire(511);
+    ASSERT_EQ(1u, state.oversized_traces.size());
+    state.traces.erase("large");
+    processor.expire(512);
+    ASSERT_TRUE(state.oversized_traces.empty());
+  });
+}
+
 TEST(TraceProcessor, finalized_updates_and_promotions_share_a_stable_fifo_prefix) {
   TraceProcessorTest::run([](auto& processor) {
     auto& state = processor.state();
@@ -1084,7 +1225,9 @@ TEST(TraceProcessor, queue_snapshot_accounts_for_pending_updates) {
   cleanup.cleanup_requested = true;
   traces["promotion"].queued.emplace_back(PromoteConfirmedRequest{});
 
-  const auto snapshot = collect_queue_snapshot(traces);
+  traces.try_emplace("idle");
+  const auto snapshot = collect_queue_snapshot(traces, {"queued", "classifying", "classified", "writing",
+                                                         "cleanup", "promotion"});
   ASSERT_EQ(2u, snapshot.queued_updates);
   ASSERT_EQ(1u, snapshot.classifying);
   ASSERT_EQ(1u, snapshot.classified_waiting_write);
