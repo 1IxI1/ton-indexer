@@ -3,14 +3,15 @@ package crud
 import (
 	"context"
 	"fmt"
-	"github.com/toncenter/ton-indexer/ton-index-go/index/rowdata"
 	"log"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/detect"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/parse"
+	"github.com/toncenter/ton-indexer/ton-index-go/index/rowdata"
 )
 
 func buildJettonMastersQuery(req models.JettonMasterRequest, settings models.RequestSettings) (string, error) {
@@ -70,7 +71,7 @@ func buildJettonWalletsQuery(req models.JettonWalletRequest, settings models.Req
 		if err != nil {
 			return "", err
 		}
-		orderby_query = " ORDER BY J.balance " + order + ", J.id ASC"
+		orderby_query = " ORDER BY J.balance " + order + ", J.address " + order
 	}
 	if f := filterByArray("J.address", req.Address); f != "" {
 		filter_list = append(filter_list, f)
@@ -105,6 +106,15 @@ type txLtListParts struct {
 	filterList []string
 	orderBy    string
 	orderByNow bool
+}
+
+// Keep the full primary key in the order, including for events in the same second.
+func jettonEventOrder(orderByNow bool, order string) string {
+	columns := []string{"T.tx_now", "T.tx_lt", "T.tx_hash", "T.mc_seqno"}
+	if !orderByNow {
+		columns = columns[1:]
+	}
+	return " order by " + strings.Join(columns, " "+order+", ") + " " + order
 }
 
 func jettonTransfersQueryParts(req models.JettonTransferRequest, sortOrder string) txLtListParts {
@@ -160,13 +170,7 @@ func jettonTransfersQueryParts(req models.JettonTransferRequest, sortOrder strin
 		filter_list = append(filter_list, fmt.Sprintf("T.tx_lt <= %d", *v))
 	}
 
-	order_col := "T.tx_lt"
-	if orderByNow {
-		order_col = "T.tx_now"
-	}
-	orderby_query := fmt.Sprintf(" order by %s %s", order_col, sortOrder)
-
-	return txLtListParts{clmnQuery: clmn_query, fromQuery: from_query, filterList: filter_list, orderBy: orderby_query, orderByNow: orderByNow}
+	return txLtListParts{clmnQuery: clmn_query, fromQuery: from_query, filterList: filter_list, orderBy: jettonEventOrder(orderByNow, sortOrder), orderByNow: orderByNow}
 }
 
 func buildTxLtListOffset(p txLtListParts, offset, limit int) string {
@@ -219,13 +223,7 @@ func jettonBurnsQueryParts(req models.JettonBurnRequest, sortOrder string) txLtL
 		filter_list = append(filter_list, fmt.Sprintf("T.tx_lt <= %d", *v))
 	}
 
-	order_col := "T.tx_lt"
-	if orderByNow {
-		order_col = "T.tx_now"
-	}
-	orderby_query := fmt.Sprintf(" order by %s %s", order_col, sortOrder)
-
-	return txLtListParts{clmnQuery: clmn_query, fromQuery: from_query, filterList: filter_list, orderBy: orderby_query, orderByNow: orderByNow}
+	return txLtListParts{clmnQuery: clmn_query, fromQuery: from_query, filterList: filter_list, orderBy: jettonEventOrder(orderByNow, sortOrder), orderByNow: orderByNow}
 }
 
 // jettonRouteWindow builds the shared transfer/burn router window.
@@ -246,25 +244,72 @@ func queryTxLtListRouted[T any](
 	w routeWindow,
 	parts txLtListParts,
 	offset, limit int,
-	fetch func(query string, conn *pgxpool.Conn) ([]T, error),
+	settings models.RequestSettings,
+	scan func(pgx.Row) (*T, error),
 	orderKeyOf func(*T) *uint64,
 ) ([]T, error) {
+	limit = max(1, limit)
 	query := buildTxLtListOffset(parts, offset, limit)
+	fetch := func(conn *pgxpool.Conn, query string, args ...any) ([]T, error) {
+		if settings.DebugRequest {
+			log.Println("Debug query:", query)
+		}
+		ctx, cancel := requestContext(settings)
+		defer cancel()
+		rows, err := conn.Query(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		res := []T{}
+		for rows.Next() {
+			row, err := scan(rows)
+			if err != nil {
+				return nil, err
+			}
+			res = append(res, *row)
+		}
+		return res, rows.Err()
+	}
 
 	// Single pool: read cold directly, no classification.
 	dec := routeCold
 	var floor uint64
+	var merge bool
+	var hotPrefix []T
 	if fc.federated {
 		dec = classifyRoute(w, fc.split, fc.utimeMargin)
 		floor = fc.split.Lt
 		if parts.orderByNow {
 			floor = fc.split.Utime + fc.utimeMargin
 		}
+		if _, single := idSingleLeg(w, fc.split, fc.utimeMargin); !single {
+			// A mixed page reads keys and payloads in the same snapshot on each side.
+			fc.snapshot = true
+			if dec == routeCold {
+				// Ascending or crossing the split: acquire hot before cold as on a retry.
+				_, err := fc.hot()
+				merge = err == nil
+			}
+		}
 	}
 
-	rows, _, err := routedPage(fc, dec,
-		func(conn *pgxpool.Conn) ([]T, error) { return fetch(query, conn) },
-		orderKeyOf, limit, floor)
+	rows, _, err := routedPage(fc, dec, func(conn *pgxpool.Conn) ([]T, error) {
+		if merge && conn == fc.coldConn {
+			return mixedJettonPage(fc, w, parts, offset, limit, settings, hotPrefix, fetch)
+		}
+		rows, err := fetch(conn, query)
+		// A short or split-crossing hot page may contain events above cold's
+		// finalized height. A failed hot read still falls back to cold alone.
+		if conn == fc.hotConn && dec == routeHotVerify && err == nil {
+			// Even an empty page can have a nonempty prefix before OFFSET.
+			merge = offset > 0 || len(rows) > 0
+			if offset == 0 {
+				hotPrefix = rows
+			}
+		}
+		return rows, err
+	}, orderKeyOf, limit, floor)
 	return rows, err
 }
 
@@ -292,10 +337,10 @@ func queryJettonTransfersRouted(
 	parts txLtListParts,
 	sortOrder string,
 	offset, limit int,
-	fetch func(query string, conn *pgxpool.Conn) ([]models.JettonTransfer, error),
+	settings models.RequestSettings,
 ) ([]models.JettonTransfer, error) {
 	w := jettonRouteWindow(req.StartLt, req.EndLt, req.StartUtime, req.EndUtime, parts.orderByNow, sortOrder == "desc")
-	return queryTxLtListRouted(fc, w, parts, offset, limit, fetch, jettonTransferOrderKey(parts.orderByNow))
+	return queryTxLtListRouted(fc, w, parts, offset, limit, settings, parse.ScanJettonTransfer, jettonTransferOrderKey(parts.orderByNow))
 }
 
 // queryJettonBurnsRouted routes one jetton-burns page through the hot/cold router.
@@ -305,10 +350,10 @@ func queryJettonBurnsRouted(
 	parts txLtListParts,
 	sortOrder string,
 	offset, limit int,
-	fetch func(query string, conn *pgxpool.Conn) ([]models.JettonBurn, error),
+	settings models.RequestSettings,
 ) ([]models.JettonBurn, error) {
 	w := jettonRouteWindow(req.StartLt, req.EndLt, req.StartUtime, req.EndUtime, parts.orderByNow, sortOrder == "desc")
-	return queryTxLtListRouted(fc, w, parts, offset, limit, fetch, jettonBurnOrderKey(parts.orderByNow))
+	return queryTxLtListRouted(fc, w, parts, offset, limit, settings, parse.ScanJettonBurn, jettonBurnOrderKey(parts.orderByNow))
 }
 
 func queryJettonWalletsTokenInfo(addr_list []models.AccountAddress, conn SQLQueryer, ctx context.Context) (map[models.AccountAddress]models.TokenInfo, []models.AccountAddress, error) {
@@ -427,53 +472,6 @@ func queryJettonWalletsImpl(query string, conn SQLQueryer, settings models.Reque
 	return res, nil
 }
 
-func queryJettonTransfersImpl(query string, conn *pgxpool.Conn, settings models.RequestSettings) ([]models.JettonTransfer, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-	defer cancel_ctx()
-	rows, err := conn.Query(ctx, query)
-	if err != nil {
-		return nil, models.IndexError{Code: 500, Message: err.Error()}
-	}
-	defer rows.Close()
-
-	res := []models.JettonTransfer{}
-	for rows.Next() {
-		if loc, err := parse.ScanJettonTransfer(rows); err == nil {
-			res = append(res, *loc)
-		} else {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
-	}
-	if rows.Err() != nil {
-		return nil, models.IndexError{Code: 500, Message: rows.Err().Error()}
-	}
-	return res, nil
-}
-
-func queryJettonBurnsImpl(query string, conn *pgxpool.Conn, settings models.RequestSettings) ([]models.JettonBurn, error) {
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-	defer cancel_ctx()
-	rows, err := conn.Query(ctx, query)
-	if err != nil {
-		return nil, models.IndexError{Code: 500, Message: err.Error()}
-	}
-	defer rows.Close()
-
-	res := []models.JettonBurn{}
-	for rows.Next() {
-		if loc, err := parse.ScanJettonBurn(rows); err == nil {
-			res = append(res, *loc)
-		} else {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
-	}
-	if rows.Err() != nil {
-		return nil, models.IndexError{Code: 500, Message: rows.Err().Error()}
-	}
-
-	return res, nil
-}
-
 func (db *DbClient) QueryJettonMasters(
 	req models.JettonMasterRequest,
 	settings models.RequestSettings,
@@ -577,14 +575,7 @@ func (db *DbClient) QueryJettonTransfers(
 	}
 	defer release()
 
-	fetch := func(query string, conn *pgxpool.Conn) ([]models.JettonTransfer, error) {
-		if settings.DebugRequest {
-			log.Println("Debug query:", query)
-		}
-		return queryJettonTransfersImpl(query, conn, settings)
-	}
-
-	res, err := queryJettonTransfersRouted(fc, req, parts, sortOrder, offset, int(limit), fetch)
+	res, err := queryJettonTransfersRouted(fc, req, parts, sortOrder, offset, int(limit), settings)
 	if err != nil {
 		return nil, nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
@@ -644,14 +635,7 @@ func (db *DbClient) QueryJettonBurns(
 	}
 	defer release()
 
-	fetch := func(query string, conn *pgxpool.Conn) ([]models.JettonBurn, error) {
-		if settings.DebugRequest {
-			log.Println("Debug query:", query)
-		}
-		return queryJettonBurnsImpl(query, conn, settings)
-	}
-
-	res, err := queryJettonBurnsRouted(fc, req, parts, sortOrder, offset, int(limit), fetch)
+	res, err := queryJettonBurnsRouted(fc, req, parts, sortOrder, offset, int(limit), settings)
 	if err != nil {
 		return nil, nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}

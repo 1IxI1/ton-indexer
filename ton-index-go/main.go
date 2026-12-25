@@ -1196,6 +1196,24 @@ func GetJettonWallets(c *fiber.Ctx) error {
 	return c.JSON(resp)
 }
 
+// The explicit owner_address filter takes precedence over all address values.
+func parseJettonOwnerAlias(c *fiber.Ctx, owners *[]models.AccountAddress) error {
+	if *owners != nil {
+		return nil
+	}
+	for _, raw := range c.Context().QueryArgs().PeekMulti("address") {
+		if len(raw) == 0 {
+			continue
+		}
+		addr, err := models.ParseAccountAddress(string(raw))
+		if err != nil {
+			return models.IndexError{Code: 422, Message: err.Error()}
+		}
+		*owners = append(*owners, *addr)
+	}
+	return nil
+}
+
 // @summary Get Jetton Transfers
 //
 // @description Get Jetton transfers by specified filters
@@ -1207,6 +1225,7 @@ func GetJettonWallets(c *fiber.Ctx) error {
 // @success 200 {object} models.JettonTransfersResponse
 // @failure 400 {object} models.RequestError
 // @param owner_address query []string false "Address of jetton wallet owner in any form. Max 1000" collectionFormat(multi)
+// @param address query []string false "Alias for owner_address. Ignored when owner_address is supplied." collectionFormat(multi)
 // @param jetton_wallet query []string false "Jetton wallet address in any form. Max: 1000." collectionFormat(multi)
 // @param jetton_master query string false "Jetton master address in any form."
 // @param direction query string false "Direction of transfer. *Note:* applied only with owner_address." Enums(in, out)
@@ -1227,11 +1246,8 @@ func GetJettonTransfers(c *fiber.Ctx) error {
 	if err := c.QueryParser(&req); err != nil {
 		return models.IndexError{Code: 422, Message: err.Error()}
 	}
-	if addr_str := c.Query("address"); len(addr_str) > 0 && req.OwnerAddress == nil {
-		addr_val, err := models.ParseAccountAddress(addr_str)
-		if err == nil && addr_val != nil {
-			req.OwnerAddress = []models.AccountAddress{*addr_val}
-		}
+	if err := parseJettonOwnerAlias(c, &req.OwnerAddress); err != nil {
+		return err
 	}
 	if req.Direction != nil && *req.Direction == "both" {
 		req.Direction = nil
@@ -1259,6 +1275,7 @@ func GetJettonTransfers(c *fiber.Ctx) error {
 // @success 200 {object} models.JettonBurnsResponse
 // @failure 400 {object} models.RequestError
 // @param address query []string false "Address of jetton wallet owner in any form. Max 1000" collectionFormat(multi)
+// @param owner_address query []string false "Jetton wallet owner addresses. Takes precedence over address." collectionFormat(multi)
 // @param jetton_wallet query []string false "Jetton wallet address in any form. Max: 1000." collectionFormat(multi)
 // @param jetton_master query string false "Jetton master address in any form."
 // @param start_utime query int32 false "Query transactions with generation UTC timestamp **after** given timestamp." minimum(0)
@@ -1278,11 +1295,8 @@ func GetJettonBurns(c *fiber.Ctx) error {
 	if err := c.QueryParser(&burn_req); err != nil {
 		return models.IndexError{Code: 422, Message: err.Error()}
 	}
-	if addr_str := c.Query("address"); len(addr_str) > 0 && burn_req.OwnerAddress == nil {
-		addr_val, err := models.ParseAccountAddress(addr_str)
-		if err == nil && addr_val != nil {
-			burn_req.OwnerAddress = []models.AccountAddress{*addr_val}
-		}
+	if err := parseJettonOwnerAlias(c, &burn_req.OwnerAddress); err != nil {
+		return err
 	}
 	res, book, metadata, err := pool.QueryJettonBurns(burn_req, request_settings)
 	if err != nil {

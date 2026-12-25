@@ -228,6 +228,108 @@ def check_history(get, height):
     assert get("actions", action_id=key(200))["actions"][0]["details"]["marketplace"] == "Example"
 
 
+def check_jetton_wallet_pages(db, get):
+    master, alice, bob = addr(200), addr(201), addr(202)
+    small, large = addr(203), addr(204)
+    # Give the first owner a zero wallet before either positive balance.
+    zeros = [addr(300 + i) for i in range(100)]
+    inserted = [zeros[i * 37 % 100] for i in range(100)]
+    with db.cursor() as cur:
+        cur.executemany("""INSERT INTO jetton_wallets
+            (source_mc_seqno,address,balance,owner,jetton,last_transaction_lt)
+            VALUES (104,%s,%s,%s,%s,104)""",
+            [(a, 0, alice if i == 0 else addr(500 + i), master) for i, a in enumerate(inserted)]
+            + [(small, 2, alice, MASTER), (large, 90, bob, MASTER)])
+
+    def page(**params):
+        rows = get("jetton/wallets", x_no_address_book=True, x_no_metadata=True, **params)["jetton_wallets"]
+        return [r["address"] for r in rows]
+
+    owners = [alice, bob]
+    assert page(owner_address=owners) == [zeros[0], small, large]
+    assert [page(owner_address=owners, sort="desc", limit=1, offset=i) for i in range(2)] == [[large], [small]]
+    for filters in (dict(owner_address=owners), dict(address=[zeros[0], small, large])):
+        assert page(**filters, exclude_zero_balance=True, limit=1) == [small]
+        assert page(**filters, exclude_zero_balance=True, limit=1, offset=1) == [large]
+    assert not page(jetton_address=master, exclude_zero_balance=True)
+
+    assert page(jetton_address=master, limit=100) == inserted
+    for order in ("asc", "desc"):
+        params = dict(jetton_address=master, sort=order)
+        full = page(limit=100, **params)
+        assert full == sorted(zeros, reverse=order == "desc")
+        assert [a for i in range(0, 100, 25) for a in page(limit=25, offset=i, **params)] == full
+        with db.transaction():
+            # Check the ordered scan is available even on this small fixture.
+            db.execute("SET LOCAL enable_seqscan=off")
+            db.execute("SET LOCAL enable_sort=off")
+            plan = "\n".join(r[0] for r in db.execute(f"""EXPLAIN (COSTS OFF)
+                SELECT address, balance FROM jetton_wallets WHERE jetton=%s
+                ORDER BY balance {order}, address {order} LIMIT 25""", (master,)))
+            assert "jetton_wallets_index_4" in plan and "Sort" not in plan, plan
+
+
+def check_mixed_jetton_pages(hot, cold, get):
+    cold.execute("UPDATE _ton_indexer_progress SET finalized_mc_seqno=102")
+    for path, owner in (("jetton/transfers", "source"), ("jetton/burns", "owner")):
+        table = path.replace("/", "_")
+
+        def page(**params):
+            return get(path, x_no_address_book=True, x_no_metadata=True, **params)[table]
+
+        # 103 exists in both databases but is only finalized on hot. 100 is
+        # still present on hot below the split, then its partition rotates out.
+        assert [r["transaction_lt"] for r in page(limit=3)] == ["103", "100"]
+        hot.execute(f"DELETE FROM {table} WHERE mc_seqno=100")
+        cold.execute(f"UPDATE {table} SET jetton_master_address=%s WHERE mc_seqno=100", (addr(44),))
+        for db in (hot, cold):
+            db.execute(f"""INSERT INTO {table}
+                (tx_hash,tx_lt,tx_now,mc_seqno,tx_aborted,query_id,amount,{owner},jetton_wallet_address,jetton_master_address)
+                VALUES (%s,102,103,102,false,1,2,%s,%s,%s)""", (key(102), addr(45), WALLET, MASTER))
+            db.execute(f"UPDATE {table} SET custom_payload=%s", (BOC,))
+
+        full = page(limit=3)
+        assert [r["transaction_lt"] for r in full] == ["103", "102", "100"]
+        assert page(jetton_master=MASTER, limit=2) == page(jetton_master=MASTER, limit=3) == full[:2]
+        assert not page(jetton_master=MASTER, limit=2, offset=2)
+        assert page(limit=2) == full[:2]
+        assert page(limit=2, offset=2) == full[2:]
+        assert page(limit=2, offset=1) == full[1:]
+        assert not page(offset=3)
+        assert page(sort="asc", start_utime=100) == full[::-1]
+        assert all(r["decoded_custom_payload"] == {"@type": "text_comment", "type": "text_comment", "comment": ""}
+                   for r in full)
+
+        filters = dict(start_lt=102)
+        if owner == "source":
+            filters["direction"] = "out"
+        assert page(address=[ACCOUNT, addr(45)], **filters) == full[:2]
+        assert page(address=[addr(45), "invalid"], owner_address=ACCOUNT, **filters) == full[:1]
+        get(path, address=[ACCOUNT, "invalid"], status=422)
+
+        # Same LT and second: compare raw hashes, and keep both heights when
+        # the same hash and LT appear in different partitions.
+        cold.execute(f"""INSERT INTO {table}
+            (tx_hash,tx_lt,tx_now,mc_seqno,tx_aborted,query_id,amount,{owner},jetton_wallet_address,jetton_master_address)
+            VALUES (%s,103,103,101,false,1,3,%s,%s,%s), (%s,103,103,101,false,1,4,%s,%s,%s)""",
+            (key(100), ACCOUNT, WALLET, MASTER, key(103), ACCOUNT, WALLET, MASTER))
+        tied = page(start_utime=103)
+        assert [r["amount"] for r in tied] == ["3", str(BIG), "4", "2"]
+        assert page(start_utime=103, sort="asc", offset=1, limit=2) == tied[1:3][::-1]
+
+        # A short hot prefix and a complete archive page share 30 payloads.
+        for db, first in ((hot, 71), (cold, 1)):
+            db.execute(f"""INSERT INTO {table}
+                (tx_hash,tx_lt,tx_now,mc_seqno,tx_aborted,query_id,amount,{owner},custom_payload)
+                SELECT lpad(to_hex(n),64,'0')::tonhash, 200+n, 103, 102, false, 1, n, %s, %s
+                FROM generate_series(%s::integer,100) n""", (addr(46), BOC, first))
+        batch = page(owner_address=addr(46), limit=100)
+        assert [int(r["amount"]) for r in batch] == list(range(100, 0, -1))
+        assert batch[:30] == page(owner_address=addr(46), limit=30)
+        assert batch[30:] == page(owner_address=addr(46), limit=70, offset=30)
+        assert all(r["decoded_custom_payload"] == full[0]["decoded_custom_payload"] for r in batch)
+
+
 def check_pagination(db, get):
     cases = [
         ("jetton/masters", "jetton_masters", "jetton_masters", {}),
@@ -377,8 +479,7 @@ def run(role, archive=False):
             latest = get("dns/auctions", participant=ACCOUNT)["auctions"][0]
             assert latest["participant"]["status"] == "outbid" and latest["auction_end_time"] == "4102444800"
             if archive:
-                row, = get("jetton/transfers", limit=2)["jetton_transfers"]
-                assert row["transaction_lt"] == "100"  # The retry uses cold's own F.
+                check_mixed_jetton_pages(history, cold, get)
             check_metadata_queue(state, get)
         if role == "standalone":
             check_multisig_read_errors(state, pg)
@@ -388,6 +489,7 @@ def run(role, archive=False):
                 check_dns_cursors(get)
                 check_dns_auction_end(state, get)
                 check_pagination(state, get)
+                check_jetton_wallet_pages(state, get)
         if role in ("standalone", "cold"):
             check_replica(state, pg, state_pg)
         print("hot + cold + state" if archive else role, "state OK", flush=True)

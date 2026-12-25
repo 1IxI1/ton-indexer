@@ -7,7 +7,7 @@ create unique index if not exists jetton_masters_index_2 on jetton_masters (id);
 create index if not exists jetton_wallets_index_1 on jetton_wallets (owner, id);
 create index if not exists jetton_wallets_index_2 on jetton_wallets (jetton, id);
 create unique index if not exists jetton_wallets_index_3 on jetton_wallets (id);
-create index if not exists jetton_wallets_index_4 on jetton_wallets (jetton asc, balance desc);
+create index if not exists jetton_wallets_index_4 on jetton_wallets (jetton asc, balance desc, address desc);
 create index if not exists jetton_wallets_index_5 on jetton_wallets (owner asc, balance desc);
 create index if not exists latest_account_states_index_1 on latest_account_states (balance desc) include (account);
 create index if not exists latest_account_states_address_book_index on latest_account_states (account) include (code_hash, account_status);
