@@ -51,21 +51,29 @@ func buildNFTCollectionsQuery(req models.NFTCollectionRequest, settings models.R
 	return query, nil
 }
 
+const nftItemWithCollectionColumns = `
+	N.address, N.init, N.index, N.collection_address, N.owner_address, N.content,
+	N.last_transaction_lt, N.code_hash, N.data_hash,
+	C.address, C.next_item_index, C.owner_address, C.collection_content,
+	C.data_hash, C.code_hash, C.last_transaction_lt,
+	current_sale.address, current_sale.nft_owner_address,
+	current_auction.address, current_auction.nft_owner, T.address`
+
+// Resolve the listing from the current item even when /nft/sales was asked
+// for a previous sale of the same NFT. Match the GetGems joins for real_owner.
+const nftGetgemsJoins = `
+	LEFT JOIN getgems_nft_sales current_sale
+		ON current_sale.address = N.owner_address AND current_sale.nft_address = N.address
+	LEFT JOIN getgems_nft_auctions current_auction
+		ON current_auction.address = N.owner_address AND current_auction.nft_addr = N.address`
+
+const activeTelemint = `T.end_time > extract(epoch from now())`
+const nftTelemintJoin = `
+	LEFT JOIN telemint_nft_items T ON T.address = N.address AND ` + activeTelemint
+
 func buildNFTItemsQuery(req models.NFTItemRequest, settings models.RequestSettings) (string, []any, error) {
 	lim_req := req.GetLimitParams()
 	args := []any{}
-	clmn_query := ` N.address, N.init, N.index, N.collection_address, N.owner_address, N.content, 
-                N.last_transaction_lt, N.code_hash, N.data_hash,
-                C.address, C.next_item_index, C.owner_address, C.collection_content, 
-                C.data_hash, C.code_hash, C.last_transaction_lt,
-                S.address, S.nft_owner_address,
-                A.address, A.nft_owner,
-                T.address`
-	from_query := ` nft_items as N 
-                left join nft_collections as C on N.collection_address = C.address
-                left join getgems_nft_sales as S on N.owner_address = S.address and N.address = S.nft_address
-                left join getgems_nft_auctions as A on N.owner_address = A.address and N.address = A.nft_addr
-                left join telemint_nft_items as T on N.address = T.address and T.end_time > extract(epoch from now())`
 	var filter_list []string
 	filter_query := ``
 	orderby_query := ` order by N.id asc`
@@ -126,11 +134,18 @@ func buildNFTItemsQuery(req models.NFTItemRequest, settings models.RequestSettin
 	if len(filter_list) > 0 {
 		filter_query = ` where ` + strings.Join(filter_list, " and ")
 	}
-	query := `select` + clmn_query
-	query += ` from ` + from_query
-	query += filter_query
-	query += orderby_query
-	query += limit_query
+	// Choose one row per collection only within the requested page. The window
+	// may reorder rows, so restore the full page order after the joins.
+	query := `WITH page AS (
+		SELECT N.* FROM nft_items N` + filter_query + orderby_query + limit_query + `
+	)
+	SELECT ` + nftItemWithCollectionColumns + `
+	FROM (
+		SELECT page.*, CASE WHEN row_number() OVER (PARTITION BY collection_address) = 1
+			THEN collection_address END AS collection_key
+		FROM page
+	) N
+	LEFT JOIN nft_collections C ON C.address = N.collection_key` + nftGetgemsJoins + nftTelemintJoin + orderby_query
 	return query, args, nil
 }
 
@@ -260,7 +275,23 @@ func queryNFTItemsWithCollectionsImpl(query string, conn SQLQueryer, settings mo
 	if rows.Err() != nil {
 		return nil, models.IndexError{Code: 500, Message: rows.Err().Error()}
 	}
+	shareNFTCollections(nfts)
 	return nfts, nil
+}
+
+// Any item on the page can carry the collection, including the last one.
+func shareNFTCollections(items []models.NFTItem) {
+	collections := make(map[models.AccountAddress]*models.NFTCollection)
+	for i := range items {
+		if c := items[i].Collection; c != nil {
+			collections[c.Address] = c
+		}
+	}
+	for i := range items {
+		if addr := items[i].CollectionAddress; addr != nil {
+			items[i].Collection = collections[*addr]
+		}
+	}
 }
 
 func queryNFTTransfersImpl(query string, conn *pgxpool.Conn, settings models.RequestSettings) ([]models.NFTTransfer, error) {
@@ -373,15 +404,20 @@ func (db *DbClient) QueryNFTCollections(
 	return res, book, metadata, err
 }
 
+func appendNFTItemAddresses(addresses []models.AccountAddress, item *models.NFTItem) []models.AccountAddress {
+	addresses = append(addresses, item.Address)
+	for _, a := range []*models.AccountAddress{item.CollectionAddress, item.OwnerAddress, item.RealOwner, item.SaleContractAddress, item.AuctionContractAddress} {
+		if a != nil {
+			addresses = append(addresses, *a)
+		}
+	}
+	return addresses
+}
+
 func nftItemAddresses(items []models.NFTItem) []models.AccountAddress {
 	var addresses []models.AccountAddress
-	for _, item := range items {
-		addresses = append(addresses, item.Address)
-		for _, a := range []*models.AccountAddress{item.CollectionAddress, item.OwnerAddress, item.RealOwner, item.SaleContractAddress, item.AuctionContractAddress} {
-			if a != nil {
-				addresses = append(addresses, *a)
-			}
-		}
+	for i := range items {
+		addresses = appendNFTItemAddresses(addresses, &items[i])
 	}
 	return uniqueAccountAddresses(addresses)
 }

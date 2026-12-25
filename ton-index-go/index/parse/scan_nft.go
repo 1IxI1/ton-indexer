@@ -25,52 +25,66 @@ func ScanNFTItem(row pgx.Row) (*models.NFTItem, error) {
 	return &res, nil
 }
 
+type nftListing struct {
+	saleAddress, saleOwner       *models.AccountAddress
+	auctionAddress, auctionOwner *models.AccountAddress
+	telemintAddress              *models.AccountAddress
+}
+
+func (l nftListing) apply(item *models.NFTItem) {
+	switch {
+	case l.saleAddress != nil:
+		item.OnSale = true
+		item.SaleContractAddress = l.saleAddress
+		item.RealOwner = l.saleOwner
+	case l.auctionAddress != nil:
+		item.OnSale = true
+		item.AuctionContractAddress = l.auctionAddress
+		item.RealOwner = l.auctionOwner
+	case l.telemintAddress != nil:
+		item.OnSale = true
+	}
+}
+
+func nftCollection(col models.NFTCollectionNullable) *models.NFTCollection {
+	if col.Address == nil {
+		return nil
+	}
+	res := &models.NFTCollection{
+		Address:           *col.Address,
+		OwnerAddress:      col.OwnerAddress,
+		CollectionContent: col.CollectionContent,
+	}
+	if col.NextItemIndex != nil {
+		res.NextItemIndex = *col.NextItemIndex
+	}
+	if col.DataHash != nil {
+		res.DataHash = *col.DataHash
+	}
+	if col.CodeHash != nil {
+		res.CodeHash = *col.CodeHash
+	}
+	if col.LastTransactionLt != nil {
+		res.LastTransactionLt = *col.LastTransactionLt
+	}
+	return res
+}
+
 func ScanNFTItemWithCollection(row pgx.Row) (*models.NFTItem, error) {
 	var res models.NFTItem
 	var col models.NFTCollectionNullable
-	var saleAddress, saleOwner *models.AccountAddress
-	var auctionAddress, auctionOwner *models.AccountAddress
-	var telemintAddress *models.AccountAddress
-
+	var listing nftListing
 	err := row.Scan(&res.Address, &res.Init, &res.Index, &res.CollectionAddress,
 		&res.OwnerAddress, &res.Content, &res.LastTransactionLt, &res.CodeHash, &res.DataHash,
 		&col.Address, &col.NextItemIndex, &col.OwnerAddress, &col.CollectionContent,
 		&col.DataHash, &col.CodeHash, &col.LastTransactionLt,
-		&saleAddress, &saleOwner,
-		&auctionAddress, &auctionOwner,
-		&telemintAddress)
-
-	if col.Address != nil {
-		res.Collection = new(models.NFTCollection)
-		res.Collection.Address = *col.Address
-		res.Collection.NextItemIndex = *col.NextItemIndex
-		res.Collection.OwnerAddress = col.OwnerAddress
-		res.Collection.CollectionContent = col.CollectionContent
-		res.Collection.DataHash = *col.DataHash
-		res.Collection.CodeHash = *col.CodeHash
-		res.Collection.LastTransactionLt = *col.LastTransactionLt
-	}
-
-	// Handle sale/auction data
-	if saleAddress != nil {
-		res.OnSale = true
-		res.SaleContractAddress = saleAddress
-		if saleOwner != nil {
-			res.RealOwner = saleOwner
-		}
-	} else if auctionAddress != nil {
-		res.OnSale = true
-		res.AuctionContractAddress = auctionAddress
-		if auctionOwner != nil {
-			res.RealOwner = auctionOwner
-		}
-	} else if telemintAddress != nil {
-		res.OnSale = true
-	}
-
+		&listing.saleAddress, &listing.saleOwner, &listing.auctionAddress, &listing.auctionOwner,
+		&listing.telemintAddress)
 	if err != nil {
 		return nil, err
 	}
+	res.Collection = nftCollection(col)
+	listing.apply(&res)
 	return &res, nil
 }
 
@@ -84,6 +98,45 @@ func ScanNFTTransfer(row pgx.Row) (*models.NFTTransfer, error) {
 		return nil, err
 	}
 	return &res, nil
+}
+
+// ScanNFTSale reads the source-specific sale fields followed by the same
+// current item, collection and listing columns used by /nft/items.
+func ScanNFTSale(row pgx.Row, raw *models.RawNFTSale, fields ...any) (*models.NFTSale, error) {
+	var listing nftListing
+	err := row.Scan(append(fields,
+		&raw.NftItemAddress, &raw.NftItemInit, &raw.NftItemIndex, &raw.NftItemCollectionAddress,
+		&raw.NftItemOwnerAddress, &raw.NftItemContent, &raw.NftItemLastTransactionLt,
+		&raw.NftItemCodeHash, &raw.NftItemDataHash,
+		&raw.CollectionAddress, &raw.CollectionNextItemIndex, &raw.CollectionOwnerAddress,
+		&raw.CollectionContent, &raw.CollectionDataHash, &raw.CollectionCodeHash, &raw.CollectionLastTransactionLt,
+		&listing.saleAddress, &listing.saleOwner, &listing.auctionAddress, &listing.auctionOwner,
+		&listing.telemintAddress)...)
+	if err != nil {
+		return nil, err
+	}
+	if raw.Type == "telemint" {
+		raw.NftAddress = &raw.Address
+		// Keep the synthetic item only when the snapshot lacks the NFT interface.
+		if raw.NftItemAddress == nil {
+			raw.NftItemAddress = &raw.Address
+			if raw.TokenName != nil {
+				raw.NftItemInit = new(true)
+				raw.NftItemIndex = raw.TokenName
+			}
+			raw.NftItemLastTransactionLt = raw.LastTransactionLt
+			raw.NftItemCodeHash = raw.CodeHash
+			raw.NftItemDataHash = raw.DataHash
+		}
+	}
+	sale, err := ParseNFTSale(raw)
+	if err != nil {
+		return nil, err
+	}
+	if sale.NftItem != nil {
+		listing.apply(sale.NftItem)
+	}
+	return sale, nil
 }
 
 func ParseNFTSale(raw *models.RawNFTSale) (*models.NFTSale, error) {
@@ -169,24 +222,15 @@ func ParseNFTSale(raw *models.RawNFTSale) (*models.NFTSale, error) {
 			sale.NftItem.DataHash = *raw.NftItemDataHash
 		}
 
-		if raw.CollectionAddress != nil {
-			sale.NftItem.Collection = new(models.NFTCollection)
-			sale.NftItem.Collection.Address = *raw.CollectionAddress
-			if raw.CollectionNextItemIndex != nil {
-				sale.NftItem.Collection.NextItemIndex = *raw.CollectionNextItemIndex
-			}
-			sale.NftItem.Collection.OwnerAddress = raw.CollectionOwnerAddress
-			sale.NftItem.Collection.CollectionContent = raw.CollectionContent
-			if raw.CollectionDataHash != nil {
-				sale.NftItem.Collection.DataHash = *raw.CollectionDataHash
-			}
-			if raw.CollectionCodeHash != nil {
-				sale.NftItem.Collection.CodeHash = *raw.CollectionCodeHash
-			}
-			if raw.CollectionLastTransactionLt != nil {
-				sale.NftItem.Collection.LastTransactionLt = *raw.CollectionLastTransactionLt
-			}
-		}
+		sale.NftItem.Collection = nftCollection(models.NFTCollectionNullable{
+			Address:           raw.CollectionAddress,
+			NextItemIndex:     raw.CollectionNextItemIndex,
+			OwnerAddress:      raw.CollectionOwnerAddress,
+			CollectionContent: raw.CollectionContent,
+			DataHash:          raw.CollectionDataHash,
+			CodeHash:          raw.CollectionCodeHash,
+			LastTransactionLt: raw.CollectionLastTransactionLt,
+		})
 	}
 
 	return &sale, nil

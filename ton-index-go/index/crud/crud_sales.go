@@ -3,51 +3,16 @@ package crud
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/parse"
 )
 
-// Query GetGems Sales
-func queryGetgemsSalesImpl(addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) ([]models.RawNFTSale, error) {
-	query := `
-		SELECT
-			'getgems_sale' as sale_type,
-			s.address,
-			s.nft_address,
-			s.nft_owner_address,
-			s.marketplace_address,
-			s.created_at,
-			s.last_transaction_lt,
-			s.code_hash,
-			s.data_hash,
-			s.is_complete,
-			s.full_price,
-			s.marketplace_fee_address,
-			s.marketplace_fee,
-			s.royalty_address,
-			s.royalty_amount,
-			N.address as nft_item_address,
-			N.init as nft_item_init,
-			N.index as nft_item_index,
-			N.collection_address as nft_item_collection_address,
-			N.owner_address as nft_item_owner_address,
-			N.content as nft_item_content,
-			N.last_transaction_lt as nft_item_last_transaction_lt,
-			N.code_hash as nft_item_code_hash,
-			N.data_hash as nft_item_data_hash,
-			C.address as collection_address,
-			C.next_item_index as collection_next_item_index,
-			C.owner_address as collection_owner_address,
-			C.collection_content as collection_content,
-			C.data_hash as collection_data_hash,
-			C.code_hash as collection_code_hash,
-			C.last_transaction_lt as collection_last_transaction_lt
-		FROM getgems_nft_sales as s
-		LEFT JOIN nft_items N ON s.nft_address = N.address
-		LEFT JOIN nft_collections C ON N.collection_address = C.address
-		WHERE s.address = ANY($1::tonaddr[])
-	`
+const nftSaleJoins = `
+	LEFT JOIN nft_collections C ON N.collection_address = C.address` + nftGetgemsJoins
 
+func queryNFTSaleRows(query string, addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings,
+	scan func(pgx.Row) (*models.NFTSale, error)) ([]models.NFTSale, error) {
 	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
 	defer cancel_ctx()
 
@@ -57,48 +22,13 @@ func queryGetgemsSalesImpl(addresses []models.AccountAddress, conn SQLQueryer, s
 	}
 	defer rows.Close()
 
-	results := []models.RawNFTSale{}
+	results := []models.NFTSale{}
 	for rows.Next() {
-		var raw models.RawNFTSale
-		raw.Type = "getgems_sale"
-
-		err := rows.Scan(
-			&raw.Type,
-			&raw.Address,
-			&raw.NftAddress,
-			&raw.NftOwnerAddress,
-			&raw.MarketplaceAddress,
-			&raw.CreatedAt,
-			&raw.LastTransactionLt,
-			&raw.CodeHash,
-			&raw.DataHash,
-			&raw.IsComplete,
-			&raw.FullPrice,
-			&raw.MarketplaceFeeAddress,
-			&raw.MarketplaceFee,
-			&raw.RoyaltyAddress,
-			&raw.RoyaltyAmount,
-			&raw.NftItemAddress,
-			&raw.NftItemInit,
-			&raw.NftItemIndex,
-			&raw.NftItemCollectionAddress,
-			&raw.NftItemOwnerAddress,
-			&raw.NftItemContent,
-			&raw.NftItemLastTransactionLt,
-			&raw.NftItemCodeHash,
-			&raw.NftItemDataHash,
-			&raw.CollectionAddress,
-			&raw.CollectionNextItemIndex,
-			&raw.CollectionOwnerAddress,
-			&raw.CollectionContent,
-			&raw.CollectionDataHash,
-			&raw.CollectionCodeHash,
-			&raw.CollectionLastTransactionLt,
-		)
+		sale, err := scan(rows)
 		if err != nil {
 			return nil, models.IndexError{Code: 500, Message: err.Error()}
 		}
-		results = append(results, raw)
+		results = append(results, *sale)
 	}
 
 	if rows.Err() != nil {
@@ -108,213 +38,65 @@ func queryGetgemsSalesImpl(addresses []models.AccountAddress, conn SQLQueryer, s
 	return results, nil
 }
 
-// Query GetGems Auctions
-func queryGetgemsAuctionsImpl(addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) ([]models.RawNFTSale, error) {
-	query := `
-		SELECT
-			'getgems_auction' as sale_type,
-			a.address,
-			a.nft_addr as nft_address,
-			a.nft_owner as nft_owner_address,
-			a.mp_addr as marketplace_address,
-			a.created_at,
-			a.last_transaction_lt,
-			a.code_hash,
-			a.data_hash,
-			a.end_flag,
-			a.end_time,
-			a.last_bid,
-			a.last_member,
-			a.min_step,
-			a.mp_fee_addr,
-			a.mp_fee_factor,
-			a.mp_fee_base,
-			a.royalty_fee_addr,
-			a.royalty_fee_factor,
-			a.royalty_fee_base,
-			a.max_bid,
-			a.min_bid,
-			a.last_bid_at,
-			a.is_canceled,
-			N.address as nft_item_address,
-			N.init as nft_item_init,
-			N.index as nft_item_index,
-			N.collection_address as nft_item_collection_address,
-			N.owner_address as nft_item_owner_address,
-			N.content as nft_item_content,
-			N.last_transaction_lt as nft_item_last_transaction_lt,
-			N.code_hash as nft_item_code_hash,
-			N.data_hash as nft_item_data_hash,
-			C.address as collection_address,
-			C.next_item_index as collection_next_item_index,
-			C.owner_address as collection_owner_address,
-			C.collection_content as collection_content,
-			C.data_hash as collection_data_hash,
-			C.code_hash as collection_code_hash,
-			C.last_transaction_lt as collection_last_transaction_lt
-		FROM getgems_nft_auctions as a
-		LEFT JOIN nft_items N ON a.nft_addr = N.address
-		LEFT JOIN nft_collections C ON N.collection_address = C.address
-		WHERE a.address = ANY($1::tonaddr[])
-	`
-
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-	defer cancel_ctx()
-
-	rows, err := conn.Query(ctx, query, tonaddrArrayParam(addresses))
-	if err != nil {
-		return nil, models.IndexError{Code: 500, Message: err.Error()}
-	}
-	defer rows.Close()
-
-	results := []models.RawNFTSale{}
-	for rows.Next() {
-		var raw models.RawNFTSale
-		raw.Type = "getgems_auction"
-
-		err := rows.Scan(
-			&raw.Type,
-			&raw.Address,
-			&raw.NftAddress,
-			&raw.NftOwnerAddress,
-			&raw.MarketplaceAddress,
-			&raw.CreatedAt,
-			&raw.LastTransactionLt,
-			&raw.CodeHash,
-			&raw.DataHash,
-			&raw.EndFlag,
-			&raw.EndTime,
-			&raw.LastBid,
-			&raw.LastMember,
-			&raw.MinStep,
-			&raw.MpFeeAddress,
-			&raw.MpFeeFactor,
-			&raw.MpFeeBase,
-			&raw.RoyaltyFeeAddress,
-			&raw.RoyaltyFeeFactor,
-			&raw.RoyaltyFeeBase,
-			&raw.MaxBid,
-			&raw.MinBid,
-			&raw.LastBidAt,
-			&raw.IsCanceled,
-			&raw.NftItemAddress,
-			&raw.NftItemInit,
-			&raw.NftItemIndex,
-			&raw.NftItemCollectionAddress,
-			&raw.NftItemOwnerAddress,
-			&raw.NftItemContent,
-			&raw.NftItemLastTransactionLt,
-			&raw.NftItemCodeHash,
-			&raw.NftItemDataHash,
-			&raw.CollectionAddress,
-			&raw.CollectionNextItemIndex,
-			&raw.CollectionOwnerAddress,
-			&raw.CollectionContent,
-			&raw.CollectionDataHash,
-			&raw.CollectionCodeHash,
-			&raw.CollectionLastTransactionLt,
-		)
-		if err != nil {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
-		results = append(results, raw)
-	}
-
-	if rows.Err() != nil {
-		return nil, models.IndexError{Code: 500, Message: rows.Err().Error()}
-	}
-
-	return results, nil
+func queryGetgemsSalesImpl(addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) ([]models.NFTSale, error) {
+	const query = `
+		SELECT s.address, s.nft_address, s.nft_owner_address, s.marketplace_address,
+			s.created_at, s.last_transaction_lt, s.code_hash, s.data_hash,
+			s.is_complete, s.full_price, s.marketplace_fee_address, s.marketplace_fee,
+			s.royalty_address, s.royalty_amount,` + nftItemWithCollectionColumns + `
+		FROM getgems_nft_sales s
+		LEFT JOIN nft_items N ON s.nft_address = N.address` + nftSaleJoins + nftTelemintJoin + `
+		WHERE s.address = ANY($1::tonaddr[])`
+	return queryNFTSaleRows(query, addresses, conn, settings, func(row pgx.Row) (*models.NFTSale, error) {
+		raw := models.RawNFTSale{Type: "getgems_sale"}
+		return parse.ScanNFTSale(row, &raw,
+			&raw.Address, &raw.NftAddress, &raw.NftOwnerAddress, &raw.MarketplaceAddress,
+			&raw.CreatedAt, &raw.LastTransactionLt, &raw.CodeHash, &raw.DataHash,
+			&raw.IsComplete, &raw.FullPrice, &raw.MarketplaceFeeAddress, &raw.MarketplaceFee,
+			&raw.RoyaltyAddress, &raw.RoyaltyAmount)
+	})
 }
 
-// Query Telemint NFTs
-func queryTelemintImpl(addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) ([]models.RawNFTSale, error) {
-	query := `
-		SELECT
-			'telemint' as sale_type,
-			t.address,
-			t.token_name,
-			t.bidder_address,
-			t.bid,
-			t.bid_ts,
-			t.min_bid,
-			t.end_time,
-			t.beneficiary_address,
-			t.initial_min_bid,
-			t.max_bid,
-			t.min_bid_step,
-			t.min_extend_time,
-			t.duration,
-			t.royalty_numerator,
-			t.royalty_denominator,
-			t.royalty_destination,
-			t.last_transaction_lt,
-			t.code_hash,
-			t.data_hash
-		FROM telemint_nft_items as t
-		WHERE t.address = ANY($1::tonaddr[]) AND t.end_time > extract(epoch from now())
-	`
+func queryGetgemsAuctionsImpl(addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) ([]models.NFTSale, error) {
+	const query = `
+		SELECT a.address, a.nft_addr, a.nft_owner, a.mp_addr,
+			a.created_at, a.last_transaction_lt, a.code_hash, a.data_hash,
+			a.end_flag, a.end_time, a.last_bid, a.last_member, a.min_step,
+			a.mp_fee_addr, a.mp_fee_factor, a.mp_fee_base,
+			a.royalty_fee_addr, a.royalty_fee_factor, a.royalty_fee_base,
+			a.max_bid, a.min_bid, a.last_bid_at, a.is_canceled,` + nftItemWithCollectionColumns + `
+		FROM getgems_nft_auctions a
+		LEFT JOIN nft_items N ON a.nft_addr = N.address` + nftSaleJoins + nftTelemintJoin + `
+		WHERE a.address = ANY($1::tonaddr[])`
+	return queryNFTSaleRows(query, addresses, conn, settings, func(row pgx.Row) (*models.NFTSale, error) {
+		raw := models.RawNFTSale{Type: "getgems_auction"}
+		return parse.ScanNFTSale(row, &raw,
+			&raw.Address, &raw.NftAddress, &raw.NftOwnerAddress, &raw.MarketplaceAddress,
+			&raw.CreatedAt, &raw.LastTransactionLt, &raw.CodeHash, &raw.DataHash,
+			&raw.EndFlag, &raw.EndTime, &raw.LastBid, &raw.LastMember, &raw.MinStep,
+			&raw.MpFeeAddress, &raw.MpFeeFactor, &raw.MpFeeBase,
+			&raw.RoyaltyFeeAddress, &raw.RoyaltyFeeFactor, &raw.RoyaltyFeeBase,
+			&raw.MaxBid, &raw.MinBid, &raw.LastBidAt, &raw.IsCanceled)
+	})
+}
 
-	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-	defer cancel_ctx()
-
-	rows, err := conn.Query(ctx, query, tonaddrArrayParam(addresses))
-	if err != nil {
-		return nil, models.IndexError{Code: 500, Message: err.Error()}
-	}
-	defer rows.Close()
-
-	results := []models.RawNFTSale{}
-	for rows.Next() {
-		var raw models.RawNFTSale
-		raw.Type = "teleitem"
-
-		err := rows.Scan(
-			&raw.Type,
-			&raw.Address,
-			&raw.TokenName,
-			&raw.BidderAddress,
-			&raw.Bid,
-			&raw.BidTs,
-			&raw.TelemintMinBid,
-			&raw.TelemintEndTime,
-			&raw.BeneficiaryAddress,
-			&raw.InitialMinBid,
-			&raw.TelemintMaxBid,
-			&raw.MinBidStep,
-			&raw.MinExtendTime,
-			&raw.Duration,
-			&raw.RoyaltyNumerator,
-			&raw.RoyaltyDenominator,
-			&raw.RoyaltyDestination,
-			&raw.LastTransactionLt,
-			&raw.CodeHash,
-			&raw.DataHash,
-		)
-		if err != nil {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
-
-		raw.NftAddress = &raw.Address
-
-		raw.NftItemAddress = &raw.Address
-		if raw.TokenName != nil {
-			raw.NftItemInit = new(bool)
-			*raw.NftItemInit = true
-			raw.NftItemIndex = raw.TokenName
-		}
-		raw.NftItemLastTransactionLt = raw.LastTransactionLt
-		raw.NftItemCodeHash = raw.CodeHash
-		raw.NftItemDataHash = raw.DataHash
-
-		results = append(results, raw)
-	}
-
-	if rows.Err() != nil {
-		return nil, models.IndexError{Code: 500, Message: rows.Err().Error()}
-	}
-
-	return results, nil
+func queryTelemintImpl(addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) ([]models.NFTSale, error) {
+	const query = `
+		SELECT T.address, T.token_name, T.bidder_address, T.bid, T.bid_ts, T.min_bid, T.end_time,
+			T.beneficiary_address, T.initial_min_bid, T.max_bid, T.min_bid_step, T.min_extend_time,
+			T.duration, T.royalty_numerator, T.royalty_denominator, T.royalty_destination,
+			T.last_transaction_lt, T.code_hash, T.data_hash,` + nftItemWithCollectionColumns + `
+		FROM telemint_nft_items T
+		LEFT JOIN nft_items N ON T.address = N.address` + nftSaleJoins + `
+		WHERE T.address = ANY($1::tonaddr[]) AND ` + activeTelemint
+	return queryNFTSaleRows(query, addresses, conn, settings, func(row pgx.Row) (*models.NFTSale, error) {
+		raw := models.RawNFTSale{Type: "telemint"}
+		return parse.ScanNFTSale(row, &raw,
+			&raw.Address, &raw.TokenName, &raw.BidderAddress, &raw.Bid, &raw.BidTs, &raw.TelemintMinBid, &raw.TelemintEndTime,
+			&raw.BeneficiaryAddress, &raw.InitialMinBid, &raw.TelemintMaxBid, &raw.MinBidStep, &raw.MinExtendTime,
+			&raw.Duration, &raw.RoyaltyNumerator, &raw.RoyaltyDenominator, &raw.RoyaltyDestination,
+			&raw.LastTransactionLt, &raw.CodeHash, &raw.DataHash)
+	})
 }
 
 func queryNFTSalesImpl(addresses []models.AccountAddress, conn SQLQueryer, settings models.RequestSettings) ([]models.NFTSale, error) {
@@ -334,21 +116,8 @@ func queryNFTSalesImpl(addresses []models.AccountAddress, conn SQLQueryer, setti
 		return nil, err
 	}
 
-	// Combine all results
-	allRaw := append(sales, auctions...)
-	allRaw = append(allRaw, telemint...)
-
-	// Parse to NFTSale
-	results := []models.NFTSale{}
-	for _, raw := range allRaw {
-		if sale, err := parse.ParseNFTSale(&raw); err == nil {
-			results = append(results, *sale)
-		} else {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
-	}
-
-	return results, nil
+	sales = append(sales, auctions...)
+	return append(sales, telemint...), nil
 }
 
 func (db *DbClient) QueryNFTSales(
@@ -428,13 +197,7 @@ func (db *DbClient) QueryNFTSales(
 
 		// Add NFT item and collection addresses
 		if sale.NftItem != nil {
-			addr_list = append(addr_list, sale.NftItem.Address)
-			if sale.NftItem.CollectionAddress != nil {
-				addr_list = append(addr_list, *sale.NftItem.CollectionAddress)
-			}
-			if sale.NftItem.OwnerAddress != nil {
-				addr_list = append(addr_list, *sale.NftItem.OwnerAddress)
-			}
+			addr_list = appendNFTItemAddresses(addr_list, sale.NftItem)
 		}
 	}
 
