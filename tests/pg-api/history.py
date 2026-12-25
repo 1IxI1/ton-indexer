@@ -61,8 +61,8 @@ def api(pg, state=None, hot=None, *, max_trace_txs=4000, extra_args=()):
         args += ["-pg-hot", hot]
     args.extend(extra_args)
 
-    def get(path, status=200, **params):
-        r = requests.get(f"http://{host}/api/v3/{path}", params=params, timeout=5)
+    def get(path, status=200, *, headers=None, **params):
+        r = requests.get(f"http://{host}/api/v3/{path}", headers=headers, params=params, timeout=5)
         assert r.status_code == status, (r.url, r.status_code, r.text[:500])
         return r.json()
 
@@ -398,10 +398,10 @@ def check_complete(get):
     assert adjacent["hash"] == key(103)
     check_comment(adjacent["in_msg"])
     check_amounts(get, page["transactions"])
-    check_traces_and_actions(get)
+    check_traces_and_actions(get, page["transactions"])
 
 
-def check_traces_and_actions(get):
+def check_traces_and_actions(get, transactions):
     trace, = get("traces", mc_seqno=104, include_actions=True)["traces"]
     assert trace["actions"] == [] and trace["trace_info"]["messages"] == 3
     assert trace["trace_info"]["transactions"] == 1
@@ -415,7 +415,11 @@ def check_traces_and_actions(get):
         assert trace["trace_info"] == dict(trace_state="complete", messages=3, transactions=2,
                                             pending_messages=0, classification_state="unclassified")
         assert trace["transactions_order"] == [key(101), key(103)] and not trace["is_incomplete"]
+        assert trace["trace"]["tx_hash"] == key(101)
         assert trace["trace"]["children"][0]["tx_hash"] == key(103)
+        # Both views of the internal message and both unpaired messages must
+        # match /transactions, including content, decoding and hidden owners.
+        assert trace["transactions"] == {tx["hash"]: tx for tx in transactions if tx["trace_id"] == key(101)}
         check_comment(trace["transactions"][key(103)]["in_msg"])
         assert [a["action_id"] for a in trace["actions"]] == [key(901), key(902)]
     event, = get("events", trace_id=key(101))["events"]
@@ -459,6 +463,43 @@ def check_traces_and_actions(get):
             assert not get("actions", cursor=cursor, **params)["actions"]
 
 
+def check_trace_details(db, get):
+    params = dict(trace_id=key(101))
+    # A retained child is still available in the flat list. Check the root
+    # independently of the count, then restore the parent and the real count.
+    db.execute("UPDATE transactions SET trace_id=NULL WHERE hash=%s", (key(101),))
+    for count in (2, 1):
+        db.execute("UPDATE traces SET tx_count=%s WHERE trace_id=%s", (count, key(101)))
+        trace, = get("traces", **params)["traces"]
+        assert trace["is_incomplete"] and trace["warning"] and "trace" not in trace
+        assert trace["transactions_order"] == [key(103)]
+        check_comment(trace["transactions"][key(103)]["in_msg"])
+    db.execute("UPDATE transactions SET trace_id=hash WHERE hash=%s", (key(101),))
+    trace, = get("traces", **params)["traces"]
+    assert trace["is_incomplete"] and trace["warning"] and trace["trace"]["tx_hash"] == key(101)
+    db.execute("UPDATE traces SET tx_count=2 WHERE trace_id=%s", (key(101),))
+    trace, = get("traces", **params)["traces"]
+    assert not trace["is_incomplete"] and "warning" not in trace and "actions" not in trace
+    assert trace["trace"]["children"][0]["tx_hash"] == key(103)
+
+    # Equal hashes alone must not replace one owner's different message data.
+    set_bounced = "UPDATE messages SET bounced=%s WHERE msg_hash=%s AND direction='in'"
+    db.execute(set_bounced, (True, key(900)))
+    trace, = get("traces", **params)["traces"]
+    assert trace["transactions"][key(101)]["out_msgs"][0]["bounced"] is None
+    assert trace["transactions"][key(103)]["in_msg"]["bounced"] is True
+    db.execute(set_bounced, (None, key(900)))
+
+    db.execute("UPDATE actions SET end_lt=101 WHERE action_id=%s", (key(902),))
+    for order in ("ASC", "DESC"):
+        db.execute(f"""WITH tied AS (DELETE FROM actions WHERE trace_id=%s RETURNING *)
+                       INSERT INTO actions SELECT * FROM tied ORDER BY action_id {order}""", (key(101),))
+        for endpoint in ("traces", "events"):
+            trace, = get(endpoint, include_actions=endpoint == "traces", **params)[endpoint]
+            assert [a["action_id"] for a in trace["actions"]] == [key(902), key(901)]
+    db.execute("UPDATE actions SET end_lt=103 WHERE action_id=%s", (key(902),))
+
+
 def check_action_filters(db, get):
     params = dict(account=ACCOUNT, trace_id=key(101), limit=1)
 
@@ -480,6 +521,10 @@ def check_action_filters(db, get):
     for version, ids in (("v1", [901]), ("v2", [901, 902]), ("latest", [901])):
         trace, = get("traces", trace_id=key(101), include_actions=True, supported_action_types=version)["traces"]
         assert [a["action_id"] for a in trace["actions"]] == [key(n) for n in ids]
+    for endpoint in ("traces", "events"):
+        trace, = get(endpoint, trace_id=key(101), include_actions=endpoint == "traces",
+                     supported_action_types="latest", headers={"X-Actions-Version": "v2"})[endpoint]
+        assert [a["action_id"] for a in trace["actions"]] == [key(901), key(902)]
     db.execute("UPDATE actions SET type='ton_transfer', ancestor_type='{}' WHERE action_id=%s", (key(902),))
     db.execute("UPDATE action_accounts SET type='ton_transfer' WHERE action_id=%s", (key(902),))
 
@@ -575,10 +620,7 @@ def exercise(role, db, dsn, state):
         if role == "standalone":
             check_validator_snapshots(db, get)
             check_action_filters(db, get)
-            db.execute("UPDATE actions SET end_lt=101 WHERE action_id=%s", (key(902),))
-            trace, = get("traces", trace_id=key(101), include_actions=True)["traces"]
-            assert [a["action_id"] for a in trace["actions"]] == [key(902), key(901)]
-            db.execute("UPDATE actions SET end_lt=103 WHERE action_id=%s", (key(902),))
+            check_trace_details(db, get)
             with api(dsn, max_trace_txs=1) as capped:
                 trace, = capped("traces", trace_id=key(101))["traces"]
                 assert trace["is_incomplete"] and "transactions" not in trace
@@ -625,6 +667,7 @@ def exercise(role, db, dsn, state):
                 assert get(endpoint, trace_id=key(100))[endpoint] == []
             trace, = get("traces", trace_id=key(101))["traces"]
             assert trace["is_incomplete"] and trace["transactions_order"] == [key(103)]
+            assert trace["warning"] and "trace" not in trace
             check_rotated_initiator(get)
             check_comment(trace["transactions"][key(103)]["in_msg"])
             action, = get("actions", action_id=key(902), include_accounts=True, include_transactions=True)["actions"]

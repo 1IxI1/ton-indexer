@@ -1330,21 +1330,20 @@ func GetTraces(c *fiber.Ctx) error {
 		return models.IndexError{Code: 422, Message: err.Error()}
 	}
 
-	if value_str, ok := ExtractParam(c, "X-Actions-Version", ""); ok {
-		req.SupportedActionTypes = []string{value_str}
-	}
-	if len(req.SupportedActionTypes) == 0 {
-		req.SupportedActionTypes = []string{"latest"}
-	}
-
 	if !onlyOneOf(req.AccountAddress != nil, req.TraceId != nil, len(req.TransactionHash) > 0, len(req.MessageHash) > 0) {
 		return models.IndexError{Code: 422, Message: "only one of account, trace_id, tx_hash, msg_hash should be specified"}
 	}
 
-	if c.Path() == "/api/v3/events" {
-		req.IncludeActions = true
+	events := c.Path() == "/api/v3/events"
+	req.IncludeActions = req.IncludeActions || events
+	if req.IncludeActions {
+		if version, ok := ExtractParam(c, "X-Actions-Version", ""); ok {
+			req.SupportedActionTypes = []string{version}
+		} else if len(req.SupportedActionTypes) == 0 {
+			req.SupportedActionTypes = []string{"latest"}
+		}
+		req.SupportedActionTypes = models.ExpandActionTypeShortcuts(req.SupportedActionTypes)
 	}
-	req.SupportedActionTypes = models.ExpandActionTypeShortcuts(req.SupportedActionTypes)
 
 	res, book, metadata, err := pool.QueryTraces(req, request_settings)
 	if err != nil {
@@ -1355,7 +1354,7 @@ func GetTraces(c *fiber.Ctx) error {
 	// }
 	crud.SubstituteImgproxyBaseUrl(&metadata, settings.ImgProxyBaseUrl)
 
-	if c.Path() == "/api/v3/events" {
+	if events {
 		txs_resp := models.DeprecatedEventsResponse{Events: res, AddressBook: book, Metadata: metadata}
 		return c.JSON(txs_resp)
 	}

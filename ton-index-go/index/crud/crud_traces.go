@@ -243,50 +243,121 @@ func (db *DbClient) QueryTraces(
 		for _, tx := range trace.Transactions {
 			msgs.addTransaction(tx)
 		}
-		if len(trace.TransactionsOrder) > 0 {
-			root, err := parse.AssembleTraceTxsFromMap(&trace.TransactionsOrder, &trace.Transactions)
-			trace.Trace = root
-			if err != nil && trace.Warning == "" {
-				trace.Warning = err.Error()
-			}
-		}
+		assembleHistoricalTrace(trace)
 	}
 	msgs.mark()
 	book, metadata, err := db.enrichHistoryPage(addresses, settings)
 	return traces, book, metadata, err
 }
 
-func (fc *fedConns) enrichTraces(conn *pgxpool.Conn, traces []models.Trace, idxs []int, req models.TracesRequest,
-	settings models.RequestSettings, addresses map[models.AccountAddress]bool) (bool, error) {
-	byID := make(map[models.HashType][]*models.Trace, len(idxs))
-	ids := make([]models.HashType, 0, len(idxs))
+// TraceAssembler uses the root transaction hash as the historical trace ID.
+// Never promote the first retained descendant after a partition rotation.
+func assembleHistoricalTrace(trace *models.Trace) {
+	if trace.IsIncomplete {
+		// Detail loading was skipped by MaxTraceTransactions.
+		return
+	}
+	got, want := int64(len(trace.Transactions)), trace.TraceMeta.Transactions
+	if want > 0 && got != want {
+		trace.IsIncomplete = true
+		trace.Warning = "transaction count differs from trace metadata"
+		if got < want {
+			trace.Warning = "some transactions are outside the available history"
+		}
+	}
+	root, err := parse.AssembleTraceTxsFromMap(&trace.TransactionsOrder, &trace.Transactions)
+	if root == nil || root.TransactionHash != *trace.TraceId {
+		root = nil
+		err = fmt.Errorf("trace root transaction is missing")
+	}
+	trace.Trace = root
+	if err != nil {
+		trace.IsIncomplete = true
+		if trace.Warning == "" {
+			trace.Warning = err.Error()
+		}
+	}
+}
+
+// Bound each detail query by the rows selected on this connection. The Go
+// checks below still enforce each individual trace's interval within the group.
+type traceDetailGroup struct {
+	byID                     map[models.HashType][]*models.Trace
+	ids                      []models.HashType
+	minStart, minEnd, maxEnd int32
+	multiTx                  bool
+}
+
+func groupTraceDetails(traces []models.Trace, idxs []int, maxTransactions int, includeActions bool) traceDetailGroup {
+	group := traceDetailGroup{
+		byID: make(map[models.HashType][]*models.Trace, len(idxs)),
+		ids:  make([]models.HashType, 0, len(idxs)),
+	}
 	for _, i := range idxs {
 		trace := &traces[i]
-		if settings.MaxTraceTransactions > 0 && trace.TraceMeta.Transactions > int64(settings.MaxTraceTransactions) {
+		if maxTransactions > 0 && trace.TraceMeta.Transactions > int64(maxTransactions) {
 			trace.IsIncomplete = true
 			trace.Warning = "trace is too large"
 			continue
 		}
+		if len(group.ids) == 0 {
+			group.minStart, group.minEnd = trace.McSeqnoStart, trace.McSeqnoEnd
+		}
+		group.minStart = min(group.minStart, trace.McSeqnoStart)
+		group.minEnd = min(group.minEnd, trace.McSeqnoEnd)
+		group.maxEnd = max(group.maxEnd, trace.McSeqnoEnd)
+		group.multiTx = group.multiTx || trace.TraceMeta.Transactions > 1
 		id := *trace.TraceId
-		byID[id] = append(byID[id], trace)
-		ids = append(ids, id)
-		if req.IncludeActions {
+		if len(group.byID[id]) == 0 {
+			group.ids = append(group.ids, id)
+		}
+		group.byID[id] = append(group.byID[id], trace)
+		if includeActions {
 			trace.Actions = &[]*models.Action{}
 		}
 	}
-	if len(ids) == 0 {
+	return group
+}
+
+func (g *traceDetailGroup) transactionQuery() string {
+	query := visibleTransactions + " and " + filterByArray("T.trace_id", g.ids)
+	if g.minStart > 0 && g.minStart <= g.maxEnd {
+		query += fmt.Sprintf(" and T.mc_block_seqno between %d and %d", g.minStart, g.maxEnd)
+	}
+	return query + " order by T.trace_id, T.lt, T.account"
+}
+
+func (g *traceDetailGroup) actionQuery() string {
+	query := "select " + actionColumns + " from actions A where A.trace_mc_seqno_end <= " + rowdata.FinalizedMC +
+		" and " + filterByArray("A.trace_id", g.ids)
+	if g.minEnd == g.maxEnd {
+		query += fmt.Sprintf(" and A.trace_mc_seqno_end = %d", g.maxEnd)
+	} else {
+		query += fmt.Sprintf(" and A.trace_mc_seqno_end between %d and %d", g.minEnd, g.maxEnd)
+	}
+	return query + `
+		and A.type = ANY($1) and not (A.ancestor_type && $1::varchar[])
+		order by A.trace_id, A.start_lt, A.end_lt, A.action_id`
+}
+
+func (fc *fedConns) enrichTraces(conn *pgxpool.Conn, traces []models.Trace, idxs []int, req models.TracesRequest,
+	settings models.RequestSettings, addresses map[models.AccountAddress]bool) (bool, error) {
+	group := groupTraceDetails(traces, idxs, settings.MaxTraceTransactions, req.IncludeActions)
+	if len(group.ids) == 0 {
 		return false, nil
 	}
 
-	query := visibleTransactions + " and " + filterByArray("T.trace_id", ids) + " order by T.trace_id, T.lt, T.account"
-	txs, err := fc.transactions(conn, settings, query)
+	txs, err := group.transactions(fc, conn, settings)
 	if err != nil {
 		return false, err
 	}
 	for i := range txs {
 		tx := &txs[i]
-		for _, trace := range byID[*tx.TraceId] {
+		for _, trace := range group.byID[*tx.TraceId] {
 			if tx.McSeqno < trace.McSeqnoStart || tx.McSeqno > trace.McSeqnoEnd {
+				continue
+			}
+			if _, seen := trace.Transactions[tx.Hash]; seen {
 				continue
 			}
 			trace.TransactionsOrder = append(trace.TransactionsOrder, tx.Hash)
@@ -294,22 +365,17 @@ func (fc *fedConns) enrichTraces(conn *pgxpool.Conn, traces []models.Trace, idxs
 			collectAddressesFromTransactions(addresses, tx)
 		}
 	}
-	for _, i := range idxs {
-		trace := &traces[i]
-		if !trace.IsIncomplete && int64(len(trace.Transactions)) < trace.TraceMeta.Transactions {
-			if conn == fc.hotConn {
+	if conn == fc.hotConn {
+		for _, i := range idxs {
+			trace := &traces[i]
+			if !trace.IsIncomplete && (int64(len(trace.Transactions)) < trace.TraceMeta.Transactions ||
+				trace.Transactions[*trace.TraceId] == nil) {
 				return true, nil
 			}
-			trace.IsIncomplete = true
-			trace.Warning = "some transactions are outside the available history"
 		}
 	}
 	if req.IncludeActions {
-		query := "select " + actionColumns + " from actions A where A.trace_mc_seqno_end <= " + rowdata.FinalizedMC +
-			" and " + filterByArray("A.trace_id", ids) + `
-			and A.type = ANY($1) and not (A.ancestor_type && $1::varchar[])
-			order by A.trace_id, A.start_lt, A.end_lt, A.action_id`
-		raw, err := queryRawActionsImpl(query, conn, settings, req.SupportedActionTypes)
+		raw, err := queryRawActionsImpl(group.actionQuery(), conn, settings, req.SupportedActionTypes)
 		if err != nil {
 			return false, err
 		}
@@ -318,7 +384,7 @@ func (fc *fedConns) enrichTraces(conn *pgxpool.Conn, traces []models.Trace, idxs
 				continue
 			}
 			a := raw[i].RawAction
-			for _, trace := range byID[*a.TraceId] {
+			for _, trace := range group.byID[*a.TraceId] {
 				if trace.McSeqnoEnd != a.TraceMcSeqnoEnd {
 					continue
 				}
