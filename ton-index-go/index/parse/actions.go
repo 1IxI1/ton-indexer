@@ -248,7 +248,8 @@ func ParseRawAction(raw *models.RawAction) (*models.Action, error) {
 		details.Source = raw.Source
 		details.Destination = raw.Destination
 		details.Value = raw.Value
-		details.ExtraCurrencies = &raw.ExtraCurrencies
+		// Copy the map header so the result doesn't retain the raw action batch.
+		details.ExtraCurrencies = new(raw.ExtraCurrencies)
 		if len(raw.ExtraCurrencies) > 0 {
 			act.Type = "extra_currency_transfer"
 		}
@@ -267,7 +268,7 @@ func ParseRawAction(raw *models.RawAction) (*models.Action, error) {
 		details.Value = raw.Value
 		details.Comment = raw.TonTransferContent
 		details.Encrypted = raw.TonTransferEncrypted
-		details.ExtraCurrencies = &raw.ExtraCurrencies
+		details.ExtraCurrencies = new(raw.ExtraCurrencies)
 		if len(raw.ExtraCurrencies) > 0 {
 			act.Type = "extra_currency_transfer"
 		}
@@ -575,8 +576,7 @@ func ParseRawAction(raw *models.RawAction) (*models.Action, error) {
 		details.RoyaltyAddress = raw.NFTListingRoyaltyAddress
 		act.Details = &details
 	case "tick_tock":
-		var details models.ActionDetailsTickTock
-		act.Details = &details
+		act.Details = &models.ActionDetailsTickTock{Account: raw.Source}
 	case "stake_deposit":
 		var details models.ActionDetailsStakeDeposit
 		details.StakeHolder = raw.Source

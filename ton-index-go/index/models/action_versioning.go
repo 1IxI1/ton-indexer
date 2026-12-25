@@ -66,7 +66,8 @@ var ActionTypeShortcuts = map[string][]string{
 		"dns_edit_content",
 		"create_pq_keys",
 	},
-	"latest": {"v7"},
+	// Streaming filters the parsed type of a ton_transfer or call_contract.
+	"latest": {"v7", "extra_currency_transfer"},
 	"staking": {
 		"stake_deposit", "stake_withdrawal", "stake_withdrawal_request",
 	},

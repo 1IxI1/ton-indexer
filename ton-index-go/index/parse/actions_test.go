@@ -1,7 +1,10 @@
 package parse_test
 
 import (
+	"encoding/json"
+	"runtime"
 	"testing"
+	"weak"
 
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/parse"
@@ -15,6 +18,87 @@ const (
 )
 
 func addrPtr(a models.AccountAddress) *models.AccountAddress { return &a }
+
+func TestActionExtraCurrenciesJSON(t *testing.T) {
+	for _, base := range []struct{ typ, field string }{
+		{"call_contract", "extra_currencies"},
+		{"ton_transfer", "value_extra_currencies"},
+	} {
+		for _, tc := range []struct {
+			name     string
+			values   map[string]string
+			wantType string
+			wantJSON string
+		}{
+			{"nil", nil, base.typ, `null`},
+			{"empty", map[string]string{}, base.typ, `{}`},
+			{"nonempty", map[string]string{"42": "7"}, "extra_currency_transfer", `{"42":"7"}`},
+		} {
+			t.Run(base.typ+"/"+tc.name, func(t *testing.T) {
+				raw := models.RawAction{Type: base.typ, ExtraCurrencies: tc.values}
+				action, err := parse.ParseRawAction(&raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw.ExtraCurrencies = map[string]string{"1": "99"} // reuse the input row
+				data, err := json.Marshal(action.Details)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(data, &fields); err != nil {
+					t.Fatal(err)
+				}
+				if action.Type != tc.wantType || string(fields[base.field]) != tc.wantJSON {
+					t.Errorf("got %s %s, want %s with %s=%s", action.Type, data, tc.wantType, base.field, tc.wantJSON)
+				}
+			})
+		}
+	}
+}
+
+func TestParsedActionReleasesRawBatch(t *testing.T) {
+	for _, typ := range []string{"call_contract", "ton_transfer"} {
+		t.Run(typ, func(t *testing.T) {
+			rows := make([]models.RawAction, 1000)
+			batch := weak.Make(&rows[0])
+			rows[1] = models.RawAction{Type: typ, ExtraCurrencies: map[string]string{}}
+			action, err := parse.ParseRawAction(&rows[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows = nil
+			runtime.GC()
+			if batch.Value() != nil {
+				t.Error("one parsed action retained the raw batch")
+			}
+			runtime.KeepAlive(action)
+		})
+	}
+}
+
+func TestTickTockAccountJSON(t *testing.T) {
+	const contract = "-1:3333333333333333333333333333333333333333333333333333333333333333"
+	for _, tc := range []struct {
+		source *models.AccountAddress
+		want   string
+	}{
+		{addrPtr(contract), `{"account":"` + contract + `"}`},
+		{nil, `{}`},
+	} {
+		action, err := parse.ParseRawAction(&models.RawAction{Type: "tick_tock", Source: tc.source})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(action.Details)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != tc.want {
+			t.Errorf("tick_tock details = %s, want %s", data, tc.want)
+		}
+	}
+}
 
 // TestDetailsReadRowColumn pins the details fields with no payload key: each reads
 // the envelope column the engine wrote on the same row.

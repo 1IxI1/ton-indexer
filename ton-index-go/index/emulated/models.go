@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
@@ -208,6 +209,7 @@ type Action struct {
 	TraceExternalHashNorm *string              `msgpack:"trace_external_hash_norm"`
 	TxHashes              []string             `msgpack:"tx_hashes"`
 	Value                 *string              `msgpack:"value"`
+	ValueExtraCurrencies  map[uint32]string    `msgpack:"value_extra_currencies,omitempty"`
 	Amount                *string              `msgpack:"amount"`
 	StartLt               *uint64              `msgpack:"start_lt"`
 	EndLt                 *uint64              `msgpack:"end_lt"`
@@ -600,6 +602,12 @@ func (a *Action) ToRawAction() (*models.RawAction, error) {
 		accounts = append(accounts, models.AccountAddress(normAddr(acc)))
 	}
 
+	// Match the JSONB column's decimal keys and restore {} for older Redis rows.
+	extraCurrencies := make(map[string]string, len(a.ValueExtraCurrencies))
+	for id, amount := range a.ValueExtraCurrencies {
+		extraCurrencies[strconv.FormatUint(uint64(id), 10)] = amount
+	}
+
 	raw := &models.RawAction{
 		TraceId:               ptrHashType(a.TraceId),
 		ActionId:              models.HashType(a.ActionId),
@@ -627,7 +635,7 @@ func (a *Action) ToRawAction() (*models.RawAction, error) {
 		Finality:              a.Finality,
 		TraceExternalHash:     &traceExternalHash,
 		TraceExternalHashNorm: traceExternalHashNorm,
-		ExtraCurrencies:       map[string]string{},
+		ExtraCurrencies:       extraCurrencies,
 		AncestorType:          a.AncestorType,
 		Accounts:              accounts,
 	}

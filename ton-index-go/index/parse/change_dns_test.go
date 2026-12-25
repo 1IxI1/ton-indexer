@@ -74,3 +74,43 @@ func TestParseRawActionChangeDNSValue(t *testing.T) {
 		})
 	}
 }
+
+func TestChangeDNSValueJSON(t *testing.T) {
+	for _, tc := range []struct{ schema, text, storage string }{
+		{"DNSText", `"abcd"`, `null`},
+		{"DNSStorageAddress", `null`, `"abcd"`},
+	} {
+		payload, err := EncodeCompactForTest(map[string]any{"value_schema": tc.schema, "record_value": "abcd"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		compact := models.RawAction{Type: "change_dns"}
+		if err := DecodeActionPayload(payload, &compact); err != nil {
+			t.Fatal(err)
+		}
+		for name, raw := range map[string]*models.RawAction{
+			"compact": &compact,
+			"direct":  {Type: "change_dns", ChangeDNSRecordValueSchema: &tc.schema, ChangeDNSRecordValue: new("abcd")},
+		} {
+			t.Run(tc.schema+"/"+name, func(t *testing.T) {
+				action, err := ParseRawAction(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := json.Marshal(action.Details)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var details struct {
+					Value map[string]json.RawMessage `json:"value"`
+				}
+				if err := json.Unmarshal(data, &details); err != nil {
+					t.Fatal(err)
+				}
+				if string(details.Value["dns_text"]) != tc.text || string(details.Value["dns_storage_address"]) != tc.storage {
+					t.Errorf("unexpected DNS value: %s", data)
+				}
+			})
+		}
+	}
+}
