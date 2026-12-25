@@ -2,6 +2,7 @@ package crud
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
@@ -36,12 +37,9 @@ func (db *DbClient) QueryActionsV2(
 	if lim_req.Offset != nil {
 		offset = int(max(0, *lim_req.Offset))
 	}
-	limit := int32(settings.DefaultLimit)
-	if lim_req.Limit != nil {
-		limit = max(1, *lim_req.Limit)
-		if limit > int32(settings.MaxLimit) {
-			return nil, nil, nil, nil, models.IndexError{Code: 422, Message: fmt.Sprintf("limit is not allowed: %d > %d", limit, settings.MaxLimit)}
-		}
+	limit := pageLimit(lim_req, settings)
+	if lim_req.Limit != nil && limit > settings.MaxLimit {
+		return nil, nil, nil, nil, models.IndexError{Code: 422, Message: fmt.Sprintf("limit is not allowed: %d > %d", limit, settings.MaxLimit)}
 	}
 
 	parts := actionsQueryPartsV2(req, sortOrder)
@@ -74,18 +72,31 @@ func (db *DbClient) QueryActionsV2(
 	}
 	defer release()
 
-	page := tracePageRequest{window: w, seqno: req.McSeqno, offset: offset, limit: int(limit), byID: actionsHasIdFilter(req)}
-	fetch := func(conn *pgxpool.Conn, offset, limit int) ([]actionRow, error) {
-		query := buildActionsOffsetQueryV2(parts, offset, limit)
-		return queryRawActionsImpl(query, conn, settings, parts.args...)
+	page := tracePageRequest{window: w, seqno: req.McSeqno, offset: offset, limit: limit, byID: actionsHasIdFilter(req)}
+	checkpoint := keepActionCheckpoint(page)
+	fetch := func(conn *pgxpool.Conn, offset, limit int) ([]actionRow, bool, error) {
+		count := limit
+		if !checkpoint {
+			count++
+		}
+		query := buildActionsOffsetQueryV2(parts, offset, count)
+		return queryActionRows(query, conn, settings, limit, parts.args...)
+	}
+	fetchTransactions := func(conn *pgxpool.Conn, batch []models.HashType) ([]models.Transaction, error) {
+		const query = visibleTransactions + " AND T.hash = ANY($1::tonhash[]) LIMIT $2"
+		return fc.transactions(conn, settings, query, batch, len(batch))
 	}
 
 	var rows []tracePageRow[actionRow]
+	var more bool
 	var actions []models.Action
 	var addresses map[models.AccountAddress]bool
-	var msgs messageBatch
+	var txs actionTransactions
+	if req.IncludeTransactions != nil && *req.IncludeTransactions {
+		txs = make(actionTransactions)
+	}
 	for {
-		rows, err = readTracePage(fc, page, settings, fetch, actionMergeKey, actionOrderKey(w.orderByNow))
+		rows, more, err = readActionsPage(fc, page, settings, fetch)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -105,49 +116,71 @@ func (db *DbClient) QueryActionsV2(
 			sources[row.conn] = append(sources[row.conn], len(actions))
 			actions = append(actions, *action)
 		}
-		msgs = nil
-		retry := false
-		for conn, idxs := range sources {
-			if req.IncludeAccounts != nil && *req.IncludeAccounts {
+		if txs != nil {
+			retry, err := txs.load(fc, actions, sources, settings.MaxLimit, fetchTransactions)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
+			if retry {
+				page.archiveOnly = true
+				continue
+			}
+		}
+		if req.IncludeAccounts != nil && *req.IncludeAccounts {
+			for conn, idxs := range sources {
 				if err := queryActionsAccountsImpl(actions, idxs, conn, settings); err != nil {
 					return nil, nil, nil, nil, err
 				}
 			}
-			if req.IncludeTransactions != nil && *req.IncludeTransactions {
-				missing, err := attachActionTransactions(fc, conn, actions, idxs, settings, &msgs)
-				if err != nil {
-					return nil, nil, nil, nil, err
-				}
-				if missing && conn == fc.hotConn {
-					retry = true
-					break
-				}
-			}
 		}
-		if !retry {
-			break
-		}
-		page.archiveOnly = true
+		break
 	}
+	nextCursor, err := parts.nextCursor(fc, page, settings, rows, more)
 	release()
-
-	var nextCursor *string
-	// Advance over every SQL row, including a page with no decodable payloads.
-	if n := len(rows); n == int(limit) && n > 0 {
-		cur, cerr := actionsCursorAfter(rows[n-1].value.RawAction, w.orderByNow, w.sortDesc)
-		var token string
-		if cerr == nil {
-			token, cerr = cur.encode()
-		}
-		if cerr != nil {
-			return nil, nil, nil, nil, models.IndexError{Code: 500, Message: cerr.Error()}
-		}
-		nextCursor = &token
+	if err != nil {
+		return nil, nil, nil, nil, err
 	}
 
-	msgs.mark()
+	if txs != nil {
+		txs.attach(actions).mark()
+	}
 	book, metadata, err := db.enrichHistoryPage(addresses, settings)
 	return actions, book, metadata, nextCursor, err
+}
+
+func mixedActionPage(fc *fedConns, page tracePageRequest) bool {
+	if !fc.federated || page.archiveOnly || page.seqno != nil || !page.byID || page.offset+page.limit > idMergeMaxRows {
+		return false
+	}
+	_, single := idSingleLeg(page.window, fc.split, fc.utimeMargin)
+	return !single
+}
+
+// Route and verify the requested page size. Asking the router for an extra row
+// could discard a full hot page or push an ID lookup past idMergeMaxRows.
+func readActionsPage(fc *fedConns, page tracePageRequest, settings models.RequestSettings,
+	fetch func(*pgxpool.Conn, int, int) ([]actionRow, bool, error)) ([]tracePageRow[actionRow], bool, error) {
+	var more bool
+	if mixedActionPage(fc, page) {
+		// Each source may fit by itself while the deduplicated union has
+		// another key. Give only the merged result the extra slot.
+		n := page.limit
+		page.limit++
+		rows, err := mixedTracePage(fc, page, func(conn *pgxpool.Conn, offset, limit int) ([]actionRow, error) {
+			part, extra, err := fetch(conn, offset, limit-1)
+			if err == nil && extra {
+				more = true
+			}
+			return part, err
+		}, actionMergeKey)
+		return rows[:min(n, len(rows))], more || len(rows) > n, err
+	}
+	rows, err := readTracePage(fc, page, settings, func(conn *pgxpool.Conn, offset, limit int) ([]actionRow, error) {
+		part, extra, err := fetch(conn, offset, limit)
+		more = extra // A cold rerun replaces the hot result.
+		return part, err
+	}, actionMergeKey, actionOrderKey(page.window.orderByNow))
+	return rows, more, err
 }
 
 func actionsHasIdFilter(req models.ActionRequest) bool {
@@ -182,6 +215,21 @@ func actionOrderKey(orderByNow bool) func(*actionRow) *uint64 {
 
 const actionAccountKey = `AA.trace_id = A.trace_id AND AA.action_id = A.action_id
 	AND AA.trace_mc_seqno_end = A.trace_mc_seqno_end`
+
+// ParseRawAction exposes these two stored types as extra_currency_transfer
+// when the currency map is nonempty. Only explicit filters use the public name;
+// version and ancestor checks still use the classifier's types.
+func actionTypePredicate(alias string, types []string, arg int) string {
+	stored := fmt.Sprintf("%stype = ANY($%d)", alias, arg)
+	extra := "(" + alias + `type IN ('ton_transfer', 'call_contract') AND COALESCE(A.value_extra_currencies, '{}'::jsonb) <> '{}'::jsonb)`
+	if slices.Contains(types, "extra_currency_transfer") {
+		return "(" + stored + " OR " + extra + ")"
+	}
+	if slices.Contains(types, "ton_transfer") || slices.Contains(types, "call_contract") {
+		return "(" + stored + " AND NOT " + extra + ")"
+	}
+	return stored
+}
 
 // The cursor and ORDER BY must use the same four columns on the driving table.
 type actionsQueryParts struct {
@@ -248,15 +296,15 @@ func actionsQueryPartsV2(req models.ActionRequest, sortOrder string) actionsQuer
 	}
 
 	// Explicit types override version support for the action itself, never for its ancestors.
-	types := 1
 	if len(req.IncludeActionTypes) != 0 {
 		p.args = append(p.args, req.IncludeActionTypes)
-		types = len(p.args)
+		filters = append(filters, actionTypePredicate(alias, req.IncludeActionTypes, len(p.args)))
+	} else {
+		filters = append(filters, alias+"type = ANY($1)")
 	}
-	filters = append(filters, fmt.Sprintf("%stype = ANY($%d)", alias, types))
 	if len(req.ExcludeActionTypes) != 0 {
 		p.args = append(p.args, req.ExcludeActionTypes)
-		filters = append(filters, fmt.Sprintf("NOT (%stype = ANY($%d))", alias, len(p.args)))
+		filters = append(filters, "NOT ("+actionTypePredicate(alias, req.ExcludeActionTypes, len(p.args))+")")
 	}
 	filters = append(filters, "NOT (A.ancestor_type && $1::varchar[])")
 

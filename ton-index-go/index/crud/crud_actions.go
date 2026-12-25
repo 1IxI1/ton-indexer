@@ -61,6 +61,13 @@ type actionRow struct {
 }
 
 func queryRawActionsImpl(query string, conn *pgxpool.Conn, settings models.RequestSettings, args ...any) ([]actionRow, error) {
+	actions, _, err := queryActionRows(query, conn, settings, 0, args...)
+	return actions, err
+}
+
+// A positive limit reserves the last row of a LIMIT n+1 query for lookahead.
+// Neither decode its payload nor count it against the per-source merge budget.
+func queryActionRows(query string, conn *pgxpool.Conn, settings models.RequestSettings, limit int, args ...any) ([]actionRow, bool, error) {
 	if settings.DebugRequest {
 		log.Println("Debug query:", query, "Args:", args)
 	}
@@ -68,60 +75,97 @@ func queryRawActionsImpl(query string, conn *pgxpool.Conn, settings models.Reque
 	defer cancel()
 	rows, err := conn.Query(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	var actions []actionRow
+	var more bool
 	for rows.Next() {
+		if limit > 0 && len(actions) == limit {
+			more = true
+			continue
+		}
 		action, err := parse.ScanRawAction(rows)
 		if err != nil && !errors.Is(err, parse.ErrPayloadDecode) {
-			return nil, err
+			return nil, false, err
 		}
 		if err != nil {
 			log.Printf("failed to scan raw action: %v", err)
 		}
 		actions = append(actions, actionRow{RawAction: action, unreadable: err != nil})
 	}
-	return actions, rows.Err()
+	return actions, more, rows.Err()
 }
 
-// Multiple actions may refer to the same transaction.
-func attachActionTransactions(fc *fedConns, conn *pgxpool.Conn, actions []models.Action, idxs []int,
-	settings models.RequestSettings, msgs *messageBatch) (bool, error) {
-	byHash := make(map[models.HashType]*models.Transaction)
-	for _, i := range idxs {
-		for _, hash := range actions[i].TxHashes {
-			byHash[hash] = nil
+// A transaction can belong to several actions, including actions from different
+// sources. Keep successful lookups across a page retry at the archive frontier.
+type actionTransactions map[models.HashType]*models.Transaction
+
+func (byHash actionTransactions) load(fc *fedConns, actions []models.Action, sources pageSources, maxLimit int,
+	fetch func(*pgxpool.Conn, []models.HashType) ([]models.Transaction, error)) (retry bool, err error) {
+	for _, conn := range []*pgxpool.Conn{fc.hotConn, fc.coldConn} {
+		if conn == nil {
+			continue
+		}
+		var hashes []models.HashType
+		for _, i := range sources[conn] {
+			for _, hash := range actions[i].TxHashes {
+				if _, requested := byHash[hash]; !requested {
+					byHash[hash] = nil
+					hashes = append(hashes, hash)
+				}
+			}
+		}
+		for batch := range slices.Chunk(hashes, max(1, maxLimit)) {
+			txs, err := fetch(conn, batch)
+			if err != nil {
+				if conn == fc.hotConn {
+					// Discard even earlier batches if the hot read failed.
+					clear(byHash)
+					return true, nil
+				}
+				return false, err
+			}
+			for i := range txs {
+				byHash[txs[i].Hash] = &txs[i]
+			}
+		}
+		if conn == fc.hotConn {
+			for _, hash := range hashes {
+				if byHash[hash] == nil {
+					delete(byHash, hash)
+					retry = true
+				}
+			}
+			if retry {
+				// Rotation can remove a transaction before its action. Recheck
+				// action visibility on cold before looking up the missing hashes.
+				return true, nil
+			}
 		}
 	}
-	if len(byHash) == 0 {
-		return false, nil
-	}
-	hashes := make([]models.HashType, 0, len(byHash))
-	for hash := range byHash {
-		hashes = append(hashes, hash)
-	}
-	txs, err := fc.transactions(conn, settings, visibleTransactions+" and "+filterByArray("T.hash", hashes))
-	if err != nil {
-		return false, err
-	}
-	for i := range txs {
-		byHash[txs[i].Hash] = &txs[i]
-		msgs.addTransaction(&txs[i])
-	}
-	missing := false
-	for _, i := range idxs {
+	return false, nil
+}
+
+func (byHash actionTransactions) attach(actions []models.Action) messageBatch {
+	var msgs messageBatch
+	seen := make(map[models.HashType]bool, len(byHash))
+	for i := range actions {
 		a := &actions[i]
+		a.Transactions = make([]*models.Transaction, 0, len(a.TxHashes))
 		for _, hash := range a.TxHashes {
 			tx := byHash[hash]
 			if tx == nil {
-				missing = true
 				continue
 			}
 			a.Transactions = append(a.Transactions, tx)
+			if !seen[hash] {
+				msgs.addTransaction(tx)
+				seen[hash] = true
+			}
 		}
 	}
-	return missing, nil
+	return msgs
 }
 
 // QueryActions keeps the non-cursor interface on the same history reader.

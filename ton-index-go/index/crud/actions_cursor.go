@@ -3,6 +3,7 @@ package crud
 import (
 	"encoding/base64"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
@@ -51,6 +52,61 @@ func actionsCursorAfter(a *models.RawAction, utime, desc bool) (actionsCursor, e
 		c.TraceEnd, c.End = a.TraceEndUtime, a.EndUtime
 	}
 	return c, nil
+}
+
+// Single-step readers and open-ended ascending feeds use the last full
+// page's cursor as a checkpoint, even when no further key exists yet.
+func keepActionCheckpoint(page tracePageRequest) bool {
+	w := page.window
+	return page.limit == 1 || (!w.sortDesc && page.seqno == nil && w.endLt == nil && w.endUtime == nil)
+}
+
+func (p actionsQueryParts) archiveHasNext(fc *fedConns, settings models.RequestSettings, cur actionsCursor) (bool, error) {
+	conn, err := fc.cold()
+	if err != nil {
+		return false, err
+	}
+	p.applyCursor(cur)
+	query := "SELECT EXISTS (SELECT 1 FROM " + p.fromQuery + " WHERE " + strings.Join(p.filterList, " AND ") + ")"
+	ctx, cancel := requestContext(settings)
+	defer cancel()
+	var exists bool
+	err = conn.QueryRow(ctx, query, p.args...).Scan(&exists)
+	return exists, err
+}
+
+func (p actionsQueryParts) nextCursor(fc *fedConns, page tracePageRequest, settings models.RequestSettings,
+	rows []tracePageRow[actionRow], more bool) (*string, error) {
+	if len(rows) == 0 || len(rows) < page.limit {
+		return nil, nil
+	}
+	// Advance over every SQL row, including a page with no decodable payloads.
+	last := rows[len(rows)-1]
+	w := page.window
+	cur, err := actionsCursorAfter(last.value.RawAction, w.orderByNow, w.sortDesc)
+	if err != nil {
+		return nil, models.IndexError{Code: 500, Message: err.Error()}
+	}
+	if !more && !keepActionCheckpoint(page) {
+		// A full, verified hot page can end exactly at the rotation boundary.
+		// Probe the archive for an older key without replacing the hot rows.
+		verifiedHot := fc.federated && last.conn == fc.hotConn && page.seqno == nil && !mixedActionPage(fc, page) &&
+			classifyRoute(w, fc.split, fc.utimeMargin) == routeHotVerify
+		if !verifiedHot {
+			return nil, nil
+		}
+		if exists, err := p.archiveHasNext(fc, settings, cur); err != nil {
+			// Keep the verified page and its continuation if the probe fails.
+			log.Printf("failed to check for older actions in archive: %v", err)
+		} else if !exists {
+			return nil, nil
+		}
+	}
+	token, err := cur.encode()
+	if err != nil {
+		return nil, models.IndexError{Code: 500, Message: err.Error()}
+	}
+	return &token, nil
 }
 
 // applyCursor inlines the values like the other bounds of this builder: integers and re-encoded base64.
