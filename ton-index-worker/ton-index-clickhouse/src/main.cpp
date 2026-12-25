@@ -312,7 +312,9 @@ int main(int argc, char *argv[]) {
 
   td::actor::Scheduler scheduler({td::actor::Scheduler::NodeInfo{threads, io_workers}});
   scheduler.run_in_context([&] { insert_manager_ = td::actor::create_actor<InsertManagerClickhouse>("insertmanager", credential, dex_snapshots_database, gramstat, gramstat_db); });
-  scheduler.run_in_context([&] { parse_manager_ = td::actor::create_actor<ParseManager>("parsemanager"); });
+  scheduler.run_in_context([&] {
+    parse_manager_ = td::actor::create_actor<ParseManager>("parsemanager", MessageBocs::CellsOnly);
+  });
   scheduler.run_in_context([&] {
     db_scanner_ = td::actor::create_actor<DbScanner>("scanner", db_root, dbs_secondary,
                                                      working_dir + "/secondary_logs", db_catch_up_interval,

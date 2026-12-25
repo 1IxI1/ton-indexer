@@ -1,6 +1,9 @@
 #pragma once
-#include <queue>
 #include <functional>
+#include <map>
+#include <queue>
+#include <set>
+#include <utility>
 #include <vector>
 #include "validator/manager-disk.h"
 #include "validator/db/rootdb.hpp"
@@ -10,6 +13,54 @@
 
 enum ScannerMode { dbs_readonly, dbs_secondary };
 enum class CellDbVersion { V1, V2 };
+
+namespace db_scanner {
+
+enum class FetchMode { Full, Index };
+
+// All tops are queued before the first round. Split branches can lead back to
+// the same predecessor, so deduplicate by block ID before asking RootDb.
+class ShardBlockWalk {
+ public:
+  struct Request {
+    ton::BlockIdExt id;
+    bool top;
+  };
+  struct Read {
+    ton::validator::ConstBlockHandle handle;
+    bool top;
+    bool in_diff;
+    bool need_data;
+  };
+
+  ShardBlockWalk(ton::BlockSeqno seqno, FetchMode mode) : seqno_(seqno), mode_(mode) {}
+  void add_top(const ton::BlockIdExt& id) { enqueue(id, true); }
+  std::vector<Request> take_pending() { return std::exchange(pending_, {}); }
+  void add_handle(ton::validator::ConstBlockHandle handle, bool top);
+  const std::vector<Read>& reads() const { return reads_; }
+
+ private:
+  void enqueue(const ton::BlockIdExt& id, bool top);
+  ton::BlockSeqno seqno_;
+  FetchMode mode_;
+  std::set<ton::BlockIdExt> seen_;
+  std::vector<Request> pending_;
+  std::vector<Read> reads_;
+};
+
+// Owned by one DbScanner actor. Only requests for the same finalized MC
+// snapshot and the same set of block bodies may share an IndexQuery.
+class PendingQueries {
+ public:
+  using Key = std::pair<ton::BlockSeqno, FetchMode>;
+  bool add(Key key, td::Promise<schema::MasterchainBlockDataState> promise);
+  void finish(Key key, td::Result<schema::MasterchainBlockDataState> result);
+
+ private:
+  std::map<Key, std::vector<td::Promise<schema::MasterchainBlockDataState>>> waiters_;
+};
+
+}  // namespace db_scanner
 
 class DbScanner: public td::actor::Actor {
 private:
@@ -29,6 +80,7 @@ private:
   };
   std::vector<CatchUpRequest> catch_up_requests_;
   std::vector<CatchUpRequest> pending_catch_up_requests_;
+  db_scanner::PendingQueries queries_;
 
   td::actor::ActorOwn<ton::validator::ValidatorManagerInterface> validator_manager_;
   td::actor::ActorOwn<ton::validator::RootDb> db_;
@@ -47,6 +99,9 @@ public:
     catch_up_interval_ = interval;
   }
   void fetch_seqno(std::uint32_t mc_seqno, td::Promise<schema::MasterchainBlockDataState> promise);
+  // Unchanged shard tops carry only handle and block_state. Every entry of
+  // shard_blocks_diff_ still includes block_data, including the MC block.
+  void fetch_seqno_for_index(std::uint32_t mc_seqno, td::Promise<schema::MasterchainBlockDataState> promise);
   void get_last_mc_seqno(td::Promise<ton::BlockSeqno> promise);
   void get_oldest_mc_seqno(td::Promise<ton::BlockSeqno> promise);
   void get_mc_block_handle(ton::BlockSeqno seqno, td::Promise<ton::validator::ConstBlockHandle> promise);
@@ -56,6 +111,8 @@ public:
   void request_catch_up(td::Promise<td::Unit> promise,
                         ton::validator::CatchUpMode mode = ton::validator::CatchUpMode::Force);
 private:
+  void fetch(db_scanner::PendingQueries::Key key, td::Promise<schema::MasterchainBlockDataState> promise);
+  void fetch_finished(db_scanner::PendingQueries::Key key, td::Result<schema::MasterchainBlockDataState> result);
   void start_catch_up_with_primary();
   void catch_up_finished(td::Result<td::Unit> result, double elapsed_ms);
   static ton::validator::CatchUpMode strongest_catch_up_mode(ton::validator::CatchUpMode left,

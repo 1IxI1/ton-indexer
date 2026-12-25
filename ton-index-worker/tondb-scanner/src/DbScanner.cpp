@@ -6,26 +6,78 @@
 
 using namespace ton::validator;
 
+void db_scanner::ShardBlockWalk::enqueue(const ton::BlockIdExt& id, bool top) {
+  if (id.id.seqno == 0) {
+    LOG(WARNING) << "Skipping block workchain: " << id.id.workchain << " shard: " << id.id.shard << " seqno: 0";
+    return;
+  }
+  if (seen_.insert(id).second) {
+    pending_.push_back({id, top});
+  }
+}
+
+void db_scanner::ShardBlockWalk::add_handle(ConstBlockHandle handle, bool top) {
+  const bool in_diff = handle->masterchain_ref_block() == seqno_;
+  if (!in_diff && !top) {
+    return;
+  }
+  reads_.push_back({handle, top, in_diff, in_diff || mode_ == FetchMode::Full});
+  // An unchanged top belongs in the snapshot, but its entire ancestry has
+  // already been included by an earlier masterchain block.
+  if (in_diff) {
+    for (const auto& prev : handle->prev()) {
+      enqueue(prev, false);
+    }
+  }
+}
+
+bool db_scanner::PendingQueries::add(Key key, td::Promise<schema::MasterchainBlockDataState> promise) {
+  auto [it, first] = waiters_.try_emplace(key);
+  it->second.push_back(std::move(promise));
+  return first;
+}
+
+void db_scanner::PendingQueries::finish(Key key, td::Result<schema::MasterchainBlockDataState> result) {
+  // Remove the entry before invoking callbacks: a retry must start a fresh read.
+  auto requests = waiters_.extract(key);
+  CHECK(!requests.empty());
+  auto& waiters = requests.mapped();
+  for (std::size_t i = 0; i + 1 < waiters.size(); ++i) {
+    if (result.is_error()) {
+      waiters[i].set_error(result.error().clone());
+    } else {
+      // Share immutable cells and handles, but let each caller set its own config.
+      waiters[i].set_value(schema::MasterchainBlockDataState(result.ok()));
+    }
+  }
+  waiters.back().set_result(std::move(result));
+}
+
 class GetBlockDataState: public td::actor::Actor {
 private:
   td::actor::ActorId<ton::validator::RootDb> db_;
   td::Promise<schema::BlockDataState> promise_;
   ConstBlockHandle handle_;
+  bool need_data_;
 
   td::Ref<BlockData> block_data_;
   td::Ref<vm::Cell> block_state_root_;
 public:
-  GetBlockDataState(td::actor::ActorId<ton::validator::RootDb> db, ConstBlockHandle handle, td::Promise<schema::BlockDataState> promise) :
+  GetBlockDataState(td::actor::ActorId<ton::validator::RootDb> db, ConstBlockHandle handle,
+                    td::Promise<schema::BlockDataState> promise, bool need_data = true) :
     db_(db),
-    handle_(handle),
-    promise_(std::move(promise)) {
+    promise_(std::move(promise)),
+    handle_(std::move(handle)),
+    need_data_(need_data) {
   }
 
   void start_up() override {
-    auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Ref<BlockData>> res) {
-      td::actor::send_closure(SelfId, &GetBlockDataState::got_block_data, std::move(res));
-    });
-    td::actor::send_closure(db_, &RootDb::get_block_data, handle_, std::move(P));
+    if (need_data_) {
+      auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Ref<BlockData>> res) {
+        td::actor::send_closure(SelfId, &GetBlockDataState::got_block_data, std::move(res));
+      });
+      td::actor::send_closure(db_, &RootDb::get_block_data, handle_, std::move(P));
+    }
 
     auto R = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Ref<vm::Cell>> res) {
       td::actor::send_closure(SelfId, &GetBlockDataState::got_block_state, std::move(res));
@@ -56,7 +108,7 @@ public:
   }
 
   void check_return() {
-    if (block_data_.not_null() && block_state_root_.not_null()) {
+    if ((!need_data_ || block_data_.not_null()) && block_state_root_.not_null()) {
       promise_.set_value({std::move(block_data_), std::move(block_state_root_), std::move(handle_)});
       stop();
     }
@@ -69,7 +121,7 @@ public:
 //
 class IndexQuery: public td::actor::Actor {
 private:
-  const int mc_seqno_;
+  const ton::BlockSeqno mc_seqno_;
   td::actor::ActorId<ton::validator::RootDb> db_;
   td::Promise<schema::MasterchainBlockDataState> promise_;
   td::Timer timer_{true};
@@ -78,21 +130,17 @@ private:
   td::Ref<vm::Cell> mc_block_state_;
   ConstBlockHandle mc_block_handle_;
 
-  td::Ref<MasterchainState> mc_prev_block_state_;
   int pending_{0};
-
-  std::queue<ton::BlockIdExt> blocks_queue_;
-
-  std::set<ton::BlockIdExt> current_shard_blk_ids_;
-  std::unordered_set<ConstBlockHandle> shard_block_handles_;
-
+  db_scanner::ShardBlockWalk walk_;
   schema::MasterchainBlockDataState result_;
 
 public:
-  IndexQuery(int mc_seqno, td::actor::ActorId<ton::validator::RootDb> db, td::Promise<schema::MasterchainBlockDataState> promise) :
-    db_(db), 
+  IndexQuery(ton::BlockSeqno mc_seqno, db_scanner::FetchMode mode, td::actor::ActorId<ton::validator::RootDb> db,
+             td::Promise<schema::MasterchainBlockDataState> promise) :
     mc_seqno_(mc_seqno),
-    promise_(std::move(promise)) {
+    db_(db),
+    promise_(std::move(promise)),
+    walk_(mc_seqno, mode) {
   }
 
   void start_up() override {
@@ -158,7 +206,6 @@ public:
   }
 
   void fetch_shard_blocks() {
-    block::gen::McStateExtra::Record mc_extra;
     block::gen::ShardStateUnsplit::Record state;
     block::gen::McStateExtra::Record extra;
     block::ShardConfig shards_config;
@@ -168,19 +215,15 @@ public:
       return error(td::Status::Error("cannot extract shard configuration from masterchain state extra information"));
     }
 
-    for (auto& s : shards_config.get_shard_hash_ids_ext(true)) {
-      if (s.id.seqno > 0) {
-        blocks_queue_.push(s);
-      } else {
-        LOG(WARNING) << "Skipping block workchain: " << s.id.workchain << " shard: " << s.id.shard << " seqno: " << s.id.seqno;
-      }
-      current_shard_blk_ids_.insert(s);
+    for (const auto& s : shards_config.get_shard_hash_ids_ext(true)) {
+      walk_.add_top(s);
     }
     fetch_block_handles();
   }
 
   void fetch_block_handles() {
-    if (blocks_queue_.empty()) {
+    auto pending = walk_.take_pending();
+    if (pending.empty()) {
       fetch_block_data_states();
       return;
     }
@@ -197,44 +240,25 @@ public:
     auto ig = mp.init_guard();
     ig.add_promise(std::move(P));
 
-    while (!blocks_queue_.empty()) {
-      auto blk_id = blocks_queue_.front();
-      blocks_queue_.pop();
-
-      auto P = td::PromiseCreator::lambda([&, SelfId = actor_id(this), mc_seqno = mc_seqno_, blk_id, current_shard_blk_ids = current_shard_blk_ids_, promise = ig.get_promise()](td::Result<BlockHandle> R) mutable {
+    for (const auto& request : pending) {
+      auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), request, promise = ig.get_promise()](td::Result<BlockHandle> R) mutable {
         if (R.is_error()) {
-          promise.set_error(R.move_as_error_prefix(PSTRING() << blk_id.to_str() << ": "));
+          promise.set_error(R.move_as_error_prefix(PSTRING() << request.id.to_str() << ": "));
         } else {
           auto handle = R.move_as_ok();
           if (!handle->inited_masterchain_ref_block()) {
             promise.set_result(td::Status::Error(PSLICE () << "block " << handle->id().to_str() << " does not have masterchain ref block initialized"));
             return;
           }
-          if (handle->masterchain_ref_block() == mc_seqno || current_shard_blk_ids.count(handle->id()) > 0) {
-            td::actor::send_closure(SelfId, &IndexQuery::add_block_handle, std::move(handle), std::move(promise));
-          } else {
-            promise.set_result(td::Unit());
-          }
+          td::actor::send_closure(SelfId, &IndexQuery::add_block_handle, std::move(handle), request.top, std::move(promise));
         }
       });
-      td::actor::send_closure(db_, &RootDb::get_block_handle, blk_id, std::move(P));
+      td::actor::send_closure(db_, &RootDb::get_block_handle, request.id, std::move(P));
     }
   }
 
-  void add_block_handle(ConstBlockHandle handle, td::Promise<td::Unit> promise) {
-    if (shard_block_handles_.count(handle)) {
-      promise.set_result(td::Unit());
-      return;
-    }
-
-    shard_block_handles_.insert(handle);
-    for (const auto& prev: handle->prev()) {
-      if (prev.id.seqno > 0) {
-        blocks_queue_.push(prev);
-      } else {
-        LOG(WARNING) << "Skipping block workchain: " << prev.id.workchain << " shard: " << prev.id.shard << " seqno: " << prev.id.seqno;
-      }
-    }
+  void add_block_handle(ConstBlockHandle handle, bool top, td::Promise<td::Unit> promise) {
+    walk_.add_handle(std::move(handle), top);
     promise.set_result(td::Unit());
   }
 
@@ -251,24 +275,24 @@ public:
     auto ig = mp.init_guard();
     ig.add_promise(std::move(P));
 
-    for (auto& handle: shard_block_handles_) {
-      auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), handle, promise = ig.get_promise()](td::Result<schema::BlockDataState> R) mutable {
+    for (const auto& read : walk_.reads()) {
+      auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), read, promise = ig.get_promise()](td::Result<schema::BlockDataState> R) mutable {
         if (R.is_error()) {
-          promise.set_error(R.move_as_error_prefix(PSTRING() << handle->id().to_str() << ": "));
+          promise.set_error(R.move_as_error_prefix(PSTRING() << read.handle->id().to_str() << ": "));
         } else {
-          td::actor::send_closure(SelfId, &IndexQuery::got_shard_block, R.move_as_ok(), handle, std::move(promise));
+          td::actor::send_closure(SelfId, &IndexQuery::got_shard_block, R.move_as_ok(), read.top, read.in_diff, std::move(promise));
         }
       });
-      td::actor::create_actor<GetBlockDataState>("getblockdatastate", db_, handle, std::move(P)).release();
+      td::actor::create_actor<GetBlockDataState>("getblockdatastate", db_, read.handle, std::move(P), read.need_data).release();
     }
   }
 
-  void got_shard_block(schema::BlockDataState block_data_state, ConstBlockHandle handle, td::Promise<td::Unit> promise) {
-    if (current_shard_blk_ids_.count(block_data_state.block_data->block_id()) > 0) {
+  void got_shard_block(schema::BlockDataState block_data_state, bool top, bool in_diff, td::Promise<td::Unit> promise) {
+    if (top) {
       result_.shard_blocks_.push_back(block_data_state);
     }
-    if (handle->masterchain_ref_block() == mc_seqno_) {
-      result_.shard_blocks_diff_.push_back(block_data_state);
+    if (in_diff) {
+      result_.shard_blocks_diff_.push_back(std::move(block_data_state));
     }
     promise.set_result(td::Unit());
   }
@@ -419,7 +443,25 @@ CatchUpMode DbScanner::strongest_catch_up_mode(CatchUpMode left, CatchUpMode rig
 }
 
 void DbScanner::fetch_seqno(std::uint32_t mc_seqno, td::Promise<schema::MasterchainBlockDataState> promise) {
-  td::actor::create_actor<IndexQuery>("indexquery", mc_seqno, db_.get(), std::move(promise)).release();
+  fetch({mc_seqno, db_scanner::FetchMode::Full}, std::move(promise));
+}
+
+void DbScanner::fetch_seqno_for_index(std::uint32_t mc_seqno, td::Promise<schema::MasterchainBlockDataState> promise) {
+  fetch({mc_seqno, db_scanner::FetchMode::Index}, std::move(promise));
+}
+
+void DbScanner::fetch(db_scanner::PendingQueries::Key key, td::Promise<schema::MasterchainBlockDataState> promise) {
+  if (!queries_.add(key, std::move(promise))) {
+    return;
+  }
+  auto done = td::PromiseCreator::lambda([self = actor_id(this), key](td::Result<schema::MasterchainBlockDataState> result) {
+    td::actor::send_closure(self, &DbScanner::fetch_finished, key, std::move(result));
+  });
+  td::actor::create_actor<IndexQuery>("indexquery", key.first, key.second, db_.get(), std::move(done)).release();
+}
+
+void DbScanner::fetch_finished(db_scanner::PendingQueries::Key key, td::Result<schema::MasterchainBlockDataState> result) {
+  queries_.finish(key, std::move(result));
 }
 
 void DbScanner::alarm() {

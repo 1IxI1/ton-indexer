@@ -602,7 +602,7 @@ void IndexScheduler::schedule_seqno(std::uint32_t mc_seqno) {
         td::actor::send_closure(SelfId, &IndexScheduler::seqno_fetched, mc_seqno, R.move_as_ok());
     });
 
-    td::actor::send_closure(db_scanner_, &DbScanner::fetch_seqno, mc_seqno, std::move(P));
+    td::actor::send_closure(db_scanner_, &DbScanner::fetch_seqno_for_index, mc_seqno, std::move(P));
 }
 
 void IndexScheduler::reschedule_seqno(std::uint32_t mc_seqno, bool silent) {

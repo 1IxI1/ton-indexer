@@ -64,7 +64,7 @@ set(TONDB_SCANNER_TEST_SOURCE
   PARENT_SCOPE
 )
 
-add_executable(test-tondb test/tests.cpp ${TONDB_SCANNER_TEST_SOURCE})
+add_executable(test-tondb test/tests.cpp test/block-parsing.cpp ${TONDB_SCANNER_TEST_SOURCE})
 target_include_directories(test-tondb
     PUBLIC external/ton
     PUBLIC src/

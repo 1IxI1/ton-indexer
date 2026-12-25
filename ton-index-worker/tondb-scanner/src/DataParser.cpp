@@ -90,17 +90,21 @@ td::Status ParseQuery::parse_impl() {
       result->account_states_.push_back(std::move(acc));
     }
 
-    result->blocks_.push_back(schema_block);
+    result->blocks_.push_back(std::move(schema_block));
     g_statistics.record_time(PARSE_BLOCK, timer.elapsed() * 1e3);
   }
 
   // shard details
   for (const auto &block_ds : mc_block_.shard_blocks_) {
-    auto shard_block = parse_shard_state(mc_block.value(), block_ds.block_data->block_id());
+    if (!block_ds.handle && block_ds.block_data.is_null()) {
+      return td::Status::Error("Missing shard block identity");
+    }
+    const auto id = block_ds.handle ? block_ds.handle->id() : block_ds.block_data->block_id();
+    auto shard_block = parse_shard_state(mc_block.value(), id);
     result->shard_state_.push_back(std::move(shard_block));
   }
 
-  result->mc_block_ = mc_block_;
+  result->mc_block_ = std::move(mc_block_);
   result->cell_db_reader_ = cell_db_reader_;
   return td::Status::OK();
 }
@@ -289,6 +293,21 @@ td::Result<schema::CurrencyCollection> ParseQuery::parse_currency_collection(td:
   return schema::CurrencyCollection{std::move(grams), std::move(extra_currencies)};
 }
 
+static td::Result<td::Bits256> normalized_ext_in_hash(const td::Ref<vm::CellSlice>& dest,
+                                                      const td::Ref<vm::Cell>& body) {
+  vm::CellBuilder cb;
+  if (!(cb.store_long_bool(2, 2) &&  // ext_in_msg_info$10
+        cb.store_long_bool(0, 2) &&  // addr_none$00
+        cb.append_cellslice_bool(dest) &&
+        cb.store_long_bool(0, 4) &&  // zero import_fee
+        cb.store_long_bool(0, 1) &&  // no StateInit
+        cb.store_long_bool(1, 1) &&  // body by reference
+        cb.store_ref_bool(body))) {
+    return td::Status::Error("Failed to build normalized message");
+  }
+  return cb.finalize()->get_hash().bits();
+}
+
 td::Result<td::Bits256> ext_in_msg_get_normalized_hash(td::Ref<vm::Cell> ext_in_msg_cell) {
   block::gen::Message::Record message;
   if (!tlb::type_unpack_cell(ext_in_msg_cell, block::gen::t_Message_Any, message)) {
@@ -311,25 +330,54 @@ td::Result<td::Bits256> ext_in_msg_get_normalized_hash(td::Ref<vm::Cell> ext_in_
     body = vm::CellBuilder().append_cellslice(body_cs).finalize();
   }
 
-  auto cb = vm::CellBuilder();
-  bool status = 
-    cb.store_long_bool(2, 2) &&                 // message$_ -> info:CommonMsgInfo -> ext_in_msg_info$10
-    cb.store_long_bool(0, 2) &&                 // message$_ -> info:CommonMsgInfo -> src:MsgAddressExt -> addr_none$00
-    cb.append_cellslice_bool(msg_info.dest) &&  // message$_ -> info:CommonMsgInfo -> dest:MsgAddressInt
-    cb.store_long_bool(0, 4) &&                 // message$_ -> info:CommonMsgInfo -> import_fee:Grams -> 0
-    cb.store_long_bool(0, 1) &&                 // message$_ -> init:(Maybe (Either StateInit ^StateInit)) -> nothing$0
-    cb.store_long_bool(1, 1) &&                 // message$_ -> body:(Either X ^X) -> right$1
-    cb.store_ref_bool(body);
-
-  if (!status) {
-    return td::Status::Error("Failed to build normalized message");
-  }
-  return cb.finalize()->get_hash().bits();
+  return normalized_ext_in_hash(msg_info.dest, body);
 }
 
-td::Result<schema::Message> ParseQuery::parse_message(td::Ref<vm::Cell> msg_cell, int global_version) {
-  schema::Message msg;
+td::Result<std::string> ParseQuery::serialize_message_cell(const td::Ref<vm::Cell>& cell, MessageCache* cache) {
+  td::Bits256 hash;
+  if (cache) {
+    hash = cell->get_hash().bits();
+    auto it = cache->bocs_.find(hash);
+    if (it != cache->bocs_.end()) {
+      return it->second.as_slice().str();
+    }
+    ++cache->serialized_cells_;
+  }
+  TRY_RESULT(boc, vm::std_boc_serialize(cell, vm::BagOfCells::Mode::WithCRC32C));
+  auto bytes = boc.as_slice().str();
+  if (cache) {
+    cache->bocs_.emplace(hash, std::move(boc));
+  }
+  return bytes;
+}
+
+td::Result<schema::Message> ParseQuery::parse_message(td::Ref<vm::Cell> msg_cell, int global_version, MessageCache* cache) {
+  TRY_RESULT(msg, unpack_message(msg_cell, global_version, cache));
+  if (!cache || cache->mode_ == MessageBocs::Full) {
+    TRY_RESULT_ASSIGN(msg.body_boc, serialize_message_cell(msg.body, cache));
+    if (msg.init_state.not_null()) {
+      TRY_RESULT_ASSIGN(msg.init_state_boc, serialize_message_cell(msg.init_state, cache));
+    }
+  }
+  return msg;
+}
+
+td::Result<schema::Message> ParseQuery::unpack_message(const td::Ref<vm::Cell>& msg_cell, int global_version,
+                                                      MessageCache* cache) {
+  schema::Message msg{};
   msg.hash = msg_cell->get_hash().bits();
+  if (cache) {
+    // The same int_msg_info field is ihr_fee before v12 and extra_flags since v12.
+    if (cache->version_ != global_version) {
+      cache->messages_.clear();
+      cache->version_ = global_version;
+    }
+    auto it = cache->messages_.find(msg.hash);
+    if (it != cache->messages_.end()) {
+      return it->second;
+    }
+    ++cache->unpacked_messages_;
+  }
 
   block::gen::Message::Record message;
   if (!tlb::type_unpack_cell(msg_cell, block::gen::t_Message_Any, message)) {
@@ -337,24 +385,21 @@ td::Result<schema::Message> ParseQuery::parse_message(td::Ref<vm::Cell> msg_cell
   }
 
   td::Ref<vm::CellSlice> body;
-  if (message.body->prefetch_long(1) == 0) {
+  const bool body_by_ref = message.body->prefetch_ulong(1) == 1;
+  if (body_by_ref) {
+    msg.body = message.body->prefetch_ref();
+    body = vm::load_cell_slice_ref(msg.body);
+  } else {
     body = std::move(message.body);
     body.write().advance(1);
-  } else {
-    body = vm::load_cell_slice_ref(message.body->prefetch_ref());
-  }
-  msg.body = vm::CellBuilder().append_cellslice(*body).finalize();
-
-  TRY_RESULT(body_boc, vm::std_boc_serialize(msg.body, vm::BagOfCells::Mode::WithCRC32C));
-  msg.body_boc = body_boc.as_slice().str();
-
-  if (body->prefetch_long(32) != vm::CellSlice::fetch_long_eof) {
-    msg.opcode = body->prefetch_long(32);
+    msg.body = vm::CellBuilder().append_cellslice(*body).finalize();
   }
 
-  // TODO: add message decoding
+  const auto opcode = body->prefetch_long(32);
+  if (opcode != vm::CellSlice::fetch_long_eof) {
+    msg.opcode = opcode;
+  }
 
-  td::Ref<vm::Cell> init_state_cell;
   auto& init_state_cs = message.init.write();
   if (init_state_cs.fetch_ulong(1) == 1) {
     if (init_state_cs.fetch_long(1) == 0) {
@@ -362,8 +407,6 @@ td::Result<schema::Message> ParseQuery::parse_message(td::Ref<vm::Cell> msg_cell
     } else {
       msg.init_state = init_state_cs.fetch_ref();
     }
-    TRY_RESULT(init_state_boc, vm::std_boc_serialize(msg.init_state, vm::BagOfCells::Mode::WithCRC32C));
-    msg.init_state_boc = init_state_boc.as_slice().str();
   }
       
   auto tag = block::gen::CommonMsgInfo().get_tag(*message.info);
@@ -385,7 +428,6 @@ td::Result<schema::Message> ParseQuery::parse_message(td::Ref<vm::Cell> msg_cell
         msg.ihr_fee = td::RefInt256{true, 0};
         msg.extra_flags = block::tlb::t_VarUInteger_16.as_integer_skip(msg_info.extra_flags.write());
       } else {
-        // This global version stores extra_flags in the former ihr_fee slot.
         msg.ihr_fee = block::tlb::t_Grams.as_integer_skip(msg_info.extra_flags.write());
         msg.extra_flags = std::nullopt;
       }
@@ -394,6 +436,9 @@ td::Result<schema::Message> ParseQuery::parse_message(td::Ref<vm::Cell> msg_cell
       msg.bounce = msg_info.bounce;
       msg.bounced = msg_info.bounced;
       msg.ihr_disabled = msg_info.ihr_disabled;
+      // Only internal messages have two transaction sides. Cache their fields
+      // before materializing the row's BoCs or assigning its trace ID.
+      if (cache) cache->messages_.emplace(msg.hash, msg);
       return msg;
     }
     case block::gen::CommonMsgInfo::ext_in_msg_info: {
@@ -402,10 +447,17 @@ td::Result<schema::Message> ParseQuery::parse_message(td::Ref<vm::Cell> msg_cell
         return td::Status::Error("Failed to unpack CommonMsgInfo::ext_in_msg_info");
       }
       
-      // msg.source = null, because it is external
-      TRY_RESULT_ASSIGN(msg.destination, convert::to_raw_address(msg_info.dest))
+      // Check the encoding before consuming import_fee. Numeric zero alone
+      // does not imply the canonical four-bit Grams representation.
+      if (body_by_ref && msg.init_state.is_null() &&
+          msg_info.src->size() == 2 && msg_info.src->prefetch_ulong(2) == 0 &&
+          msg_info.import_fee->size() == 4 && msg_info.import_fee->prefetch_ulong(4) == 0) {
+        msg.hash_norm = msg.hash;
+      } else {
+        TRY_RESULT_ASSIGN(msg.hash_norm, normalized_ext_in_hash(msg_info.dest, msg.body));
+      }
+      TRY_RESULT_ASSIGN(msg.destination, convert::to_raw_address(msg_info.dest));
       msg.import_fee = block::tlb::t_Grams.as_integer_skip(msg_info.import_fee.write());
-      TRY_RESULT_ASSIGN(msg.hash_norm, ext_in_msg_get_normalized_hash(msg_cell));
       return msg;
     }
     case block::gen::CommonMsgInfo::ext_out_msg_info: {
@@ -715,7 +767,8 @@ td::Result<schema::TransactionDescr> ParseQuery::process_transaction_descr(vm::C
   }
 }
 
-td::Result<schema::Transaction> ParseQuery::parse_transaction(td::Ref<vm::Cell> tx_root, ton::WorkchainId workchain, int global_version) {
+td::Result<schema::Transaction> ParseQuery::parse_transaction(td::Ref<vm::Cell> tx_root, ton::WorkchainId workchain,
+                                                              int global_version, MessageCache* cache) {
   block::gen::Transaction::Record trans;
   if (!tlb::unpack_cell(tx_root, trans)) {
     return td::Status::Error("Failed to unpack Transaction");
@@ -737,13 +790,14 @@ td::Result<schema::Transaction> ParseQuery::parse_transaction(td::Ref<vm::Cell> 
   TRY_RESULT_ASSIGN(schema_tx.total_fees, parse_currency_collection(trans.total_fees));
 
   if (trans.r1.in_msg->prefetch_long(1)) {
-    TRY_RESULT_ASSIGN(schema_tx.in_msg, parse_message(trans.r1.in_msg->prefetch_ref(), global_version));
+    TRY_RESULT_ASSIGN(schema_tx.in_msg, parse_message(trans.r1.in_msg->prefetch_ref(), global_version, cache));
   }
 
   if (trans.outmsg_cnt != 0) {
     vm::Dictionary dict{trans.r1.out_msgs, 15};
+    schema_tx.out_msgs.reserve(trans.outmsg_cnt);
     for (int x = 0; x < trans.outmsg_cnt; x++) {
-      TRY_RESULT(out_msg, parse_message(dict.lookup_ref(td::BitArray<15>{x}), global_version));
+      TRY_RESULT(out_msg, parse_message(dict.lookup_ref(td::BitArray<15>{x}), global_version, cache));
       schema_tx.out_msgs.push_back(std::move(out_msg));
     }
   }
@@ -807,13 +861,12 @@ td::Result<std::vector<schema::Transaction>> ParseQuery::parse_transactions(cons
         if (tvalue.is_null()) {
           break;
         }
-        TRY_RESULT(schema_tx, parse_transaction(tvalue, blk_id.id.workchain, global_version));
+        TRY_RESULT(schema_tx, parse_transaction(std::move(tvalue), blk_id.id.workchain, global_version, &messages_));
         schema_tx.account = block::StdAddress(blk_id.id.workchain, cur_addr);
         schema_tx.mc_seqno = mc_seqno_;
 
-        res.push_back(schema_tx);
-        
         account_states[cur_addr] = {schema_tx.account_state_hash_after, schema_tx.lt, schema_tx.hash};
+        res.push_back(std::move(schema_tx));
       }
     }
   } catch (const vm::VmError& err) {

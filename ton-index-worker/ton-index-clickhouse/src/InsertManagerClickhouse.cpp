@@ -1434,7 +1434,7 @@ void InsertBatchClickhouse::insert_messages(clickhouse::Client &client) {
         td::Bits256 body_hash = msg.body->get_hash().bits();
         body_hash_col->Append(td::base64_encode(body_hash.as_slice()));
 
-        if (msg.init_state_boc) {
+        if (msg.init_state.not_null()) {
             td::Bits256 init_state_hash = msg.init_state->get_hash().bits();
             init_state_hash_col->Append(td::base64_encode(init_state_hash.as_slice()));
         } else {
