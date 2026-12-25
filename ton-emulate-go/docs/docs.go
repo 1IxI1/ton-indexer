@@ -39,6 +39,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
+                        "default": "latest",
                         "description": "Supported actions version",
                         "name": "X-Actions-Version",
                         "in": "header"
@@ -72,6 +73,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
+                        "default": "latest",
                         "description": "Supported actions version",
                         "name": "X-Actions-Version",
                         "in": "header"

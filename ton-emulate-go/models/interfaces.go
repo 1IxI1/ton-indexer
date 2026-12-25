@@ -163,15 +163,38 @@ func appendRawInterfacesDataToMetadata(addr indexModels.AccountAddress, interfac
 
 	for _, iface := range addrInterfaces.Interfaces {
 		switch val := iface.Value.(type) {
+		case *JettonWalletInterface:
+			// Match the wallet token_info returned by PostgreSQL, keeping the
+			// emulated address unindexed.
+			extra := map[string]any{
+				"owner":  indexModels.AccountAddress(val.Owner),
+				"jetton": indexModels.AccountAddress(val.Jetton),
+			}
+			if val.Balance != "" {
+				extra["balance"] = val.Balance
+			}
+			addressMetadata.TokenInfo = append(addressMetadata.TokenInfo, indexModels.TokenInfo{
+				Address: addr,
+				Type:    new("jetton_wallets"),
+				Valid:   new(true),
+				Extra:   extra,
+			})
 		case *JettonMasterInterface:
 			addressMetadata.TokenInfo = append(addressMetadata.TokenInfo, convertTokenDataToTokenInfo("jetton_masters", val.JettonContent))
 		case *NftItemInterface:
-			addressMetadata.TokenInfo = append(addressMetadata.TokenInfo, convertTokenDataToTokenInfo("nft_items", val.Content))
+			info := convertTokenDataToTokenInfo("nft_items", val.Content)
+			if val.Index != "" {
+				info.NftIndex = &val.Index
+			}
+			addressMetadata.TokenInfo = append(addressMetadata.TokenInfo, info)
 		case *NftCollectionInterface:
 			addressMetadata.TokenInfo = append(addressMetadata.TokenInfo, convertTokenDataToTokenInfo("nft_collections", val.CollectionContent))
 		}
 	}
 	if len(addressMetadata.TokenInfo) > 0 {
+		if *metadata == nil {
+			*metadata = make(indexModels.Metadata)
+		}
 		(*metadata)[addr] = addressMetadata
 	}
 

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"flag"
@@ -57,18 +56,6 @@ type TonConnectTraceTask struct {
 type TaskEnvelope struct {
 	Type string `msgpack:"type"` // "trace" | "tonconnect"
 	Task any    `msgpack:"task"` // TraceTask or TonConnectTraceTask
-}
-
-func encodeTraceTask(enc *msgpack.Encoder, t TraceTask) error {
-	enc.UseArrayEncodedStructs(false) // map-encoding
-	env := TaskEnvelope{Type: "trace", Task: t}
-	return enc.Encode(env)
-}
-
-func encodeTonconnectTask(enc *msgpack.Encoder, t TonConnectTraceTask) error {
-	enc.UseArrayEncodedStructs(false) // map-encoding
-	env := TaskEnvelope{Type: "tonconnect", Task: t}
-	return enc.Encode(env)
 }
 
 type TonConnectEmulateRequest struct {
@@ -165,7 +152,44 @@ var (
 )
 
 var enrichmentReader crud.EnrichmentReader
-var redisClient *redis.Client
+
+type resultSubscription interface {
+	Receive(context.Context) (any, error)
+	ReceiveMessage(context.Context) (*redis.Message, error)
+	Close() error
+}
+
+type emulatorStore interface {
+	subscribe(context.Context, string) resultSubscription
+	push(context.Context, []byte) error
+	get(context.Context, string) (string, error)
+	getAll(context.Context, string) (map[string]string, error)
+}
+
+type redisStore struct {
+	client *redis.Client
+	queue  string
+}
+
+func (s redisStore) subscribe(ctx context.Context, channel string) resultSubscription {
+	return s.client.Subscribe(ctx, channel)
+}
+
+func (s redisStore) push(ctx context.Context, data []byte) error {
+	return s.client.LPush(ctx, s.queue, data).Err()
+}
+
+func (s redisStore) get(ctx context.Context, key string) (string, error) {
+	return s.client.Get(ctx, key).Result()
+}
+
+func (s redisStore) getAll(ctx context.Context, key string) (map[string]string, error) {
+	return s.client.HGetAll(ctx, key).Result()
+}
+
+type emulatorAPI struct {
+	store emulatorStore
+}
 
 func generateTaskID() string {
 	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -189,9 +213,9 @@ func generateTaskID() string {
 // @Accept json
 // @Produce json
 // @Param   request     body    EmulateRequest     true        "External Message Request"
-// @Param	X-Actions-Version	header	string	false	"Supported actions version"
+// @Param	X-Actions-Version	header	string	false	"Supported actions version" default(latest)
 // @Router /v1/emulateTrace [post]
-func emulateTrace(c *fiber.Ctx) error {
+func (api emulatorAPI) emulateTrace(c *fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -203,17 +227,8 @@ func emulateTrace(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadRequest, "invalid request: "+err.Error())
 	}
 
-	var supportedActionTypes []string
-	if valueStr, ok := ExtractHeader(c, "X-Actions-Version"); ok {
-		supportedActionTypes = []string{valueStr}
-	} else {
-		supportedActionTypes = []string{"latest"}
-	}
-	supportedActionTypes = indexModels.ExpandActionTypeShortcuts(supportedActionTypes)
-
-	taskID := generateTaskID()
 	task := TraceTask{
-		ID:               taskID,
+		ID:               generateTaskID(),
 		BOC:              req.Boc,
 		IgnoreChksig:     req.IgnoreChksig,
 		DetectInterfaces: req.WithActions || req.IncludeMetadata,
@@ -222,65 +237,8 @@ func emulateTrace(c *fiber.Ctx) error {
 		McBlockSeqno:     req.McBlockSeqno,
 	}
 
-	// Serialize the task using msgpack
-	var buf bytes.Buffer
-	enc := msgpack.NewEncoder(&buf)
-	enc.UseArrayEncodedStructs(false)
-
-	if err := encodeTraceTask(enc, task); err != nil {
-		return fiber.NewError(fiber.StatusBadRequest, "failed to serialize task: "+err.Error())
-	}
-
-	rdb := redisClient
-
-	// Subscribe to the result channel
-	pubsub := rdb.Subscribe(ctx, "emulator_channel_"+taskID)
-	defer pubsub.Close()
-
-	// Push the packed task to the Redis queue
-	if err := rdb.LPush(ctx, *emulatorQueueName, buf.Bytes()).Err(); err != nil {
-		return fiber.NewError(fiber.StatusInternalServerError, "failed to push task to emulator queue: "+err.Error())
-	}
-
-	// Wait for the result
-	msg, err := pubsub.ReceiveMessage(ctx)
-	if err != nil {
-		return fiber.NewError(fiber.StatusInternalServerError, "failed to receive result from emulator channel: "+err.Error())
-	}
-
-	if msg.Payload == "error" {
-		error_msg, err := rdb.Get(ctx, "emulator_error_"+taskID).Result()
-		if err != nil {
-			return fiber.NewError(fiber.StatusInternalServerError, "failed to receive error from emulator error: "+err.Error())
-		}
-		return fiber.NewError(fiber.StatusInternalServerError, error_msg)
-	}
-	if msg.Payload != "success" {
-		return fiber.NewError(fiber.StatusInternalServerError, "unexpected message from emulator channel: "+msg.Payload)
-	}
-
-	hset, err := rdb.HGetAll(ctx, "result_"+taskID).Result()
-	if err != nil {
-		return fiber.NewError(fiber.StatusInternalServerError, "failed to get result from Redis: "+err.Error())
-	}
-	if _, ok := hset["actions"]; req.WithActions && !ok {
-		errorMsg, err := rdb.Get(ctx, "classifier_error_"+taskID).Result()
-		if err != nil {
-			errorMsg = "classification produced no result"
-		}
-		return fiber.NewError(fiber.StatusInternalServerError, errorMsg)
-	}
-
-	result, err := models.TransformToAPIResponse(hset, enrichmentReader, *testnet, *dnsSelfAssignedOnly, req.IncludeAddressBook, req.IncludeMetadata,
-		supportedActionTypes)
-	if err != nil {
-		return fiber.NewError(fiber.StatusInternalServerError, "failed to transform result: "+err.Error())
-	}
-	if *imgProxyBaseUrl != "" && result.Metadata != nil {
-		crud.SubstituteImgproxyBaseUrl(result.Metadata, *imgProxyBaseUrl)
-	}
-
-	return c.Status(200).JSON(result)
+	return api.emulate(ctx, c, task.ID, TaskEnvelope{Type: "trace", Task: task},
+		req.WithActions, req.IncludeAddressBook, req.IncludeMetadata)
 }
 
 // EmulateTonConnect godoc
@@ -291,9 +249,9 @@ func emulateTrace(c *fiber.Ctx) error {
 // @Accept json
 // @Produce json
 // @Param   request     body    TonConnectEmulateRequest     true        "TON Connect Emulate Request"
-// @Param	X-Actions-Version	header	string	false	"Supported actions version"
+// @Param	X-Actions-Version	header	string	false	"Supported actions version" default(latest)
 // @Router /v1/emulateTonConnect [post]
-func emulateTonConnect(c *fiber.Ctx) error {
+func (api emulatorAPI) emulateTonConnect(c *fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -305,15 +263,8 @@ func emulateTonConnect(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadRequest, "invalid request: "+err.Error())
 	}
 
-	var supportedActionTypes []string
-	if valueStr, ok := ExtractHeader(c, "X-Actions-Version"); ok {
-		supportedActionTypes = []string{valueStr}
-	}
-	supportedActionTypes = indexModels.ExpandActionTypeShortcuts(supportedActionTypes)
-
-	taskID := generateTaskID()
 	task := TonConnectTraceTask{
-		ID:               taskID,
+		ID:               generateTaskID(),
 		From:             req.From,
 		ValidUntil:       req.ValidUntil,
 		Messages:         req.Messages,
@@ -323,57 +274,71 @@ func emulateTonConnect(c *fiber.Ctx) error {
 		McBlockSeqno:     req.McBlockSeqno,
 	}
 
-	// Serialize the task using msgpack
-	var buf bytes.Buffer
-	enc := msgpack.NewEncoder(&buf)
-	enc.UseArrayEncodedStructs(false)
+	return api.emulate(ctx, c, task.ID, TaskEnvelope{Type: "tonconnect", Task: task},
+		req.WithActions, req.IncludeAddressBook, req.IncludeMetadata)
+}
 
-	if err := encodeTonconnectTask(enc, task); err != nil {
-		return fiber.NewError(fiber.StatusBadRequest, "failed to serialize task: "+err.Error())
-	}
-
-	rdb := redisClient
-
-	// Subscribe to the result channel
-	pubsub := rdb.Subscribe(ctx, "emulator_channel_"+taskID)
+func (api emulatorAPI) pushAndWait(ctx context.Context, taskID string, data []byte) (string, error) {
+	pubsub := api.store.subscribe(ctx, "emulator_channel_"+taskID)
 	defer pubsub.Close()
 
-	// Push the packed task to the Redis queue
-	if err := rdb.LPush(ctx, *emulatorQueueName, buf.Bytes()).Err(); err != nil {
-		return fiber.NewError(fiber.StatusInternalServerError, "failed to push task to emulator queue: "+err.Error())
+	// Wait for the SUBSCRIBE acknowledgement before a fast worker can publish.
+	if _, err := pubsub.Receive(ctx); err != nil {
+		return "", fiber.NewError(fiber.StatusInternalServerError, "failed to subscribe to emulator channel: "+err.Error())
+	}
+	if err := api.store.push(ctx, data); err != nil {
+		return "", fiber.NewError(fiber.StatusInternalServerError, "failed to push task to emulator queue: "+err.Error())
 	}
 
-	// Wait for the result
 	msg, err := pubsub.ReceiveMessage(ctx)
 	if err != nil {
-		return fiber.NewError(fiber.StatusInternalServerError, "failed to receive result from emulator channel: "+err.Error())
+		return "", fiber.NewError(fiber.StatusInternalServerError, "failed to receive result from emulator channel: "+err.Error())
 	}
+	return msg.Payload, nil
+}
 
-	if msg.Payload == "error" {
-		error_msg, err := rdb.Get(ctx, "emulator_error_"+taskID).Result()
+func (api emulatorAPI) emulate(ctx context.Context, c *fiber.Ctx, taskID string, task TaskEnvelope,
+	withActions, includeAddressBook, includeMetadata bool) error {
+	data, err := msgpack.Marshal(task)
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "failed to serialize task: "+err.Error())
+	}
+	status, err := api.pushAndWait(ctx, taskID, data)
+	if err != nil {
+		return err
+	}
+	if status == "error" {
+		errorMsg, err := api.store.get(ctx, "emulator_error_"+taskID)
 		if err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, "failed to receive error from emulator error: "+err.Error())
 		}
-		return fiber.NewError(fiber.StatusInternalServerError, error_msg)
+		return fiber.NewError(fiber.StatusInternalServerError, errorMsg)
 	}
-	if msg.Payload != "success" {
-		return fiber.NewError(fiber.StatusInternalServerError, "unexpected message from emulator channel: "+msg.Payload)
+	if status != "success" {
+		return fiber.NewError(fiber.StatusInternalServerError, "unexpected message from emulator channel: "+status)
 	}
 
-	hset, err := rdb.HGetAll(ctx, "result_"+taskID).Result()
+	hset, err := api.store.getAll(ctx, "result_"+taskID)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "failed to get result from Redis: "+err.Error())
 	}
-	if _, ok := hset["actions"]; req.WithActions && !ok {
-		errorMsg, err := rdb.Get(ctx, "classifier_error_"+taskID).Result()
+	var supportedActionTypes []string
+	if _, ok := hset["actions"]; ok {
+		version, present := ExtractHeader(c, "X-Actions-Version")
+		if !present {
+			version = "latest"
+		}
+		supportedActionTypes = indexModels.ExpandActionTypeShortcuts([]string{version})
+	} else if withActions {
+		errorMsg, err := api.store.get(ctx, "classifier_error_"+taskID)
 		if err != nil {
 			errorMsg = "classification produced no result"
 		}
 		return fiber.NewError(fiber.StatusInternalServerError, errorMsg)
 	}
 
-	result, err := models.TransformToAPIResponse(hset, enrichmentReader, *testnet, *dnsSelfAssignedOnly, req.IncludeAddressBook, req.IncludeMetadata,
-		supportedActionTypes)
+	result, err := models.TransformToAPIResponse(hset, enrichmentReader, *testnet, *dnsSelfAssignedOnly,
+		includeAddressBook, includeMetadata, supportedActionTypes)
 	if err != nil {
 		return fiber.NewError(fiber.StatusInternalServerError, "failed to transform result: "+err.Error())
 	}
@@ -405,8 +370,9 @@ func main() {
 			log.Fatal("Invalid Redis URL")
 		}
 	}
-	redisClient = redis.NewClient(options)
+	redisClient := redis.NewClient(options)
 	defer redisClient.Close()
+	api := emulatorAPI{store: redisStore{client: redisClient, queue: *emulatorQueueName}}
 
 	enrichmentReader, err = crud.NewEnrichmentReader(crud.DatabaseConfig{
 		PG: *pg, StateReplica: *pgStateReplica, MaxConns: 100,
@@ -455,8 +421,8 @@ func main() {
 		return err
 	})
 
-	app.Post("/api/emulate/v1/emulateTrace", emulateTrace)
-	app.Post("/api/emulate/v1/emulateTonConnect", emulateTonConnect)
+	app.Post("/api/emulate/v1/emulateTrace", api.emulateTrace)
+	app.Post("/api/emulate/v1/emulateTonConnect", api.emulateTonConnect)
 
 	var swagger_config = swagger.Config{
 		Title:           "TON Emulate API - Swagger UI",
