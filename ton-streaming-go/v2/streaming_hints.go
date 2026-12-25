@@ -18,9 +18,11 @@ type transactionHint struct {
 }
 
 type accountStateHint struct {
-	Account  indexModels.AccountAddress `msgpack:"account"`
-	Lt       uint64                     `msgpack:"lt"`
-	Finality indexModels.FinalityState  `msgpack:"finality"`
+	Account        indexModels.AccountAddress `msgpack:"account"`
+	Lt             uint64                     `msgpack:"lt"`
+	Finality       indexModels.FinalityState  `msgpack:"finality"`
+	IsJettonWallet *bool                      `msgpack:"is_jetton_wallet,omitempty"`
+	JettonOwner    indexModels.AccountAddress `msgpack:"jetton_owner,omitempty"`
 }
 
 type actionRoute struct {

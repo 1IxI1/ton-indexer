@@ -49,8 +49,21 @@ func SubscribeToAccountStateHints(ctx context.Context, rdb *redis.Client, manage
 
 func hasAccountStateSubscribers(manager *ClientManager, hint accountStateHint) bool {
 	stateTargets := manager.subscribersForAddresses(EventAccountStateChange, []indexModels.AccountAddress{hint.Account}, hint.Finality)
-	jettonTargets := manager.subscribersForEvent(EventJettonsChange, hint.Finality)
-	return len(stateTargets) > 0 || len(jettonTargets) > 0
+	return len(stateTargets) > 0 || hasJettonHintSubscribers(manager, hint)
+}
+
+func hasJettonHintSubscribers(manager *ClientManager, hint accountStateHint) bool {
+	if hint.IsJettonWallet != nil {
+		if !*hint.IsJettonWallet {
+			return false
+		}
+		if hint.JettonOwner != "" {
+			addresses := []indexModels.AccountAddress{hint.Account, hint.JettonOwner}
+			return len(manager.subscribersForAddresses(EventJettonsChange, addresses, hint.Finality)) > 0
+		}
+	}
+	// Older producers do not include routing information. The snapshot is authoritative.
+	return len(manager.subscribersForEvent(EventJettonsChange, hint.Finality)) > 0
 }
 
 func ProcessAccountStateHint(ctx context.Context, rdb *redis.Client, hint accountStateHint, manager *ClientManager) {
@@ -71,7 +84,7 @@ func ProcessAccountStateHint(ctx context.Context, rdb *redis.Client, hint accoun
 		return
 	}
 
-	withJettons := len(manager.subscribersForEvent(EventJettonsChange, hint.Finality)) > 0
+	withJettons := hasJettonHintSubscribers(manager, hint)
 	state, jetton, err := buildAccountNotifications(rawState, hint, withJettons)
 	if err != nil {
 		log.Printf("[v2] Error unmarshalling account state for %s: %v", hint.Account, err)
