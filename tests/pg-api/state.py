@@ -174,6 +174,41 @@ def check_state(get):
     assert get("staking/nominatorPools/nominator", nominator=ACCOUNT)["nominator_pools"][0]["balance"] == "7"
 
 
+def check_dns_records(db, get):
+    item, owner, wallet, resolver = addr(40), addr(41), addr(42), addr(31)
+    db.execute("""INSERT INTO dns_entries(source_mc_seqno,nft_item_address,nft_item_owner,domain,
+        dns_wallet,dns_next_resolver) VALUES (104,%s,%s,'delegated.ton',%s,%s)""", (item, owner, wallet, resolver))
+    result = get("dns/records", domain="delegated.ton")
+    record, = result["records"]
+    assert record["nft_item_address"] == item and record["dns_next_resolver"] == resolver
+    assert set(result["address_book"]) == {item, owner, wallet, resolver}
+    assert result["address_book"][resolver]["domain"] == "other.ton"
+    short = get("dns/records", domain="delegated.ton", x_no_address_book=True)
+    assert short["records"] == [record] and short["address_book"] == {}
+    assert get("dns/records", domain="missing.ton")["records"] == []
+
+    # The NFT address is unique; the name need not be.
+    db.execute("""INSERT INTO dns_entries(source_mc_seqno,nft_item_address,domain)
+        VALUES (104,%s,'delegated.ton')""", (addr(39),))
+    records = get("dns/records", domain="delegated.ton")["records"]
+    assert [r["nft_item_address"] for r in records] == [addr(39), item]
+
+    # Exercise both access paths even on this small fixture.
+    lookup = "SELECT nft_item_address::text FROM dns_entries WHERE domain=%s"
+    explain = "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) " + lookup
+    for scan in ("Seq Scan", "dns_entries_index_5"):
+        with db.transaction():
+            if scan == "Seq Scan":
+                db.execute("SET LOCAL enable_indexscan=off")
+                db.execute("SET LOCAL enable_bitmapscan=off")
+            else:
+                db.execute("SET LOCAL enable_seqscan=off")
+            for name, expected in (("delegated.ton", [(addr(39),), (item,)]), ("missing.ton", [])):
+                plan = "\n".join(row[0] for row in db.execute(explain, (name,)))
+                assert scan in plan, (name, plan)
+                assert sorted(db.execute(lookup, (name,))) == expected
+
+
 def check_dns_cursors(get):
     def cursor(member):
         return urlsafe_b64encode(member.encode()).decode().rstrip("=")
@@ -364,6 +399,7 @@ def run(role, archive=False):
             history.execute("ALTER TABLE _ton_hot_cold_split RENAME TO unpublished")
         with api(pg, state_pg, hot_pg, extra_args=["-dns-self-assigned-only"]) as get:
             check_state(get)
+            check_dns_records(state, get)
             check_wallet(get)
             check_history(get, 100)
             if role == "hot":

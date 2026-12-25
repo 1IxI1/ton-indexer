@@ -101,7 +101,7 @@ func dnsRecordAddressList(records []models.DNSRecord) []models.AccountAddress {
 			addr_list = append(addr_list, *r.Auction.MaxBidAddress)
 		}
 	}
-	return addr_list
+	return uniqueAccountAddresses(addr_list)
 }
 
 const dnsWriterIsOwner = `EXISTS (SELECT 1 FROM dns_wallet_writers w

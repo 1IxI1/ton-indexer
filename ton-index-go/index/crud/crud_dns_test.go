@@ -3,6 +3,7 @@ package crud
 import (
 	"encoding/base64"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
@@ -13,10 +14,27 @@ func i64Ptr(v int64) *int64   { return &v }
 
 const (
 	testItemA = "0:000000000000000000000000000000000000000000000000000000000000000A"
+	testItemB = "0:000000000000000000000000000000000000000000000000000000000000000B"
 	testAlice = "0:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 	testBob   = "0:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 	testCarol = "0:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
 )
+
+func TestDNSRecordAddressList(t *testing.T) {
+	owner := models.AccountAddress(testAlice)
+	wallet := models.AccountAddress(testBob)
+	resolver := models.AccountAddress(testCarol)
+	none := models.AccountAddress("addr_none")
+	records := []models.DNSRecord{
+		{NftItemAddress: testItemA, NftItemOwner: &owner, Wallet: &wallet, NextResolver: &resolver},
+		{NftItemAddress: testItemB, Wallet: &wallet, NextResolver: &none,
+			Auction: &models.DNSRecordAuction{MaxBidAddress: &owner}},
+	}
+	want := []models.AccountAddress{testItemA, testAlice, testBob, testCarol, testItemB}
+	if got := dnsRecordAddressList(records); !slices.Equal(got, want) {
+		t.Fatalf("record addresses = %v, want %v", got, want)
+	}
+}
 
 func TestGroupAndParticipateDNSAuctions(t *testing.T) {
 	// Multi-auction item history:
