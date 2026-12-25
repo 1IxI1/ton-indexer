@@ -157,6 +157,21 @@ void test_fixed_envelope() {
             internal_row->via.map.size == 11);
 }
 
+void test_extra_currency_envelope() {
+  auto transfer = base_action();
+  transfer.value_extra_currencies = {{0, "7"}, {0xffffffffU, "18446744073709551616"}};
+  Decoded decoded(serialize_redis_actions({transfer, base_action()}, make_view({EmuFinality::confirmed})));
+  const auto *row = first_row(decoded);
+  const auto *plain = elem(&decoded.root(), 1);
+  const auto *map = row ? at(*row, "value_extra_currencies") : nullptr;
+  check("currencies/ordinary_transfer_unchanged", plain && absent(*plain, "value_extra_currencies"));
+  const bool two = map && map->type == msgpack::type::MAP && map->via.map.size == 2;
+  check("currencies/ordered_numeric_ids", two && is_uint(&map->via.map.ptr[0].key, 0) &&
+                                              is_uint(&map->via.map.ptr[1].key, 0xffffffffU));
+  check("currencies/decimal_amounts", two && is_str(&map->via.map.ptr[0].val, "7") &&
+                                           is_str(&map->via.map.ptr[1].val, "18446744073709551616"));
+}
+
 void test_columns_and_payload() {
   Action action = base_action();
   action.type = "jetton_transfer";
@@ -429,6 +444,7 @@ int run_action_msgpack_test() {
   g_fail = 0;
   test_empty_actions();
   test_fixed_envelope();
+  test_extra_currency_envelope();
   test_columns_and_payload();
   test_finality_and_child_fields();
   test_positional_legs();

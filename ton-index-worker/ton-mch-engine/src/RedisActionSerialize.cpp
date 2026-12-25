@@ -64,15 +64,14 @@ const std::vector<ActionField> &optional_fields() {
   return fields;
 }
 
-// Number of unconditional keys below. trace_external_hash_norm, ancestor_type,
-// and optional fields are counted separately; fields unused by Go are omitted.
+// Number of unconditional keys below. Optional fields are counted separately.
 constexpr std::uint32_t kFixedKeys = 11;
 
 void pack_action(Packer &pk, const Action &a, const std::string &trace_key,
                  bool include_external_hash_norm, std::int64_t finality) {
   const std::vector<ActionField> &opt = optional_fields();
   std::uint32_t n = kFixedKeys + (include_external_hash_norm ? 1 : 0) +
-                    (a.ancestor_type.empty() ? 0 : 1);
+                    (a.ancestor_type.empty() ? 0 : 1) + (a.value_extra_currencies.empty() ? 0 : 1);
   for (const ActionField &f : opt) {
     if (!omitted(a.*f.member)) {
       n++;
@@ -124,6 +123,16 @@ void pack_action(Packer &pk, const Action &a, const std::string &trace_key,
   }
   pack_key(pk, "payload");
   pack_binary(pk, action_payload_bytes(a));
+
+  // Keep the old wire shape for ordinary transfers. Amounts may exceed uint64.
+  if (!a.value_extra_currencies.empty()) {
+    pack_key(pk, "value_extra_currencies");
+    pk.pack_map(static_cast<std::uint32_t>(a.value_extra_currencies.size()));
+    for (const auto &[id, amount] : a.value_extra_currencies) {
+      pk.pack(id);
+      pack_text(pk, amount);
+    }
+  }
 
   for (const ActionField &f : opt) {
     const Value &v = a.*f.member;
