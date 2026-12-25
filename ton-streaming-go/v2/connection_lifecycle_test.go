@@ -2,20 +2,25 @@ package v2
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	wsclient "github.com/fasthttp/websocket"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/websocket/v2"
+	indexModels "github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
@@ -77,6 +82,68 @@ func TestDisconnectReleasesQuotaBeforeCleanupAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestSSEWaitsForRegistrationAndKeepsAlive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager := NewClientManager()
+		client := &Client{
+			ID: "sse", Connected: true, done: make(chan struct{}), sendChan: make(chan clientMessage, 1),
+			TracesForPotentialInvalidation: make(map[indexModels.HashType]bool),
+		}
+		defer close(client.done)
+		accounts := []indexModels.AccountAddress{replayAddress(1)}
+		client.Subscription.Replace(accounts, []EventType{EventTransactions})
+		registered := make(chan struct{})
+		var output bytes.Buffer
+		go writeSSEStream(bufio.NewWriter(&output), client, nil, registered)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if output.Len() != 0 {
+			t.Fatalf("wrote before registration: %q", output.String())
+		}
+
+		addTestClient(manager, client)
+		close(registered)
+		synctest.Wait()
+		if output.String() != "event: connected\ndata: {\"status\":\"subscribed\"}\n\n" {
+			t.Fatalf("unexpected first frame: %q", output.String())
+		}
+		if !hasTransactionSubscribers(manager, transactionHint{Accounts: accounts, TraceFinality: indexModels.FinalityStatePending}) {
+			t.Fatal("subscription missing immediately after connected")
+		}
+		client.mu.Lock()
+		err := client.acceptNotificationLocked(replayTransaction(1))
+		client.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if !strings.Contains(output.String(), "event: event\ndata: ") {
+			t.Fatalf("first event missing: %q", output.String())
+		}
+		for i := 1; i <= 4; i++ {
+			time.Sleep(15*time.Second + time.Nanosecond)
+			synctest.Wait()
+			if got := strings.Count(output.String(), ": keepalive\n\n"); got != i {
+				t.Fatalf("got %d keepalives after %ds, want %d", got, i*15, i)
+			}
+		}
+	})
+}
+
+func TestSSECloseBeforeRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &Client{done: make(chan struct{})}
+		var output bytes.Buffer
+		go writeSSEStream(bufio.NewWriter(&output), client, nil, make(chan struct{}))
+		synctest.Wait()
+		close(client.done)
+		synctest.Wait()
+		if output.Len() != 0 {
+			t.Fatalf("acknowledged a closed stream: %q", output.String())
+		}
+	})
+}
+
 func TestSSEBodyCloseReleasesQuotaAfterRequestReuse(t *testing.T) {
 	manager := NewClientManager()
 	limits := RateLimitConfig{MaxParallelConnections: 2}
@@ -102,6 +169,9 @@ func TestSSEBodyCloseReleasesQuotaAfterRequestReuse(t *testing.T) {
 	}
 	defer request.Response.CloseBodyStream()
 	stream := request.Response.BodyStream().(io.ReadCloser)
+	registration := <-manager.register
+	addTestClient(manager, registration.client)
+	close(registration.ready)
 	reader := bufio.NewReader(stream)
 	for _, want := range []string{"event: connected\n", "data: {\"status\":\"subscribed\"}\n", "\n"} {
 		line, err := reader.ReadString('\n')
@@ -158,6 +228,92 @@ func TestSSEBodyCloseStopsWriter(t *testing.T) {
 			case <-stopped:
 			case <-time.After(time.Second):
 				t.Fatal("SSE writer did not stop after closing its response body")
+			}
+		})
+	}
+}
+
+func TestWSResubscribeRestoresConnectionDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name, version, filters string
+	}{
+		{"omitted", "", ""},
+		{"empty lists with header", "v1", `,"action_types":[],"supported_action_types":[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewClientManager()
+			app := fiber.New(fiber.Config{DisableStartupMessage: true})
+			app.Get("/ws", websocket.New(WebSocketHandler(manager)))
+			listener := fasthttputil.NewInmemoryListener()
+			serverDone := make(chan error, 1)
+			go func() { serverDone <- app.Listener(listener) }()
+			defer func() { _ = listener.Close(); _ = app.ShutdownWithTimeout(time.Second); <-serverDone }()
+
+			base := `{"operation":"subscribe","addresses":["` + string(replayAddress(1)) + `"],"types":["actions","transactions"]` + tc.filters + `}`
+			headers := make(map[string][]string)
+			request := &fasthttp.RequestCtx{}
+			request.Request.Header.SetMethod("POST")
+			request.Request.Header.SetContentType("application/json")
+			if tc.version != "" {
+				headers["X-Actions-Version"] = []string{tc.version}
+				request.Request.Header.Set("X-Actions-Version", tc.version)
+			}
+			request.Request.SetBodyString(base)
+			sse := NewClientManager()
+			ctx := app.AcquireCtx(request)
+			err := SSEHandler(sse)(ctx)
+			app.ReleaseCtx(ctx)
+			if err != nil || request.Response.StatusCode() != 200 {
+				t.Fatalf("SSE subscribe failed: status=%d err=%v", request.Response.StatusCode(), err)
+			}
+			defer request.Response.CloseBodyStream()
+			snapshot := func(c *Client) Subscription {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				s := c.Subscription
+				// Shortcut expansion returns a set in arbitrary order.
+				s.SupportedActionTypes = slices.Sorted(slices.Values(s.SupportedActionTypes))
+				return s
+			}
+			want := snapshot((<-sse.register).client)
+			dialer := wsclient.Dialer{NetDial: func(_, _ string) (net.Conn, error) { return listener.Dial() }, HandshakeTimeout: time.Second}
+			conn, _, err := dialer.Dial("ws://localhost/ws", headers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			var registration clientRegistration
+			select {
+			case registration = <-manager.register:
+			case <-time.After(time.Second):
+				t.Fatal("WS registration stalled")
+			}
+			addTestClient(manager, registration.client)
+			close(registration.ready)
+			subscribe := func(payload string) Subscription {
+				t.Helper()
+				if err := conn.WriteMessage(wsclient.TextMessage, []byte(payload)); err != nil {
+					t.Fatal(err)
+				}
+				var ack StatusResponse
+				if err := conn.ReadJSON(&ack); err != nil || ack.Status != "subscribed" {
+					t.Fatalf("WS subscribe failed: ack=%v err=%v", ack, err)
+				}
+				return snapshot(registration.client)
+			}
+			if got := subscribe(base); !reflect.DeepEqual(got, want) {
+				t.Fatalf("new WS subscription differs from SSE: got %+v, want %+v", got, want)
+			}
+			custom := subscribe(`{"operation":"subscribe","addresses":["` + string(replayAddress(2)) + `"],
+				"types":["transactions","actions"],"min_finality":"pending","msg_body_hash":"` + string(replayHash(3)) + `",
+				"include_address_book":true,"include_metadata":true,"action_types":["ton_transfer"],"supported_action_types":["custom"]}`)
+			if custom.MinFinality != indexModels.FinalityStatePending || !custom.IncludeMetadata || !custom.IncludeAddressBook ||
+				custom.MsgBodyHash == nil || len(custom.ActionTypes) != 1 || !slices.Contains(custom.SupportedActionTypes, "custom") {
+				t.Fatalf("custom subscription was not applied: %+v", custom)
+			}
+			if got := subscribe(base); !reflect.DeepEqual(got, want) {
+				t.Fatalf("replacement differs from fresh subscription: got %+v, want %+v", got, want)
 			}
 		})
 	}

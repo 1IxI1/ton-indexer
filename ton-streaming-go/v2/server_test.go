@@ -1,10 +1,64 @@
 package v2
 
 import (
+	"strconv"
 	"testing"
 
 	indexModels "github.com/toncenter/ton-indexer/ton-index-go/index/models"
 )
+
+func TestDeliveryClients(t *testing.T) {
+	manager := NewClientManager()
+	for _, id := range []string{"a", "b", "c"} {
+		manager.clients[id] = &Client{ID: id}
+	}
+	for _, tc := range []struct {
+		targets  clientSet
+		want     clientSet
+		capacity int
+	}{
+		{nil, clientSet{"a": {}, "b": {}, "c": {}}, 3},
+		{clientSet{}, clientSet{}, 0},
+		{clientSet{"b": {}}, clientSet{"b": {}}, 1},
+		{clientSet{"a": {}, "b": {}, "gone": {}, "missing": {}}, clientSet{"a": {}, "b": {}}, 3},
+	} {
+		got := manager.deliveryClients(tc.targets)
+		if len(got) != len(tc.want) || cap(got) != tc.capacity {
+			t.Fatalf("targets %v: got len/cap %d/%d, want %d/%d", tc.targets, len(got), cap(got), len(tc.want), tc.capacity)
+		}
+		for _, client := range got {
+			if _, ok := tc.want[client.ID]; !ok || client != manager.clients[client.ID] {
+				t.Fatalf("targets %v: unexpected client %q", tc.targets, client.ID)
+			}
+			delete(tc.want, client.ID)
+		}
+	}
+}
+
+func BenchmarkDeliveryClients(b *testing.B) {
+	manager := NewClientManager()
+	for i := range 10_000 {
+		id := strconv.Itoa(i)
+		manager.clients[id] = &Client{ID: id}
+	}
+	for _, tc := range []struct {
+		name    string
+		targets clientSet
+		want    int
+	}{
+		{"one", clientSet{"1": {}}, 1},
+		{"all", nil, len(manager.clients)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := len(manager.deliveryClients(tc.targets)); got != tc.want {
+					b.Fatalf("got %d recipients, want %d", got, tc.want)
+				}
+			}
+		})
+	}
+}
 
 func TestHasActionHintSubscribers(t *testing.T) {
 	const (

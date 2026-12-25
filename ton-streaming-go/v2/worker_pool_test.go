@@ -2,9 +2,75 @@ package v2
 
 import (
 	"context"
+	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	indexModels "github.com/toncenter/ton-indexer/ton-index-go/index/models"
 )
+
+// Hold the only worker until all hints have reached its queue.
+func drainQueuedHints[T interface {
+	jobKey() string
+	priority() jobPriority
+}](t *testing.T, hints []T, collect func(T, []string, map[string]T) (T, []string)) []T {
+	t.Helper()
+	var got []T
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		release := make(chan struct{})
+		first := true
+		pool := newBatchingKeyedWorkerPool(ctx, "test", 1, len(hints), collect, func(_ context.Context, job T) {
+			if first {
+				first = false
+				<-release
+				return
+			}
+			got = append(got, job)
+		})
+		var empty T
+		pool.Enqueue(ctx, "worker", "running", normalPriority, empty)
+		synctest.Wait()
+		for _, hint := range hints {
+			pool.Enqueue(ctx, "worker", hint.jobKey(), hint.priority(), hint)
+		}
+		close(release)
+		synctest.Wait()
+	})
+	return got
+}
+
+func TestTraceQueueKeepsNewestPayloadAtFinalizedPriority(t *testing.T) {
+	root := transactionHint{TraceKey: "trace", UpdateSeq: 7, UpdateFinality: indexModels.FinalityStateFinalized}
+	child := transactionHint{TraceKey: "trace", UpdateSeq: 8, UpdateFinality: indexModels.FinalityStateConfirmed,
+		TraceFinality: indexModels.FinalityStateConfirmed, Accounts: []indexModels.AccountAddress{replayAddress(2)}}
+	pending := transactionHint{TraceKey: "trace", UpdateSeq: 8, UpdateFinality: indexModels.FinalityStatePending}
+	other := transactionHint{TraceKey: "other", UpdateSeq: 1, UpdateFinality: indexModels.FinalityStateConfirmed}
+	late := child
+	late.UpdateSeq = 6
+	for _, updates := range [][]transactionHint{{root, child}, {child, late, root}} {
+		// The other confirmed job queued first. The trace must retain its
+		// finalized slot even though its latest update is confirmed.
+		got := drainQueuedHints(t, append([]transactionHint{other, pending}, updates...), nil)
+		if !reflect.DeepEqual(got, []transactionHint{child, other, pending}) {
+			t.Fatalf("unexpected transaction queue: %+v", got)
+		}
+		if err := validateTraceHintVersion(map[string]string{"update_seq": "8"}, got[0].UpdateSeq); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	old := actionsHint{TraceKey: "trace", UpdateSeq: 7, UpdateFinality: indexModels.FinalityStateFinalized}
+	current := actionsHint{TraceKey: "trace", UpdateSeq: 8, UpdateFinality: indexModels.FinalityStateConfirmed,
+		ActionsUpdated: true, ActionTypesAndAccounts: []actionRoute{{Type: "ton_transfer"}}}
+	for _, updates := range [][]actionsHint{{old, current}, {current, old}} {
+		if got := drainQueuedHints(t, updates, nil); !reflect.DeepEqual(got, []actionsHint{current}) {
+			t.Fatalf("unexpected action queue: %+v", got)
+		}
+	}
+}
 
 func TestKeyedWorkerPoolPrioritizesCommittedWork(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

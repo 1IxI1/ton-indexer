@@ -21,6 +21,7 @@ type keyedWorker[T any] struct {
 	capacity int
 	order    [priorityCount][]string
 	jobs     [priorityCount]map[string]T
+	collect  func(T, []string, map[string]T) (T, []string)
 	wake     chan struct{}
 	space    chan struct{}
 }
@@ -37,6 +38,13 @@ type keyedWorkerPool[T any] struct {
 
 func newKeyedWorkerPool[T any](ctx context.Context, name string, workerCount int, queueSizePerPriority int,
 	process func(context.Context, T)) *keyedWorkerPool[T] {
+	return newBatchingKeyedWorkerPool(ctx, name, workerCount, queueSizePerPriority, nil, process)
+}
+
+// collect runs under the worker lock at dequeue, before any I/O. It can remove
+// other waiting jobs at the same priority to process with the first one.
+func newBatchingKeyedWorkerPool[T any](ctx context.Context, name string, workerCount int, queueSizePerPriority int,
+	collect func(T, []string, map[string]T) (T, []string), process func(context.Context, T)) *keyedWorkerPool[T] {
 	if workerCount <= 0 {
 		panic("worker count must be positive")
 	}
@@ -51,6 +59,7 @@ func newKeyedWorkerPool[T any](ctx context.Context, name string, workerCount int
 	for i := range pool.workers {
 		worker := &pool.workers[i]
 		worker.capacity = queueSizePerPriority
+		worker.collect = collect
 		worker.wake = make(chan struct{}, 1)
 		worker.space = make(chan struct{}, 1)
 		for priority := jobPriority(0); priority < priorityCount; priority++ {
@@ -98,17 +107,27 @@ func (pool *keyedWorkerPool[T]) Enqueue(ctx context.Context, workerKey string, j
 	}
 }
 
+func jobVersion(job any) uint64 {
+	if versioned, ok := job.(interface{ queueVersion() uint64 }); ok {
+		return versioned.queueVersion()
+	}
+	return 0
+}
+
 func (pool *keyedWorkerPool[T]) replaceQueuedJob(worker *keyedWorker[T], jobKey string, priority jobPriority, job T) bool {
 	for queuedPriority := jobPriority(0); queuedPriority < priorityCount; queuedPriority++ {
-		if _, exists := worker.jobs[queuedPriority][jobKey]; !exists {
+		queued, exists := worker.jobs[queuedPriority][jobKey]
+		if !exists {
 			continue
 		}
 
-		if priority < queuedPriority {
-			// A late lower-finality notification cannot replace a more useful one.
-			return true
+		// A confirmed child may extend a trace whose root was already finalized.
+		// Keep the newest payload at the highest scheduling priority seen.
+		incoming, current := jobVersion(job), jobVersion(queued)
+		if incoming < current || (incoming == current && priority < queuedPriority) {
+			job = queued
 		}
-		if priority == queuedPriority {
+		if priority <= queuedPriority {
 			worker.jobs[queuedPriority][jobKey] = job
 			return true
 		}
@@ -160,6 +179,9 @@ func takeNextJob[T any](worker *keyedWorker[T]) (T, bool) {
 			worker.order[priority] = worker.order[priority][1:]
 			job := worker.jobs[priority][key]
 			delete(worker.jobs[priority], key)
+			if worker.collect != nil && len(worker.order[priority]) != 0 {
+				job, worker.order[priority] = worker.collect(job, worker.order[priority], worker.jobs[priority])
+			}
 			signal(worker.space)
 			return job, true
 		}

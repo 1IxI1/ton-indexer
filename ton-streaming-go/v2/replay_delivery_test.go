@@ -148,10 +148,13 @@ func TestReplaySSEWaitsForHTTPWriter(t *testing.T) {
 	}
 	stream := request.Response.BodyStream().(io.ReadCloser)
 	defer stream.Close()
-	client := (<-manager.register).client
+	registration := <-manager.register
+	client := registration.client
 	client.mu.Lock()
 	s := manager.requestReplayLocked(client)
 	client.mu.Unlock()
+	addTestClient(manager, client)
+	close(registration.ready)
 	defer s.cancel()
 	// Load synchronously before starting the replay delivery barrier.
 	if err := s.load(); err != nil {

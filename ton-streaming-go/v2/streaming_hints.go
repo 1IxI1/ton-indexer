@@ -21,6 +21,8 @@ type accountStateHint struct {
 	Account  indexModels.AccountAddress `msgpack:"account"`
 	Lt       uint64                     `msgpack:"lt"`
 	Finality indexModels.FinalityState  `msgpack:"finality"`
+
+	queuedLTs []uint64 // other versions sharing this read, populated only at dequeue
 }
 
 type actionRoute struct {
@@ -113,12 +115,28 @@ func validateTraceHintVersion(rawTrace map[string]string, expected uint64) error
 	return compareStreamingVersion(actual, expected, "trace update_seq")
 }
 
-func validateAccountStateHintVersion(rawState map[string]string, expected uint64) error {
+// A snapshot can match any waiting LT. Report a lagging store even when an
+// earlier hint matches, and never deliver an LT that was not queued.
+func (hint *accountStateHint) matchVersion(rawState map[string]string) (bool, error) {
 	actual, err := parseRedisVersion(rawState["lt"], "account lt")
 	if err != nil {
-		return err
+		return false, err
 	}
-	return compareStreamingVersion(actual, expected, "account lt")
+	matched := actual == hint.Lt
+	newest := hint.Lt
+	for _, lt := range hint.queuedLTs {
+		newest = max(newest, lt)
+		if actual == lt {
+			matched = true
+		}
+	}
+	if matched {
+		hint.Lt = actual
+	}
+	if actual < newest {
+		return matched, compareStreamingVersion(actual, newest, "account lt")
+	}
+	return matched, nil
 }
 
 func parseRedisVersion(raw string, field string) (uint64, error) {
@@ -146,6 +164,9 @@ func compareStreamingVersion(actual uint64, expected uint64, field string) error
 func (hint transactionHint) priority() jobPriority {
 	return priorityForUpdateFinality(hint.UpdateFinality)
 }
+
+func (hint transactionHint) queueVersion() uint64 { return hint.UpdateSeq }
+func (hint actionsHint) queueVersion() uint64     { return hint.UpdateSeq }
 
 func priorityForUpdateFinality(finality indexModels.FinalityState) jobPriority {
 	switch finality {
@@ -176,6 +197,30 @@ func (hint accountStateHint) priority() jobPriority {
 
 func (hint accountStateHint) jobKey() string {
 	return hint.Account.String() + ":" + strconv.FormatUint(hint.Lt, 10)
+}
+
+// Keep one queue slot per LT until dequeue so finalization can still promote
+// just that LT. A zero LT deletes the account and separates its lifetimes.
+func (hint accountStateHint) collectQueued(order []string, jobs map[string]accountStateHint) (accountStateHint, []string) {
+	if hint.Lt == 0 {
+		return hint, order
+	}
+	remaining := order[:0]
+	for i, key := range order {
+		next := jobs[key]
+		if next.Account != hint.Account || next.Finality != hint.Finality {
+			remaining = append(remaining, key)
+			continue
+		}
+		if next.Lt == 0 {
+			remaining = append(remaining, order[i:]...)
+			break
+		}
+		hint.queuedLTs = append(hint.queuedLTs, next.Lt)
+		delete(jobs, key)
+	}
+	clear(order[len(remaining):])
+	return hint, remaining
 }
 
 func (hint actionsHint) priority() jobPriority {

@@ -1,9 +1,14 @@
 package v2
 
 import (
+	"context"
 	"errors"
+	"reflect"
+	"strconv"
 	"testing"
 
+	"github.com/redis/go-redis/v9"
+	accountModels "github.com/toncenter/ton-indexer/ton-emulate-go/models"
 	indexModels "github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -166,6 +171,86 @@ func TestAccountStateJobKeyIdentifiesTheStateVersion(t *testing.T) {
 	nextState.Lt = 101
 	if confirmed.jobKey() == nextState.jobKey() {
 		t.Fatal("different account states must remain separate")
+	}
+}
+
+// Supply one Redis result per expected read without opening a connection.
+type accountStateStore struct {
+	results []map[string]string
+	reads   []string
+}
+
+func (*accountStateStore) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*accountStateStore) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (s *accountStateStore) ProcessHook(redis.ProcessHook) redis.ProcessHook {
+	return func(_ context.Context, cmd redis.Cmder) error {
+		s.reads = append(s.reads, cmd.Args()[1].(string))
+		if cmd.Name() != "hgetall" || len(s.reads) > len(s.results) {
+			return errors.New("unexpected account state read")
+		}
+		cmd.(*redis.MapStringStringCmd).SetVal(s.results[len(s.reads)-1])
+		return nil
+	}
+}
+
+func TestQueuedAccountStatesShareOnlyMatchingSnapshotReads(t *testing.T) {
+	confirmed := func(lt uint64) accountStateHint {
+		return accountStateHint{Account: replayAddress(1), Finality: indexModels.FinalityStateConfirmed, Lt: lt}
+	}
+	first, next, later := confirmed(100), confirmed(101), confirmed(102)
+	deleted, recreated := confirmed(0), confirmed(1)
+	final := first
+	final.Finality = indexModels.FinalityStateFinalized
+	other := first
+	other.Account = replayAddress(2)
+	for _, tc := range []struct {
+		name                   string
+		queue, snapshots, want []accountStateHint
+	}{
+		{"latest", []accountStateHint{first, next}, []accountStateHint{next}, []accountStateHint{next}},
+		{"earlier match", []accountStateHint{first, next}, []accountStateHint{first}, []accountStateHint{first}},
+		{"unqueued LT", []accountStateHint{first, later}, []accountStateHint{next}, nil},
+		{"all stale", []accountStateHint{first, next}, []accountStateHint{later}, nil},
+		{"interleaved", []accountStateHint{first, other, next}, []accountStateHint{next, other}, []accountStateHint{next, other}},
+		{"promotion", []accountStateHint{first, next, final, later}, []accountStateHint{final, later}, []accountStateHint{final, later}},
+		{"deletion", []accountStateHint{first, deleted, recreated}, []accountStateHint{first, deleted, recreated}, []accountStateHint{first, deleted, recreated}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &accountStateStore{}
+			var keys []string
+			for _, snapshot := range tc.snapshots {
+				keys = append(keys, accountStateRedisKey(snapshot))
+				store.results = append(store.results, map[string]string{
+					"lt":    strconv.FormatUint(snapshot.Lt, 10),
+					"state": packReplay(t, accountModels.AccountState{AccountStatus: "active", LastTransLt: &snapshot.Lt}),
+				})
+			}
+			rdb := redis.NewClient(&redis.Options{})
+			defer rdb.Close()
+			rdb.AddHook(store)
+			manager := NewClientManager(rdb)
+			manager.broadcast = make(chan notificationDelivery, len(tc.queue))
+			addTestClient(manager, &Client{ID: "states", Connected: true, Subscription: Subscription{
+				SubscribedAddresses: AddressSet{first.Account: {}, other.Account: {}},
+				EventTypes:          makeEventSet([]EventType{EventAccountStateChange}),
+			}})
+			for _, hint := range drainQueuedHints(t, tc.queue, accountStateHint.collectQueued) {
+				ProcessAccountStateHint(context.Background(), rdb, hint, manager)
+			}
+			if !reflect.DeepEqual(store.reads, keys) {
+				t.Fatalf("read keys %v, want %v", store.reads, keys)
+			}
+			var got []accountStateHint
+			for len(manager.broadcast) != 0 {
+				n := (<-manager.broadcast).notification.(*AccountStateNotification)
+				got = append(got, accountStateHint{Account: n.Account, Finality: n.Finality, Lt: n.version.seq})
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("delivered %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

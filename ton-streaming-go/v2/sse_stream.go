@@ -3,6 +3,8 @@ package v2
 import (
 	"bufio"
 	"io"
+	"log"
+	"time"
 
 	"github.com/valyala/fasthttp/fasthttputil"
 )
@@ -40,4 +42,42 @@ func newSSEStream(manager *ClientManager, client *Client, write func(*bufio.Writ
 		_ = buffer.Flush()
 	}()
 	return stream
+}
+
+func writeSSEStream(w *bufio.Writer, client *Client, id *string, registered <-chan struct{}) {
+	// Acknowledge only after the manager has installed the subscription indexes.
+	select {
+	case <-registered:
+	case <-client.done:
+		return
+	}
+	if err := writeSSE(w, "connected", StatusResponse{Id: id, Status: "subscribed"}); err != nil {
+		log.Printf("[v2] write connected frame: %v", err)
+		return
+	}
+	log.Printf("[v2] Client %s connected via SSE", client.ID)
+
+	keepAlive := time.NewTicker(15 * time.Second)
+	defer keepAlive.Stop()
+	for {
+		select {
+		case <-client.done:
+			return
+		case msg := <-client.sendChan:
+			if msg.flushed != nil {
+				// Each preceding writeSSEBytes call has already flushed.
+				close(msg.flushed)
+				continue
+			}
+			if err := writeSSEBytes(w, "event", msg.data); err != nil {
+				log.Printf("[v2] SSE event write failed for client %s: %v", client.ID, err)
+				return
+			}
+		case <-keepAlive.C:
+			if err := writeSSEComment(w, "keepalive"); err != nil {
+				log.Printf("[v2] SSE keepalive write failed for client %s: %v", client.ID, err)
+				return
+			}
+		}
+	}
 }

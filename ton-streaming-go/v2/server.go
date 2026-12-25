@@ -517,6 +517,26 @@ func (manager *ClientManager) sendNotification(notification Notification, target
 	}
 }
 
+func (manager *ClientManager) deliveryClients(targets clientSet) []*Client {
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+
+	if targets == nil {
+		clients := make([]*Client, 0, len(manager.clients))
+		for _, client := range manager.clients {
+			clients = append(clients, client)
+		}
+		return clients
+	}
+	clients := make([]*Client, 0, min(len(targets), len(manager.clients)))
+	for clientID := range targets {
+		if client := manager.clients[clientID]; client != nil {
+			clients = append(clients, client)
+		}
+	}
+	return clients
+}
+
 func (manager *ClientManager) Run() {
 	for {
 		select {
@@ -567,22 +587,7 @@ func (manager *ClientManager) Run() {
 			manager.mu.Unlock()
 
 		case delivery := <-manager.broadcast:
-			manager.mu.RLock()
-			clients := make([]*Client, 0, len(manager.clients))
-			if delivery.targets == nil {
-				for _, client := range manager.clients {
-					clients = append(clients, client)
-				}
-			} else {
-				for clientID := range delivery.targets {
-					if client := manager.clients[clientID]; client != nil {
-						clients = append(clients, client)
-					}
-				}
-			}
-			manager.mu.RUnlock()
-
-			for _, client := range clients {
+			for _, client := range manager.deliveryClients(delivery.targets) {
 				client.mu.Lock()
 				var err error
 				if client.Connected {
@@ -1347,39 +1352,12 @@ func SSEHandler(manager *ClientManager) fiber.Handler {
 		client.Subscription.Replace(addresses, req.Types)
 		client.Subscription.ReplaceTraces(traceExternalHashNorms)
 
+		id := req.Id
+		registered := make(chan struct{})
 		stream := newSSEStream(manager, client, func(w *bufio.Writer) {
-			if err := writeSSE(w, "connected", StatusResponse{Id: req.Id, Status: "subscribed"}); err != nil {
-				log.Printf("[v2] write connected frame: %v", err)
-				return
-			}
-			log.Printf("[v2] Client %s connected via SSE", clientID)
-
-			keepAlive := time.NewTicker(5 * time.Second)
-			defer keepAlive.Stop()
-
-			for {
-				select {
-				case <-client.done:
-					return
-				case msg := <-client.sendChan:
-					if msg.flushed != nil {
-						// Each preceding writeSSEBytes call has already flushed.
-						close(msg.flushed)
-						continue
-					}
-					if err := writeSSEBytes(w, "event", msg.data); err != nil {
-						log.Printf("[v2] SSE event write failed for client %s: %v", clientID, err)
-						return
-					}
-				case <-keepAlive.C:
-					if err := writeSSEComment(w, "keepalive"); err != nil {
-						log.Printf("[v2] SSE keepalive write failed for client %s: %v", clientID, err)
-						return
-					}
-				}
-			}
+			writeSSEStream(w, client, id, registered)
 		})
-		manager.register <- clientRegistration{client: client, replay: req.ReplayExisting}
+		manager.register <- clientRegistration{client: client, ready: registered, replay: req.ReplayExisting}
 
 		c.Set("Content-Type", "text/event-stream")
 		c.Set("Cache-Control", "no-cache")
@@ -1435,7 +1413,6 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 		headers["X-Limiting-Key"] = []string{c.Headers("X-Limiting-Key")}
 		headers["X-Max-Parallel-Connections"] = []string{c.Headers("X-Max-Parallel-Connections")}
 		headers["X-Max-Subscribed-Addr"] = []string{c.Headers("X-Max-Subscribed-Addr")}
-		headers["X-Actions-Version"] = []string{c.Headers("X-Actions-Version", "latest")}
 
 		limitingKey, rateLimitConfig := ParseRateLimitHeaders(headers)
 		clientID := fmt.Sprintf("%s-%s", c.RemoteAddr(), time.Now().Format(time.RFC3339Nano))
@@ -1448,6 +1425,7 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 			}
 		}
 
+		defaultActions := indexModels.ExpandActionTypeShortcuts([]string{c.Headers("X-Actions-Version", "latest")})
 		client := &Client{
 			ID:          clientID,
 			LimitingKey: limitingKey,
@@ -1467,7 +1445,7 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 				SubscribedAddresses:  make(AddressSet),
 				SubscribedTraces:     make(TraceSet),
 				EventTypes:           make(eventSet),
-				SupportedActionTypes: indexModels.ExpandActionTypeShortcuts(headers["X-Actions-Version"]),
+				SupportedActionTypes: defaultActions,
 				IncludeAddressBook:   false,
 				IncludeMetadata:      false,
 				MinFinality:          defaultMinFinality(),
@@ -1628,32 +1606,26 @@ func WebSocketHandler(manager *ClientManager) func(*websocket.Conn) {
 				}
 				var replay *replaySession
 				err = manager.updateSubscription(client, func(subscription *Subscription) error {
-
 					if err := checkAddressLimit(client, len(cnvAddrs), manager.rateLimiter, true); err != nil {
 						return err
 					}
 
-					minFinality := subscription.MinFinality
+					*subscription = Subscription{
+						SubscribedAddresses:  makeAddressSet(cnvAddrs),
+						SubscribedTraces:     makeTraceSet(traceExternalHashNorms),
+						EventTypes:           makeEventSet(req.Types),
+						MinFinality:          defaultMinFinality(),
+						MsgBodyHash:          bodyHash,
+						IncludeAddressBook:   req.IncludeAddressBook != nil && *req.IncludeAddressBook,
+						IncludeMetadata:      req.IncludeMetadata != nil && *req.IncludeMetadata,
+						ActionTypes:          req.ActionTypes,
+						SupportedActionTypes: defaultActions,
+					}
 					if req.MinFinality != nil {
-						minFinality = *req.MinFinality
-					}
-
-					subscription.Replace(cnvAddrs, req.Types)
-					subscription.ReplaceTraces(traceExternalHashNorms)
-					subscription.MinFinality = minFinality
-					subscription.MsgBodyHash = bodyHash
-
-					if req.IncludeAddressBook != nil {
-						subscription.IncludeAddressBook = *req.IncludeAddressBook
-					}
-					if req.IncludeMetadata != nil {
-						subscription.IncludeMetadata = *req.IncludeMetadata
+						subscription.MinFinality = *req.MinFinality
 					}
 					if len(req.SupportedActionTypes) > 0 {
 						subscription.SupportedActionTypes = indexModels.ExpandActionTypeShortcuts(req.SupportedActionTypes)
-					}
-					if len(req.ActionTypes) > 0 {
-						subscription.ActionTypes = req.ActionTypes
 					}
 					if req.ReplayExisting {
 						replay = manager.requestReplayLocked(client)

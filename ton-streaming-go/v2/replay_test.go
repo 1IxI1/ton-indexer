@@ -771,7 +771,6 @@ func TestSSELiveOverflowDisconnectsAndReleasesQuota(t *testing.T) {
 	defer stream.Close()
 	registration := <-manager.register
 	client := registration.client
-	registration.ready = make(chan struct{})
 	manager.register <- registration
 	go manager.Run()
 	select {

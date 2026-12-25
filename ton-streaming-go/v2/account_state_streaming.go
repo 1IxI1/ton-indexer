@@ -2,7 +2,6 @@ package v2
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 
@@ -18,7 +17,8 @@ func SubscribeToAccountStateHints(ctx context.Context, rdb *redis.Client, manage
 
 	log.Printf("[v2] Subscribed to Redis channel (account state hints): %s", channel)
 
-	pool := newKeyedWorkerPool(ctx, "account states", streamingWorkerCount, streamingQueueSizePerWorker,
+	pool := newBatchingKeyedWorkerPool(ctx, "account states", streamingWorkerCount, streamingQueueSizePerWorker,
+		accountStateHint.collectQueued,
 		func(ctx context.Context, hint accountStateHint) {
 			ProcessAccountStateHint(ctx, rdb, hint, manager)
 		})
@@ -64,10 +64,11 @@ func ProcessAccountStateHint(ctx context.Context, rdb *redis.Client, hint accoun
 		log.Printf("[v2] Error fetching account state for %s: %v", hint.Account, err)
 		return
 	}
-	if err := validateAccountStateHintVersion(rawState, hint.Lt); err != nil {
-		if !errors.Is(err, errStaleStreamingHint) {
-			log.Printf("[v2] Account state hint version mismatch for %s: %v", hint.Account, err)
-		}
+	matched, err := hint.matchVersion(rawState)
+	if err != nil {
+		log.Printf("[v2] Account state hint version mismatch for %s: %v", hint.Account, err)
+	}
+	if !matched {
 		return
 	}
 
