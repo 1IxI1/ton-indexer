@@ -796,35 +796,53 @@ func TestSSELiveOverflowDisconnectsAndReleasesQuota(t *testing.T) {
 }
 
 type replayReadBarrier struct {
-	key       string
-	nextKey   string
-	started   chan struct{}
-	release   chan struct{}
-	once      sync.Once
-	nextReads atomic.Int32
+	key          string
+	nextKey      string
+	started      chan struct{}
+	release      chan struct{}
+	once         sync.Once
+	nextReads    atomic.Int32
+	accountReads atomic.Int32
+	batches      []string
 }
 
 func (h *replayReadBarrier) DialHook(next redis.DialHook) redis.DialHook { return next }
 func (h *replayReadBarrier) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		h.batches = append(h.batches, fmt.Sprintf("%s:%d", cmds[0].Name(), len(cmds)))
+		for _, cmd := range cmds {
+			h.beforeRead(ctx, cmd)
+		}
+		return next(ctx, cmds)
+	}
 }
 func (h *replayReadBarrier) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "hgetall" {
-			if cmd.Args()[1] == h.nextKey {
-				h.nextReads.Add(1)
-			}
-			if cmd.Args()[1] == h.key {
-				h.once.Do(func() {
-					close(h.started)
-					select {
-					case <-h.release:
-					case <-ctx.Done():
-					}
-				})
-			}
-		}
+		h.beforeRead(ctx, cmd)
 		return next(ctx, cmd)
+	}
+}
+
+func (h *replayReadBarrier) beforeRead(ctx context.Context, cmd redis.Cmder) {
+	if cmd.Name() != "hgetall" {
+		return
+	}
+	key := cmd.Args()[1].(string)
+	account := strings.HasPrefix(key, "account_")
+	if account {
+		h.accountReads.Add(1)
+	}
+	if key == h.nextKey {
+		h.nextReads.Add(1)
+	}
+	if h.started != nil && (key == h.key || h.key == "" && account) {
+		h.once.Do(func() {
+			close(h.started)
+			select {
+			case <-h.release:
+			case <-ctx.Done():
+			}
+		})
 	}
 }
 

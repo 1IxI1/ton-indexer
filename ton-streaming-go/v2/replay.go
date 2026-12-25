@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/maphash"
 	"time"
 
 	indexModels "github.com/toncenter/ton-indexer/ton-index-go/index/models"
@@ -11,7 +12,9 @@ import (
 
 type deliveryVersion struct {
 	seq     uint64
-	partial bool // pending-tail notifications are subsets of full snapshots
+	actions uint64 // classification can change without advancing the trace sequence
+	partial bool   // pending-tail notifications are subsets of full snapshots
+	deleted bool   // LT=0; seq retains the last known positive LT
 }
 
 type clientMessage struct {
@@ -37,7 +40,8 @@ type replaySession struct {
 	cancel    context.CancelFunc
 	active    bool
 	again     bool
-	pending   []Notification // all mutable fields below are guarded by client.mu
+	pending   []Notification   // all mutable fields below are guarded by client.mu
+	byEntity  map[string][]int // positions in pending, discarded with the buffer
 	snapshots map[notificationKey]deliveryVersion
 }
 
@@ -63,6 +67,8 @@ func notificationIdentity(n Notification) (notificationKey, deliveryVersion) {
 		return notificationKey{kind: EventActions, entity: string(n.TraceExternalHashNorm)}, n.version
 	case *TraceNotification:
 		return notificationKey{kind: EventTrace, entity: string(n.TraceExternalHashNorm)}, n.version
+	case *TraceInvalidatedNotification:
+		return notificationKey{kind: EventTraceInvalidated, entity: string(n.TraceExternalHashNorm)}, deliveryVersion{}
 	case *AccountStateNotification:
 		return notificationKey{EventAccountStateChange, string(n.Account), n.Finality}, n.version
 	case *JettonsNotification:
@@ -71,48 +77,171 @@ func notificationIdentity(n Notification) (notificationKey, deliveryVersion) {
 	return notificationKey{}, deliveryVersion{}
 }
 
+var actionVersionSeed = maphash.MakeSeed()
+
+// Keep a fixed-size revision of the classification, excluding enrichment.
+// AncestorType affects client filtering but is omitted from the action JSON.
+func actionVersion(n Notification) (uint64, bool) {
+	var actions []*indexModels.Action
+	switch n := n.(type) {
+	case *ActionsNotification:
+		actions = n.Actions
+	case *TraceNotification:
+		if n.Actions != nil {
+			actions = *n.Actions
+		}
+	}
+	var hash maphash.Hash
+	hash.SetSeed(actionVersionSeed)
+	enc := json.NewEncoder(&hash)
+	for _, action := range actions {
+		if err := enc.Encode(action); err != nil {
+			// Leave error handling to normal, client-filtered serialization.
+			return 0, false
+		}
+		if err := enc.Encode(action.AncestorType); err != nil {
+			return 0, false
+		}
+	}
+	return hash.Sum64(), true
+}
+
+func (s *replaySession) resetTrace(hash string) {
+	for _, kind := range []EventType{EventTransactions, EventActions, EventTrace} {
+		key := notificationKey{kind: kind, entity: hash}
+		if _, known := s.snapshots[key]; known {
+			s.snapshots[key] = deliveryVersion{}
+		}
+	}
+}
+
+// A deletion has no operation LT. For a single Redis key the read boundary
+// still orders it against earlier live events, in either direction.
+func (s *replaySession) coverBufferedAccount(key notificationKey, version deliveryVersion, beforeRead int) {
+	for _, pos := range s.byEntity[key.entity] {
+		if pos >= beforeRead {
+			break
+		}
+		buffered, v := notificationIdentity(s.pending[pos])
+		if buffered != key || version.seq != 0 && v.seq != 0 {
+			continue
+		}
+		s.pending[pos] = nil
+		if previous := s.snapshots[key]; v.seq > previous.seq {
+			previous.seq = v.seq
+			s.snapshots[key] = previous
+		}
+	}
+}
+
+// Invalidation removes the Redis key before publishing. A successful read
+// started after it belongs to a new generation, even if update_seq restarted.
+// Retire the entire old generation, including any higher sequence numbers.
+func (s *replaySession) coverBuffered(n Notification, beforeRead int) *TraceInvalidatedNotification {
+	key, version := notificationIdentity(n)
+	if key.kind == EventAccountStateChange || key.kind == EventJettonsChange {
+		s.coverBufferedAccount(key, version, beforeRead)
+		return nil
+	}
+	positions := s.byEntity[key.entity]
+	seenUpdate := false
+	for i := len(positions) - 1; i >= 0; i-- {
+		pos := positions[i]
+		if (beforeRead >= 0 && pos >= beforeRead) || s.pending[pos] == nil {
+			continue
+		}
+		if invalidation, ok := s.pending[pos].(*TraceInvalidatedNotification); ok {
+			// Without a read boundary, only a subsequent update proves that
+			// the trace was recreated. A trailing invalidation is still live.
+			if beforeRead < 0 && !seenUpdate {
+				continue
+			}
+			for _, old := range positions[:i+1] {
+				s.pending[old] = nil
+			}
+			s.byEntity[key.entity] = positions[i+1:]
+			s.resetTrace(key.entity)
+			return invalidation
+		}
+		seenUpdate = true
+		// Different action revisions at one sequence are not ordered by
+		// their hashes. The read supersedes classifications queued before it.
+		buffered, v := notificationIdentity(s.pending[pos])
+		if beforeRead >= 0 && (key.kind == EventActions || key.kind == EventTrace) && buffered == key && v.seq == version.seq {
+			s.pending[pos] = nil
+		}
+	}
+	return nil
+}
+
+func (s *replaySession) acceptAccount(key notificationKey, version deliveryVersion, snapshot bool) bool {
+	confirmed := key.finality == indexModels.FinalityStateConfirmed
+	other := key
+	other.finality = indexModels.FinalityStateConfirmed
+	if confirmed {
+		other.finality = indexModels.FinalityStateFinalized
+	}
+	previous, known := s.snapshots[key]
+	if !snapshot && !known {
+		return true
+	}
+	peer, peerKnown := s.snapshots[other]
+	if snapshot && !peerKnown {
+		// Track both finalities, with an empty slot distinct from a deletion.
+		s.snapshots[other] = deliveryVersion{}
+	}
+	if version.seq == 0 {
+		// Redis writes nonexist with LT=0, even when replacing a positive
+		// LT. Preserve that floor so a delayed old state cannot recreate it.
+		if !snapshot && previous.deleted && (!confirmed || peer.seq <= previous.seq) {
+			return false
+		}
+		if confirmed && peer.deleted && (previous.deleted || previous.seq <= peer.seq) {
+			return false
+		}
+		version.deleted = true
+		version.seq = previous.seq
+		if confirmed || peer.deleted {
+			version.seq = max(version.seq, peer.seq)
+		}
+	} else {
+		if version.seq < previous.seq || version.seq == previous.seq && (!snapshot || previous.deleted) {
+			return false
+		}
+		if confirmed && version.seq <= peer.seq {
+			return false
+		}
+	}
+	s.snapshots[key] = version
+	return true
+}
+
 // Check only identities discovered by replay. An unrelated live event leaves
 // no history behind. Both account finalities belong to the same initial entity.
 func (s *replaySession) accept(n Notification, snapshot bool) bool {
 	if invalidation, ok := n.(*TraceInvalidatedNotification); ok {
-		// Apply invalidations in delivery order. A recreated trace is assumed
-		// to follow its invalidation; delayed notices are not reconciled.
-		for _, kind := range []EventType{EventTransactions, EventActions, EventTrace} {
-			key := notificationKey{kind: kind, entity: string(invalidation.TraceExternalHashNorm)}
-			if _, known := s.snapshots[key]; known {
-				s.snapshots[key] = deliveryVersion{}
-			}
-		}
+		s.resetTrace(string(invalidation.TraceExternalHashNorm))
 		return true
 	}
 	key, version := notificationIdentity(n)
-	previous, known := s.snapshots[key]
-	if snapshot && !known {
-		s.snapshots[key] = previous
-		if key.kind == EventAccountStateChange || key.kind == EventJettonsChange {
-			other := key
-			other.finality = indexModels.FinalityStateConfirmed
-			if key.finality == other.finality {
-				other.finality = indexModels.FinalityStateFinalized
-			}
-			if _, exists := s.snapshots[other]; !exists {
-				s.snapshots[other] = deliveryVersion{}
-			}
-		}
-		known = true
+	if key.kind == EventAccountStateChange || key.kind == EventJettonsChange {
+		return s.acceptAccount(key, version, snapshot)
 	}
-	if !known {
+	previous, known := s.snapshots[key]
+	if !snapshot && !known {
 		return true
 	}
-	if version.seq != 0 && previous.seq != 0 && (version.seq < previous.seq || !snapshot && version.seq == previous.seq && (!previous.partial || version.partial)) {
+	if version.seq != 0 && version.seq < previous.seq {
 		return false
 	}
-	if (key.kind == EventAccountStateChange || key.kind == EventJettonsChange) && key.finality == indexModels.FinalityStateConfirmed {
-		final := key
-		final.finality = indexModels.FinalityStateFinalized
-		if s.snapshots[final].seq >= version.seq {
-			return false
-		}
+	same := !snapshot && version.seq != 0 && version.seq == previous.seq
+	if key.kind == EventActions || key.kind == EventTrace {
+		var ok bool
+		version.actions, ok = actionVersion(n)
+		same = same && ok && version.actions == previous.actions
+	}
+	if same && (!previous.partial || version.partial) {
+		return false
 	}
 	s.snapshots[key] = version
 	return true
@@ -122,11 +251,20 @@ func (s *replaySession) buffer(n Notification) error {
 	if len(s.pending) >= maxReplayBufferEvents {
 		return fmt.Errorf("%w: live buffer overflow during replay", errSlowConsumer)
 	}
+	key, _ := notificationIdentity(n)
+	if s.byEntity == nil {
+		s.byEntity = make(map[string][]int)
+	}
+	s.byEntity[key.entity] = append(s.byEntity[key.entity], len(s.pending))
 	s.pending = append(s.pending, n)
 	return nil
 }
 
 func (s *replaySession) send(n Notification, snapshot bool) error {
+	return s.sendAt(n, snapshot, -1)
+}
+
+func (s *replaySession) sendAt(n Notification, snapshot bool, beforeRead int) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -136,25 +274,37 @@ func (s *replaySession) send(n Notification, snapshot bool) error {
 		c.mu.Unlock()
 		return context.Canceled
 	}
-	var data []byte
+	var prior, data []byte
 	var err error
-	if s.accept(n, snapshot) {
+	if snapshot && len(s.byEntity) != 0 {
+		// If the client saw the old generation, close it before the new
+		// snapshot changes invalidation tracking for this hash.
+		if invalidation := s.coverBuffered(n, beforeRead); invalidation != nil && invalidation.AdjustForClient(c) != nil {
+			prior, err = json.Marshal(invalidation)
+		}
+	}
+	if err == nil && s.accept(n, snapshot) {
 		if event := n.AdjustForClient(c); event != nil {
 			data, err = json.Marshal(event)
 		}
 	}
 	c.mu.Unlock()
-	if err != nil || data == nil {
+	if err != nil {
 		return err
 	}
-	select {
-	case <-s.ctx.Done():
-		return s.ctx.Err()
-	case <-c.done:
-		return context.Canceled
-	case c.sendChan <- clientMessage{data: data, replay: true}:
-		return nil
+	for _, payload := range [...][]byte{prior, data} {
+		if payload == nil {
+			continue
+		}
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-c.done:
+			return context.Canceled
+		case c.sendChan <- clientMessage{data: payload, replay: true}:
+		}
 	}
+	return nil
 }
 
 func (s *replaySession) run(existing bool) {
@@ -185,6 +335,7 @@ func (s *replaySession) run(existing bool) {
 		}
 		pending := s.pending
 		s.pending = nil
+		s.byEntity = nil
 		if len(pending) == 0 {
 			s.client.mu.Unlock()
 			if err = s.waitForDelivery(); err != nil {
@@ -210,6 +361,9 @@ func (s *replaySession) run(existing bool) {
 		}
 		s.client.mu.Unlock()
 		for _, n := range pending {
+			if n == nil {
+				continue
+			}
 			if err = s.send(n, false); err != nil {
 				break
 			}
