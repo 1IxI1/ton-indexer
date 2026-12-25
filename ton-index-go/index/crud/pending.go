@@ -49,10 +49,32 @@ func (c *EmulatedTracesContext) IsEmptyContext() bool {
 
 func (c *EmulatedTracesContext) RemoveTraces(trace_keys []string) {
 	for _, trace_key := range trace_keys {
+		for _, tx := range c.emulatedTransactions[trace_key] {
+			c.removeTransactionData(tx)
+		}
 		delete(c.emulatedTransactions, trace_key)
-		delete(c.emulatedMessages, trace_key)
+		delete(c.emulatedTransactionsRaw, trace_key)
 		delete(c.emulatedTraces, trace_key)
 		delete(c.emulatedActions, trace_key)
+	}
+}
+
+func (c *EmulatedTracesContext) removeTransactionData(tx *models.Transaction) {
+	delete(c.emulatedMessages, string(tx.Hash))
+	delete(c.txHashTraceExternalHash, string(tx.Hash))
+}
+
+// A normalized external hash can be reused. Reject a different known root
+// while allowing a Redis snapshot that still has the root emulated.
+func (c *EmulatedTracesContext) FilterTracesByIDs(ids []models.HashType) {
+	requested := make(map[models.HashType]bool, len(ids))
+	for _, id := range ids {
+		requested[id] = true
+	}
+	for key, trace := range c.emulatedTraces {
+		if trace.TraceId != nil && !requested[*trace.TraceId] {
+			c.RemoveTraces([]string{key})
+		}
 	}
 }
 
@@ -82,21 +104,32 @@ func (c *EmulatedTracesContext) FilterTraceActions(trace_action_map map[string][
 	}
 }
 
-func (c *EmulatedTracesContext) RemoveTransactions(transaction_hashes []string) {
-	for _, tx_hash := range transaction_hashes {
-		for trace_id, txs := range c.emulatedTransactions {
-			filtered_txs := make([]*models.Transaction, 0)
-			for _, tx := range txs {
-				if string(tx.Hash) != tx_hash {
-					filtered_txs = append(filtered_txs, tx)
-				}
-			}
-			if len(filtered_txs) > 0 {
-				c.emulatedTransactions[trace_id] = filtered_txs
+func (c *EmulatedTracesContext) RemoveTransactions(hashes []string) {
+	if len(hashes) == 0 {
+		return
+	}
+	remove := make(map[string]bool, len(hashes))
+	for _, hash := range hashes {
+		remove[hash] = true
+	}
+	c.filterTransactions(func(tx *models.Transaction) bool { return !remove[string(tx.Hash)] })
+}
+
+func (c *EmulatedTracesContext) filterTransactions(keep func(*models.Transaction) bool) {
+	for key, txs := range c.emulatedTransactions {
+		kept := txs[:0]
+		for _, tx := range txs {
+			if keep(tx) {
+				kept = append(kept, tx)
 			} else {
-				delete(c.emulatedTransactions, trace_id)
-				delete(c.emulatedMessages, trace_id)
+				c.removeTransactionData(tx)
 			}
+		}
+		clear(txs[len(kept):])
+		if len(kept) == 0 {
+			delete(c.emulatedTransactions, key)
+		} else {
+			c.emulatedTransactions[key] = kept
 		}
 	}
 }
@@ -191,6 +224,7 @@ func (c *EmulatedTracesContext) FillFromRawData(rawData map[string]map[string]st
 		traceModel := &models.Trace{
 			TraceId:      (*models.HashType)(trace.TraceId),
 			ExternalHash: &externalHash,
+			IsIncomplete: trace.DepthLimitExceeded,
 			McSeqnoStart: 0,
 			StartLt:      0,
 			StartUtime:   0,
@@ -299,27 +333,10 @@ func (c *EmulatedTracesContext) FillFromRawData(rawData map[string]map[string]st
 }
 
 func (c *EmulatedTracesContext) FilterTransactionsByAccounts(accounts []models.AccountAddress) error {
-	for k, txs := range c.emulatedTransactions {
-		filtered_txs := make([]*models.Transaction, 0)
-		for _, tx := range txs {
-			is_requested_account := false
-
-			for _, account := range accounts {
-				if tx.Account == account {
-					is_requested_account = true
-					break
-				}
-			}
-
-			if is_requested_account {
-				filtered_txs = append(filtered_txs, tx)
-			}
-		}
-		if len(filtered_txs) > 0 {
-			c.emulatedTransactions[k] = filtered_txs
-		} else {
-			delete(c.emulatedTransactions, k)
-		}
+	requested := make(map[models.AccountAddress]bool, len(accounts))
+	for _, account := range accounts {
+		requested[account] = true
 	}
+	c.filterTransactions(func(tx *models.Transaction) bool { return requested[tx.Account] })
 	return nil
 }

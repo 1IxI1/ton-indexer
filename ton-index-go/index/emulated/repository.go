@@ -2,10 +2,14 @@ package emulated
 
 import (
 	"context"
-	"github.com/redis/go-redis/v9"
 	"log"
+	"slices"
 	"strings"
+
+	"github.com/redis/go-redis/v9"
 )
+
+const redisBatchSize = 128
 
 type EmulatedTracesRepository struct {
 	Rdb *redis.Client
@@ -19,16 +23,39 @@ func NewRepository(dsn string) (*EmulatedTracesRepository, error) {
 	return &EmulatedTracesRepository{Rdb: redis.NewClient(options)}, nil
 }
 
-func (receiver *EmulatedTracesRepository) LoadRawTraces(trace_ids []string) (map[string]map[string]string, error) {
-	result := make(map[string]map[string]string)
-	for _, trace_id := range trace_ids {
-		trace_query := receiver.Rdb.HGetAll(context.Background(), trace_id)
-		trace_query_result, err := trace_query.Result()
-		if err != nil {
-			log.Println("Error loading trace: ", trace_id, err)
+func uniqueKeys(keys []string) []string {
+	seen := make(map[string]bool)
+	var result []string
+	for _, key := range keys {
+		if !seen[key] {
+			seen[key] = true
+			result = append(result, key)
 		}
-		if len(trace_query_result) > 0 {
-			result[trace_id] = trace_query_result
+	}
+	return result
+}
+
+func (receiver *EmulatedTracesRepository) LoadRawTraces(traceIDs []string) (map[string]map[string]string, error) {
+	ctx := context.Background()
+	result := make(map[string]map[string]string)
+	// One trace can have several index entries, even for a single account.
+	for batch := range slices.Chunk(uniqueKeys(traceIDs), redisBatchSize) {
+		pipe := receiver.Rdb.Pipeline()
+		cmds := make([]*redis.MapStringStringCmd, len(batch))
+		for i, key := range batch {
+			cmds[i] = pipe.HGetAll(ctx, key)
+		}
+		// Exec reports the first error. Keep successful siblings as before.
+		_, _ = pipe.Exec(ctx)
+		for i, cmd := range cmds {
+			trace, err := cmd.Result()
+			if err != nil {
+				log.Println("Error loading trace: ", batch[i], err)
+				continue
+			}
+			if len(trace) > 0 {
+				result[batch[i]] = trace
+			}
 		}
 	}
 	return result, nil
@@ -48,6 +75,9 @@ func (receiver *EmulatedTracesRepository) LoadRawTracesByExtMsg(hashes []string)
 			log.Printf("Error loading normalized hash for trace %s: %v", hash, err)
 			continue
 		}
+		if _, ok := result[normalized_hash]; ok {
+			continue
+		}
 		query := receiver.Rdb.HGetAll(context.Background(), normalized_hash)
 		trace_query_result, err := query.Result()
 		if err != nil {
@@ -64,25 +94,33 @@ func (receiver *EmulatedTracesRepository) LoadRawTracesByExtMsg(hashes []string)
 }
 
 func (receiver *EmulatedTracesRepository) GetTraceIdsByAccount(account string) ([]string, error) {
-	// read hset from redis into keys array
-	scores := receiver.Rdb.ZRevRangeWithScores(context.Background(), account, 0, -1)
-	result, err := scores.Result()
-	var trace_ids []string
-	if err != nil {
-		return nil, err
-	}
-	for _, z := range result {
-		key := z.Member.(string)
-		// split key by :
-		split := strings.Split(key, ":")
-		if len(split) != 2 {
-			log.Println("Invalid key format: " + key)
-			continue
+	return receiver.GetTraceIdsByAccounts([]string{account})
+}
+
+func (receiver *EmulatedTracesRepository) GetTraceIdsByAccounts(accounts []string) ([]string, error) {
+	ctx := context.Background()
+	var traceIDs []string
+	for batch := range slices.Chunk(uniqueKeys(accounts), redisBatchSize) {
+		pipe := receiver.Rdb.Pipeline()
+		cmds := make([]*redis.StringSliceCmd, len(batch))
+		for i, account := range batch {
+			cmds[i] = pipe.ZRevRange(ctx, account, 0, -1)
 		}
-		trace_id := split[0]
-		trace_ids = append(trace_ids, trace_id)
+		if _, err := pipe.Exec(ctx); err != nil {
+			return nil, err
+		}
+		for _, cmd := range cmds {
+			for _, key := range cmd.Val() {
+				id, node, ok := strings.Cut(key, ":")
+				if !ok || strings.Contains(node, ":") {
+					log.Println("Invalid key format: " + key)
+					continue
+				}
+				traceIDs = append(traceIDs, id)
+			}
+		}
 	}
-	return trace_ids, nil
+	return traceIDs, nil
 }
 
 func (receiver *EmulatedTracesRepository) GetActionIdsByAccount(account string) (map[string][]string, error) {

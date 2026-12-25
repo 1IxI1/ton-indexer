@@ -314,7 +314,7 @@ func GetTransactions(c *fiber.Ctx) error {
 // @success		200	{object}	models.TransactionsResponse
 // @failure		400	{object}	models.RequestError
 // @param 	account	query []string false "List of account addresses to get transactions. Can be sent in hex, base64 or base64url form." collectionFormat(multi)
-// @param trace_id query []string false "Find transactions by trace id."
+// @param trace_id query []string false "Find pending transactions by the indexed root transaction hash." collectionFormat(multi)
 // @router			/api/v3/pendingTransactions [get]
 // @security		APIKeyHeader
 // @security		APIKeyQuery
@@ -327,8 +327,8 @@ func GetPendingTransactions(c *fiber.Ctx) error {
 		return models.IndexError{Code: 422, Message: err.Error()}
 	}
 
-	if len(tx_req.Account) == 0 {
-		return models.IndexError{Code: 422, Message: "at least 1 account address required"}
+	if len(tx_req.Account) == 0 && len(tx_req.TraceId) == 0 {
+		return models.IndexError{Code: 422, Message: "account or trace_id should be specified"}
 	}
 
 	if emulatedTracesRepository == nil {
@@ -337,13 +337,15 @@ func GetPendingTransactions(c *fiber.Ctx) error {
 
 	var emulatedContext *crud.EmulatedTracesContext
 	var err error
-	if tx_req.Account != nil {
+	if len(tx_req.Account) > 0 {
 		emulatedContext, err = ContextByAccount(emulatedTracesRepository,
 			tx_req.Account, true, true, false)
-	} else if tx_req.TraceId != nil {
-		emulatedContext, err = ContextByTraces(emulatedTracesRepository, tx_req.TraceId)
 	} else {
-		return models.IndexError{Code: 422, Message: "only one of account, trace_id should be specified"}
+		traceKeys, lookupErr := pool.QueryPendingTraceKeys(tx_req.TraceId, request_settings)
+		if lookupErr != nil {
+			return models.IndexError{Code: 500, Message: lookupErr.Error()}
+		}
+		emulatedContext, err = ContextByTraces(emulatedTracesRepository, traceKeys, tx_req.TraceId)
 	}
 	if err != nil {
 		return err
@@ -2107,22 +2109,16 @@ func ContextByAccount(repository *emulated.EmulatedTracesRepository, accounts []
 		return crud.NewEmptyContext(emulated_only), nil
 	}
 	emulated_context := crud.NewEmptyContext(emulated_only)
-	var trace_ids []string
-	for _, account := range accounts {
-
-		var ids []string
-		var err error
+	indexKeys := make([]string, len(accounts))
+	for i, account := range accounts {
+		indexKeys[i] = account.String()
 		if use_action_index {
-			ids, err = repository.GetTraceIdsByAccount("_aai:" + account.String())
-		} else {
-			ids, err = repository.GetTraceIdsByAccount(account.String())
+			indexKeys[i] = "_aai:" + indexKeys[i]
 		}
-		if err != nil {
-			return nil, err
-		}
-		if ids != nil {
-			trace_ids = append(trace_ids, ids...)
-		}
+	}
+	trace_ids, err := repository.GetTraceIdsByAccounts(indexKeys)
+	if err != nil {
+		return nil, err
 	}
 	raw_traces, err := repository.LoadRawTraces(trace_ids)
 	if err != nil {
@@ -2172,19 +2168,18 @@ func ActionContextByAccount(repository *emulated.EmulatedTracesRepository, accou
 	return emulated_context, nil
 }
 
-func ContextByTraces(repository *emulated.EmulatedTracesRepository, trace_ids []models.HashType) (
+func ContextByTraces(repository *emulated.EmulatedTracesRepository, traceKeys []string, traceIDs []models.HashType) (
 	*crud.EmulatedTracesContext, error) {
-	uniqueKeys := prepareHashes(trace_ids)
-	if len(uniqueKeys) == 0 {
-		return crud.NewEmptyContext(false), nil
-	}
-	raw_traces, err := repository.LoadRawTraces(uniqueKeys)
+	rawTraces, err := repository.LoadRawTraces(traceKeys)
 	if err != nil {
 		return nil, err
 	}
-	emulated_context := crud.NewEmptyContext(false)
-	err = emulated_context.FillFromRawData(raw_traces)
-	return emulated_context, err
+	c := crud.NewEmptyContext(true)
+	if err := c.FillFromRawData(rawTraces); err != nil {
+		return nil, err
+	}
+	c.FilterTracesByIDs(traceIDs)
+	return c, nil
 }
 
 func ContextByExtMsgHash(repository *emulated.EmulatedTracesRepository, ext_msg_hashes []models.HashType) (

@@ -1,25 +1,47 @@
 package crud
 
 import (
-	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
-	"strings"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/parse"
 	"github.com/toncenter/ton-indexer/ton-index-go/index/rowdata"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func (db *DbClient) QueryPendingActions(settings models.RequestSettings, emulatedContext *EmulatedTracesContext, request models.PendingActionsRequest) ([]models.Action, models.AddressBook, models.Metadata, error) {
-	// pending completions are recent -> prefer hot; fall back to the single pool standalone
-	pool := db.Pool
+// Resolve roots and check completions against the same recent history.
+func (db *DbClient) pendingHistory() *pgxpool.Pool {
 	if db.HotPool != nil {
-		pool = db.HotPool
+		return db.HotPool
 	}
-	conn, releaseConn, err := acquireConnForRequest(pool, settings)
+	return db.Pool
+}
+
+// QueryPendingTraceKeys maps root transaction hashes to Redis keys. The root
+// message is visible before a completed trace has a row in traces.
+func (db *DbClient) QueryPendingTraceKeys(traceIDs []models.HashType, settings models.RequestSettings) ([]string, error) {
+	if len(traceIDs) == 0 {
+		return nil, nil
+	}
+	ctx, cancel := requestContext(settings)
+	defer cancel()
+	// History omits msg_hash_norm when it equals the raw external hash.
+	const query = `SELECT COALESCE(msg_hash_norm, msg_hash) FROM messages
+		WHERE tx_hash = ANY($1::tonhash[]) AND tx_hash = trace_id
+		AND direction = 'in' AND source IS NULL AND mc_seqno <= ` + rowdata.FinalizedMC
+	rows, err := db.pendingHistory().Query(ctx, query, traceIDs)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func (db *DbClient) QueryPendingActions(settings models.RequestSettings, emulatedContext *EmulatedTracesContext, request models.PendingActionsRequest) ([]models.Action, models.AddressBook, models.Metadata, error) {
+	conn, releaseConn, err := acquireConnForRequest(db.pendingHistory(), settings)
 	if err != nil {
 		return nil, nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
@@ -69,12 +91,7 @@ func (db *DbClient) QueryPendingActions(settings models.RequestSettings, emulate
 }
 
 func (db *DbClient) QueryPendingTraces(settings models.RequestSettings, emulatedContext *EmulatedTracesContext, request models.PendingTracesRequest) ([]models.Trace, models.AddressBook, models.Metadata, error) {
-	// pending completions are recent -> prefer hot; fall back to the single pool standalone
-	pool := db.Pool
-	if db.HotPool != nil {
-		pool = db.HotPool
-	}
-	conn, releaseConn, err := acquireConnForRequest(pool, settings)
+	conn, releaseConn, err := acquireConnForRequest(db.pendingHistory(), settings)
 	if err != nil {
 		return nil, nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
@@ -99,13 +116,7 @@ func (db *DbClient) QueryPendingTransactions(
 		return nil, nil, models.IndexError{Code: 404, Message: "emulated traces not found"}
 	}
 
-	// read data
-	// pending completions are recent -> prefer hot; fall back to the single pool standalone
-	pool := db.Pool
-	if db.HotPool != nil {
-		pool = db.HotPool
-	}
-	conn, releaseConn, err := acquireConnForRequest(pool, settings)
+	conn, releaseConn, err := acquireConnForRequest(db.pendingHistory(), settings)
 	if err != nil {
 		return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
@@ -116,108 +127,77 @@ func (db *DbClient) QueryPendingTransactions(
 		return nil, nil, models.IndexError{Code: 500, Message: err.Error()}
 	}
 
-	var addr_list []models.AccountAddress
-	for _, t := range txs {
-		addr_list = append(addr_list, t.Account)
-		if t.InMsg != nil {
-			if t.InMsg.Source != nil {
-				addr_list = append(addr_list, *t.InMsg.Source)
-			}
-		}
-		for _, m := range t.OutMsgs {
-			if m.Destination != nil {
-				addr_list = append(addr_list, *m.Destination)
-			}
-		}
-	}
 	releaseConn()
-	book, err := db.QueryAddressBookByAddresses(addr_list, settings)
+	book, err := db.transactionBook(txs, settings)
 	return txs, book, err
 }
 
-func queryCompletedEmulatedTraces(emulatedContext *EmulatedTracesContext,
-	conn *pgxpool.Conn, settings models.RequestSettings) ([]string, error) {
-	external_hash_map := make(map[string]string)
-	trace_external_hashes := make([]string, 0)
-	for traceKey, trace := range emulatedContext.emulatedTraces {
-		if trace.ExternalHash == nil {
-			continue
-		}
-		external_hash_map[string(*trace.ExternalHash)] = traceKey
-		trace_external_hashes = append(trace_external_hashes, fmt.Sprintf("'%s'", *trace.ExternalHash))
+func confirmedByMessage(conn SQLQueryer, settings models.RequestSettings, query string, keys map[string]string) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
 	}
-	if len(trace_external_hashes) > 0 {
-		ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-		defer cancel_ctx()
-		// Only complete traces are stored. Their actions share the history commit.
-		query := fmt.Sprintf(`SELECT DISTINCT M.msg_hash FROM messages M JOIN traces T ON T.trace_id = M.trace_id
-			WHERE M.msg_hash IN (%s) AND M.mc_seqno BETWEEN T.mc_seqno_start AND T.mc_seqno_end
-			AND T.mc_seqno_end <= `+rowdata.FinalizedMC,
-			strings.Join(trace_external_hashes, ","))
-		rows, err := conn.Query(ctx, query)
-		if err != nil {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
-		defer rows.Close()
-		completed_trace_ids_in_db := make([]string, 0)
-		for rows.Next() {
-			var external_hash string
-			if err := rows.Scan(&external_hash); err != nil {
-				return nil, models.IndexError{Code: 500, Message: err.Error()}
-			}
-			completed_trace_ids_in_db = append(completed_trace_ids_in_db, external_hash_map[external_hash])
-		}
-		if err := rows.Err(); err != nil {
-			return nil, models.IndexError{Code: 500, Message: err.Error()}
-		}
-		return completed_trace_ids_in_db, nil
+	ctx, cancel := requestContext(settings)
+	defer cancel()
+	rows, err := conn.Query(ctx, query, slices.Collect(maps.Keys(keys)))
+	if err != nil {
+		return nil, err
 	}
-	return nil, nil
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
+		var hash string
+		err := row.Scan(&hash)
+		return keys[hash], err
+	})
 }
 
-func QueryPendingTransactionsImpl(emulatedContext *EmulatedTracesContext, conn *pgxpool.Conn, settings models.RequestSettings, filterCompletedTransaction bool) ([]models.Transaction, error) {
-	var txs []models.Transaction
-	// find transactions that already present in db
-	if filterCompletedTransaction {
-		// Find fully completed traces
-		completed_traces, err := queryCompletedEmulatedTraces(emulatedContext, conn, settings)
-		if err != nil {
-			return nil, err
+func queryCompletedEmulatedTraces(c *EmulatedTracesContext, conn SQLQueryer, settings models.RequestSettings) ([]string, error) {
+	byExternal := make(map[string]string, len(c.emulatedTraces))
+	for key, trace := range c.emulatedTraces {
+		if trace.ExternalHash != nil {
+			byExternal[string(*trace.ExternalHash)] = key
 		}
-		emulatedContext.RemoveTraces(completed_traces)
+	}
+	// Only complete traces are stored. Their actions share the history commit.
+	const query = `SELECT DISTINCT M.msg_hash FROM messages M JOIN traces T ON T.trace_id = M.trace_id
+		WHERE M.msg_hash = ANY($1::tonhash[]) AND M.mc_seqno BETWEEN T.mc_seqno_start AND T.mc_seqno_end
+		AND T.mc_seqno_end <= ` + rowdata.FinalizedMC
+	return confirmedByMessage(conn, settings, query, byExternal)
+}
+
+func removeConfirmedTransactions(c *EmulatedTracesContext, conn SQLQueryer, settings models.RequestSettings) error {
+	// Each internal message is also an output of its sender. Only its
+	// recipient can be confirmed by finding the incoming message in history.
+	byIncoming := make(map[string]string)
+	for _, txs := range c.emulatedTransactions {
+		for _, tx := range txs {
+			for _, msg := range c.emulatedMessages[string(tx.Hash)] {
+				if msg.Direction == "in" {
+					byIncoming[string(msg.MsgHash)] = string(tx.Hash)
+				}
+			}
+		}
+	}
+	const query = `SELECT msg_hash FROM messages WHERE msg_hash = ANY($1::tonhash[])
+		AND direction = 'in' AND mc_seqno <= ` + rowdata.FinalizedMC
+	confirmed, err := confirmedByMessage(conn, settings, query, byIncoming)
+	if err != nil {
+		return err
+	}
+	c.RemoveTransactions(confirmed)
+	return nil
+}
+
+func QueryPendingTransactionsImpl(emulatedContext *EmulatedTracesContext, conn SQLQueryer, settings models.RequestSettings, filterCompletedTransaction bool) ([]models.Transaction, error) {
+	var txs []models.Transaction
+	if filterCompletedTransaction {
+		completed, err := queryCompletedEmulatedTraces(emulatedContext, conn, settings)
+		if err != nil {
+			return nil, models.IndexError{Code: 500, Message: err.Error()}
+		}
+		emulatedContext.RemoveTraces(completed)
 
 		// Filter partially completed traces
-		var msg_hashes []string
-		msg_hash_to_tx := make(map[string]string)
-		for _, msgs := range emulatedContext.emulatedMessages {
-			for _, msg := range msgs {
-				msg_hash_to_tx[string(msg.MsgHash)] = string(msg.TxHash)
-				msg_hashes = append(msg_hashes, fmt.Sprintf("'%s'", msg.MsgHash))
-			}
-		}
-		if len(msg_hashes) > 0 {
-			msg_hashes_in := strings.Join(msg_hashes, ",")
-			query := fmt.Sprintf(`select msg_hash from messages where msg_hash in (%s) and direction = 'in' and mc_seqno <= `+rowdata.FinalizedMC, msg_hashes_in)
-			var present_msg_hashes []string
-			ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
-			defer cancel_ctx()
-			rows, err := conn.Query(ctx, query)
-			if err != nil {
-				return nil, models.IndexError{Code: 500, Message: err.Error()}
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var s string
-				if err := rows.Scan(&s); err != nil {
-					return nil, models.IndexError{Code: 500, Message: err.Error()}
-				}
-				present_msg_hashes = append(present_msg_hashes, s)
-			}
-			var tx_hashes_to_remove []string
-			for _, msg_hash := range present_msg_hashes {
-				tx_hashes_to_remove = append(tx_hashes_to_remove, msg_hash_to_tx[msg_hash])
-			}
-			emulatedContext.RemoveTransactions(tx_hashes_to_remove)
+		if err := removeConfirmedTransactions(emulatedContext, conn, settings); err != nil {
+			return nil, models.IndexError{Code: 500, Message: err.Error()}
 		}
 	}
 	txs_map := map[models.HashType]int{}
@@ -265,7 +245,7 @@ func QueryPendingTransactionsImpl(emulatedContext *EmulatedTracesContext, conn *
 	return txs, nil
 }
 
-func queryPendingTracesImpl(emulatedContext *EmulatedTracesContext, conn *pgxpool.Conn, settings models.RequestSettings, request models.PendingTracesRequest) ([]models.Trace, []models.AccountAddress, error) {
+func queryPendingTracesImpl(emulatedContext *EmulatedTracesContext, conn SQLQueryer, settings models.RequestSettings, request models.PendingTracesRequest) ([]models.Trace, []models.AccountAddress, error) {
 	traces := []models.Trace{}
 	completed_traces, err := queryCompletedEmulatedTraces(emulatedContext, conn, settings)
 	if err != nil {

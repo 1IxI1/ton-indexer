@@ -238,11 +238,12 @@ type blockId struct {
 	Seqno     uint32 `msgpack:"seqno"`
 }
 type Trace struct {
-	TraceId      *string
-	ExternalHash string
-	Nodes        []TraceNode
-	Classified   bool
-	Actions      []Action
+	TraceId            *string
+	ExternalHash       string
+	Nodes              []TraceNode
+	Classified         bool
+	Actions            []Action
+	DepthLimitExceeded bool
 }
 
 type TraceNode struct {
@@ -469,11 +470,12 @@ func ConvertHSet(traceHash map[string]string, traceKey string) (Trace, error) {
 	}
 	_, has_actions := traceHash["actions"]
 	return Trace{
-		TraceId:      traceId,
-		ExternalHash: rootNodeId,
-		Nodes:        txs,
-		Classified:   has_actions,
-		Actions:      actions,
+		TraceId:            traceId,
+		ExternalHash:       rootNodeId,
+		Nodes:              txs,
+		Classified:         has_actions,
+		Actions:            actions,
+		DepthLimitExceeded: traceHash["depth_limit_exceeded"] == "1",
 	}, nil
 }
 
