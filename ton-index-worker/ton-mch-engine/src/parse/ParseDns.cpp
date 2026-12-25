@@ -81,9 +81,6 @@ td::Result<Value> account_id_of(Value addr) {
 
 }  // namespace
 
-// DNSText chunk walk (intentional): every chunk's length+text
-// is read from the SAME value slice; the first extra chunk consumes one of
-// ITS refs into a dead variable; a third chunk always fails the parse.
 td::Result<Value> parse_change_dns(const td::Ref<vm::Cell> &body) {
   TRY_RESULT(ctx, open_body(body));
   auto &cs = ctx.cs;
@@ -139,29 +136,25 @@ td::Result<Value> parse_change_dns(const td::Ref<vm::Cell> &body) {
       }
       int chunks = static_cast<int>(vs.fetch_ulong(8));
       std::string dns_text;
-      bool value_slice_is_cell = false;
       while (chunks > 0) {
         if (!vs.have(8)) {
           return td::Status::Error("dns: chunk len underflow");
         }
         int len = static_cast<int>(vs.fetch_ulong(8));
         TRY_RESULT(chunk, fetch_bytes_str(vs, len));
-        if (!valid_utf8(chunk)) {
-          return td::Status::Error("dns: chunk not utf-8");
-        }
         dns_text += chunk;
         chunks--;
         if (chunks > 0) {
-          if (value_slice_is_cell) {
-            // A Cell has no load_ref; this path always fails.
-            return td::Status::Error("dns: load_ref on a cell");
-          }
           if (vs.size_refs() == 0) {
             return td::Status::Error("dns: chunk ref missing");
           }
-          vs.fetch_ref();  // consumed into the dead value_slice variable
-          value_slice_is_cell = true;
+          TRY_RESULT(next, open_ref_cell(vs.fetch_ref()));
+          vs = std::move(next);
         }
+      }
+      // TextChunks split the byte stream and can divide a UTF-8 code point.
+      if (!valid_utf8(dns_text)) {
+        return td::Status::Error("dns: text not utf-8");
       }
       vf.emplace_back("schema", Value::make_str("DNSText"));
       vf.emplace_back("dns_text", Value::make_str(std::move(dns_text)));

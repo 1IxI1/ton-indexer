@@ -14,6 +14,7 @@ std::string ClassifyStats::format() const {
          " miss=" + std::to_string(lookups.misses) +
          " miss_by_kind={" + format_counts(lookups.misses_by_kind) + "}" +
          " tier2_hit_by_kind={" + format_counts(lookups.tier2_hits_by_kind) + "}" +
+         " tier1_memo_hits=" + std::to_string(lookups.tier1_memo_hits) +
          " tier2_rate=" +
          std::to_string(resolved ? 100 * lookups.tier2_hits / resolved : 0) +
          "%}" +
@@ -89,7 +90,8 @@ ClassifyRun classify(
   TieredLookupSource src(&interfaces, std::move(hook), &status_stable_accounts);
 
   ClassifyRun result;
-  result.classified = classify_schema_trace(prep, trace_id, txs, src, network_global_id);
+  result.classified = classify_schema_trace(prep, trace_id, txs, src, network_global_id,
+                                            ActionDataMode::encoded_only);
   result.stats = {src.stats(), tier2.stats()};
   return result;
 }

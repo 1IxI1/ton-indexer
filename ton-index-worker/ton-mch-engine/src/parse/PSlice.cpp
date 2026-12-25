@@ -347,13 +347,11 @@ std::optional<std::string> ton_transfer_comment(const td::Ref<vm::Cell> &body) {
   }
   auto op = static_cast<td::uint32>(cs.fetch_ulong(32));
   bool encrypted = op == 0x2167da4b;
-  if (!(cs.size() >= 8 && cs.size() % 8 == 0 &&
-        (cs.size_refs() == 0 || cs.size_refs() == 1))) {
-    return std::nullopt;
-  }
+  // The first byte can be in a reference immediately after the opcode.
+  // load_snake_bytes checks alignment and the single-ref rule on every link.
   auto r = load_snake_bytes(cs);
-  if (r.is_error()) {
-    return std::nullopt;  // snake-load errors are swallowed
+  if (r.is_error() || r.ok().empty()) {
+    return std::nullopt;
   }
   std::string bytes = r.move_as_ok();
   if (encrypted) {

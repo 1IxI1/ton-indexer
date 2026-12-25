@@ -193,6 +193,9 @@ struct SchemaClassifyResult {
   Action rescue;  // Built from schema transactions before classification.
 };
 
+// Diagnostics render Action::data. Writers only need the validated payload.
+enum class ActionDataMode { expanded, encoded_only };
+
 // Trace-independent run prep computed once from the matcher table: the runnable
 // matcher set, the SKIP table (name -> reason, sorted), the generated build-fn
 // map, the generated where_expr table the walker evaluates, and the union of
@@ -225,7 +228,8 @@ ClassifyResult classify_trace(TraceContext &ctx, const std::vector<CompiledMatch
 SchemaClassifyResult classify_schema_trace(
     const MchEnginePrep &prep, const std::string &trace_id,
     const std::vector<schema::Transaction> &txs, TieredLookupSource &src,
-    std::optional<std::int32_t> network_global_id = std::nullopt);
+    std::optional<std::int32_t> network_global_id = std::nullopt,
+    ActionDataMode data_mode = ActionDataMode::expanded);
 
 std::string exception_message(std::exception_ptr error);
 std::string exception_message(std::exception_ptr error, bool prefix_exception);

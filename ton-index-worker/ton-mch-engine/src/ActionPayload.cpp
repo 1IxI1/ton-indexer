@@ -167,7 +167,9 @@ std::string encode_action_payload(const Action &action) {
   else pk.pack_map(0);
   return std::string(buffer.data(), buffer.size());
 }
-std::string action_payload_bytes(const Action &action) {
-  return action.encoded_payload.empty() ? encode_action_payload(action) : action.encoded_payload;
+
+ActionPayloadBytes action_payload_bytes(const Action &action) {
+  if (!action.encoded_payload.empty()) return {action.encoded_payload, {}};
+  return {{}, encode_action_payload(action)};
 }
 }  // namespace mch

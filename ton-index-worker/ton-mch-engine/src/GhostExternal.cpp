@@ -21,7 +21,6 @@
 
 #include "common/refint.h"
 #include "td/utils/base64.h"
-#include "vm/boc.h"
 #include "vm/cellslice.h"
 
 #include <cstdint>
@@ -253,9 +252,7 @@ std::size_t synthesize_ghost_children(EventTree &tree, EventNode *root) {
   const Message *ext = root->msg;
   const Transaction *tx = root->tx;
   if (ext == nullptr || !ext->content || tx == nullptr) return 0;
-  auto r_raw = td::base64_decode(td::Slice(ext->content->body));
-  if (r_raw.is_error()) return 0;
-  auto r_cell = vm::std_boc_deserialize(r_raw.move_as_ok());
+  auto r_cell = ext->content->load_cell();
   if (r_cell.is_error()) return 0;
 
   std::size_t added = 0;
@@ -270,9 +267,7 @@ std::size_t synthesize_ghost_children(EventTree &tree, EventNode *root) {
       root->children.resize(root->children.size() - added);
       return 0;
     }
-    auto r_boc = td_boc_serialize(p.body);
-    if (r_boc.is_error()) continue;
-    std::string body_hash = td::base64_encode(p.body->get_hash().as_slice());
+    if (p.body.is_null()) continue;
 
     auto m = std::make_unique<Message>();
     // These messages were never sent, so they have no hash. Mint
@@ -295,9 +290,7 @@ std::size_t synthesize_ghost_children(EventTree &tree, EventNode *root) {
     // Provably the tx the ghost hangs off (to_tree took it from this same
     // non-const Trace); const only because EventNode holds tx read-only.
     m->tx = const_cast<Transaction *>(tx);
-    // MsgContent::body is a base64 BOC by contract (block_body / the leaf comment
-    // parse both base64_decode it), td_boc_serialize hands back RAW bytes.
-    m->content = MsgContent{body_hash, td::base64_encode(td::Slice(r_boc.ok()))};
+    m->content.emplace().cell = p.body;
 
     auto n = std::make_unique<EventNode>();
     n->msg = m.get();

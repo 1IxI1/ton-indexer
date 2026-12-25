@@ -388,8 +388,8 @@ int run_action_payload_dump(const std::vector<std::string> &paths, const std::st
     view.trace_id = ctx.trace.trace_id;
     view.nodes.resize(1);
     view.nodes.front().finality = EmuFinality::finalized;
-    for (const auto &action : actions) {
-      const auto payload = action_payload_bytes(action);
+    for (auto &action : actions) {
+      action.encoded_payload = encode_action_payload(action);
       const auto wire = serialize_redis_actions({action}, view);
       td::JsonBuilder builder;
       {
@@ -397,7 +397,7 @@ int run_action_payload_dump(const std::vector<std::string> &paths, const std::st
         line("fixture_id", fs::path(fixture).stem().string());
         line("action_id", action.action_id)("type", action.type);
         line("data", td::JsonRaw(action_data_json(action)));
-        line("payload_hex", td::hex_encode(payload));
+        line("payload_hex", td::hex_encode(action.encoded_payload));
         line("wire_hex", td::hex_encode(wire));
       }
       output << builder.string_builder().as_cslice().str() << '\n';

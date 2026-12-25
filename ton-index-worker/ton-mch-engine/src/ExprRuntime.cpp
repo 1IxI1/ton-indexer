@@ -312,7 +312,9 @@ Value out_message_record(const Message &m) {
     return n ? Value::make_int64(*n) : Value::null();
   };
   Value body_hash = Value::null();
-  if (m.content && !m.content->body.empty() && !m.content->hash.empty()) {
+  if (m.content && m.content->cell.not_null()) {
+    body_hash = Value::make_bytes(m.content->cell->get_hash().as_slice().str());
+  } else if (m.content && !m.content->body.empty() && !m.content->hash.empty()) {
     auto r_raw = td::base64_decode(td::Slice(m.content->hash));
     if (r_raw.is_ok()) {
       body_hash = Value::make_bytes(r_raw.move_as_ok());
@@ -767,9 +769,7 @@ EvalResult rt_builtin_state_init(const Value &x) {
       !b->event_nodes.front()->msg->init_state) {
     return rt_ok(Value::null());
   }
-  auto r_raw = td::base64_decode(td::Slice(b->event_nodes.front()->msg->init_state->body));
-  if (r_raw.is_error()) return rt_ok(Value::null());
-  auto r_root = vm::std_boc_deserialize(r_raw.move_as_ok());
+  auto r_root = b->event_nodes.front()->msg->init_state->load_cell();
   if (r_root.is_error()) return rt_ok(Value::null());
   auto r_slice = open_ref_cell(r_root.move_as_ok());
   if (r_slice.is_error()) return rt_ok(Value::null());

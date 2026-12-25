@@ -2,8 +2,6 @@
 
 #include "TraceModel.h"
 
-#include "td/utils/base64.h"
-#include "vm/boc.h"
 #include "vm/cellslice.h"
 
 namespace mch {
@@ -29,9 +27,7 @@ bool is_gasless_request_opcode(std::uint32_t opcode) {
 
 std::optional<std::uint32_t> get_tg_wallet_request_opcode(const Message *message) {
   if (message == nullptr || !message->content) return std::nullopt;
-  auto r_raw = td::base64_decode(td::Slice(message->content->body));
-  if (r_raw.is_error()) return std::nullopt;
-  auto r_cell = vm::std_boc_deserialize(r_raw.move_as_ok());
+  auto r_cell = message->content->load_cell();
   if (r_cell.is_error()) return std::nullopt;
   try {
     bool special = false;

@@ -23,8 +23,7 @@ td::Result<td::Ref<vm::Cell>> block_body_cell(const Block *b) {
       !b->event_nodes.front()->msg->content) {
     return td::Status::Error("block has no message body");
   }
-  TRY_RESULT(raw, td::base64_decode(td::Slice(b->event_nodes.front()->msg->content->body)));
-  return vm::std_boc_deserialize(raw);
+  return b->event_nodes.front()->msg->content->load_cell();
 }
 
 // First type whose parser succeeds wins; parser failures try the next

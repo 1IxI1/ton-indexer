@@ -26,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <variant>
 
@@ -187,18 +188,17 @@ bool try_build(const CompiledMatcher &m, const BuildFn &fn, Block *block,
 // loop must see appends because it re-scans promoted markers.
 void unwind_markers(std::vector<Block *> &blocks, const char *btype) {
   std::set<Block *> visited;
+  std::vector<Block *> queue;
   for (std::size_t i = 0; i < blocks.size(); i++) {  // index loop: sees appends
-    std::deque<Block *> queue(blocks[i]->children_blocks.begin(),
-                              blocks[i]->children_blocks.end());
-    while (!queue.empty()) {
-      Block *child = queue.front();
-      queue.pop_front();
-      if (child->btype == btype && visited.count(child) == 0) {
+    if (blocks[i]->children_blocks.empty()) continue;
+    queue = blocks[i]->children_blocks;
+    for (std::size_t j = 0; j < queue.size(); ++j) {
+      Block *child = queue[j];
+      if (visited.insert(child).second && child->btype == btype) {
         blocks.push_back(child);
       } else {
         for (Block *c : child->children_blocks) queue.push_back(c);
       }
-      visited.insert(child);
     }
   }
 }
@@ -224,16 +224,30 @@ void unwind_dns_claims(std::vector<Block *> &spine) {
   }
 }
 
+// The leaf-only and ghost fallbacks can produce markers but no protocol pairs.
+void unwind_leaf_markers(std::vector<Block *> &spine, const BlockArena &arena) {
+  if (arena.has_contract_deploy) unwind_markers(spine, mch::btype::kContractDeploy);
+  if (arena.has_gasless_request) unwind_markers(spine, mch::btype::kGaslessRequest);
+}
+
 // Order is load-bearing: V1 merge before V2 pairing, markers unwound last.
 void run_post_processors(std::vector<Block *> &spine, BlockArena &arena,
-                         std::set<Block *> &removed) {
-  post_process_dedust_liquidity(spine, removed);
-  post_process_dedust_v2_liquidity(spine, removed);
-  post_process_stonfi_v2_liquidity(spine, arena, removed);
-  unwind_nft_mints(spine);
-  unwind_dns_claims(spine);
-  unwind_markers(spine, mch::btype::kContractDeploy);
-  unwind_markers(spine, mch::btype::kGaslessRequest);
+                         std::set<Block *> &removed,
+                         const std::unordered_set<std::string_view> &types) {
+  if (types.contains(btype::kDedustDepositLiquidityPartial) &&
+      types.contains(btype::kDedustDepositLiquidity)) {
+    post_process_dedust_liquidity(spine, removed);
+  }
+  if (types.contains(btype::kDedustV2DepositLiquidityPartial) &&
+      types.contains(btype::kDedustV2DepositLiquidity)) {
+    post_process_dedust_v2_liquidity(spine, removed);
+  }
+  if (types.contains(btype::kDexDepositLiquidity)) {
+    post_process_stonfi_v2_liquidity(spine, arena, removed);
+  }
+  if (types.contains(btype::kTonstakersWithdrawRequest)) unwind_nft_mints(spine);
+  if (types.contains(btype::kDnsClaim)) unwind_dns_claims(spine);
+  unwind_leaf_markers(spine, arena);
 }
 
 // A spine block becomes a row unless it is the root wrapper, an `empty`
@@ -318,7 +332,7 @@ void link_gasless_parents(std::vector<ActionRow> &rows) {
 
 // Filter and recursively serialize action rows.
 std::vector<ActionRow> serialize_rows(const std::vector<Block *> &blocks,
-                                      const std::string &parent_id) {
+                                      const std::string &parent_id, bool has_gasless = false) {
   std::vector<ActionRow> out;
   std::set<std::string> ids;
   for (Block *b : blocks) {
@@ -346,7 +360,7 @@ std::vector<ActionRow> serialize_rows(const std::vector<Block *> &blocks,
       out.push_back(std::move(c));
     }
   }
-  if (parent_id.empty()) link_gasless_parents(out);  // top-level call only
+  if (has_gasless) link_gasless_parents(out);  // top-level call only
   return out;
 }
 
@@ -358,11 +372,10 @@ std::vector<ActionRow> basic_classify_fallback(TraceContext &ctx) {
     Block *root = init_block(ctx.arena, ctx.tree.root);
     Block *wrap = wrap_root(ctx.arena, root);
     std::vector<Block *> spine = collect_spine(wrap);
-    std::set<Block *> removed;
-    run_post_processors(spine, ctx.arena, removed);
+    unwind_leaf_markers(spine, ctx.arena);
     // Recursive serialization; basic btypes are all v1_ops, so recursion
     // normally has no additional rows.
-    out = serialize_rows(spine, "");
+    out = serialize_rows(spine, "", ctx.arena.has_gasless_request);
   } catch (...) {
     out.clear();  // fallback returns empty on any exception
   }
@@ -400,8 +413,7 @@ std::vector<ActionRow> ghost_external_rows(TraceContext &ctx, const LookupSource
       }
     }
     std::vector<Block *> spine = collect_spine(wrapper);
-    std::set<Block *> removed;
-    run_post_processors(spine, ctx.arena, removed);
+    unwind_leaf_markers(spine, ctx.arena);
     // Flat: apply the row filter directly, so a ghost row never recurses
     // into children and never carries parent_action_id.
     for (Block *sb : spine) {
@@ -485,7 +497,8 @@ ClassifyResult classify_trace(TraceContext &ctx, const std::vector<CompiledMatch
   // after each matcher. Consumed blocks are never removed, so a skip only
   // fires when the traversal provably matches nothing.
   std::unordered_set<std::uint32_t> inv_opcodes;
-  std::unordered_set<std::string> inv_btypes;
+  // Block types are immutable and owned by the arena for this entire walk.
+  std::unordered_set<std::string_view> inv_btypes;
   for (Block *b : collect_spine(wrapper)) {
     inv_btypes.insert(b->btype);
     if (b->opcode) inv_opcodes.insert(*b->opcode);
@@ -542,7 +555,7 @@ ClassifyResult classify_trace(TraceContext &ctx, const std::vector<CompiledMatch
 
     std::vector<Block *> spine = collect_spine(wrapper);
     std::set<Block *> removed;
-    run_post_processors(spine, ctx.arena, removed);
+    run_post_processors(spine, ctx.arena, removed, inv_btypes);
     for (CoreAction &a : pending) {
       if (!removed.count(a.produced)) result.actions.push_back(std::move(a));
     }
@@ -550,7 +563,7 @@ ClassifyResult classify_trace(TraceContext &ctx, const std::vector<CompiledMatch
     // matcher consumed is off the spine unless its consumer's btype is
     // outside v1_ops, in which case recursion brings it back as a child row;
     // a leaf no matcher consumed emits a basic row.
-    result.action_rows = serialize_rows(spine, "");
+    result.action_rows = serialize_rows(spine, "", ctx.arena.has_gasless_request);
   } catch (...) {
     auto [reason, category] = exception_failure(std::current_exception(), false);
     result.failure = true;
@@ -572,7 +585,7 @@ ClassifyResult classify_trace(TraceContext &ctx, const std::vector<CompiledMatch
 SchemaClassifyResult classify_schema_trace(
     const MchEnginePrep &prep, const std::string &trace_id,
     const std::vector<schema::Transaction> &txs, TieredLookupSource &src,
-    std::optional<std::int32_t> network_global_id) {
+    std::optional<std::int32_t> network_global_id, ActionDataMode data_mode) {
   SchemaClassifyResult result;
   result.rescue = create_unknown_action(trace_id, txs);
   if (txs.size() == 1 &&
@@ -617,6 +630,7 @@ SchemaClassifyResult classify_schema_trace(
         }
         scrub_arena_refs(action);
         action.encoded_payload = encode_action_payload(action);
+        if (data_mode == ActionDataMode::encoded_only) action.data = Value::null();
       } catch (const std::runtime_error &error) {
         ++result.skipped_payload_actions;
         if (!result.failure_reason.empty()) result.failure_reason += "; ";

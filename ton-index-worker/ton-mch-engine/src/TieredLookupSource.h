@@ -50,9 +50,11 @@ class TieredLookupSource : public LookupSource {
     // gap (a kind with no tier-1 source) from a real resolution failure. Only
     // missed kinds get an entry, and the values sum to `misses` exactly.
     std::map<std::string, std::size_t> misses_by_kind;
+    std::size_t tier1_memo_hits{0};  // subset of tier1_hits served without conversion
 
     LookupStats &operator+=(const LookupStats &other) {
       tier1_hits += other.tier1_hits;
+      tier1_memo_hits += other.tier1_memo_hits;
       tier2_hits += other.tier2_hits;
       misses += other.misses;
       for (const auto &[kind, count] : other.tier2_hits_by_kind) {
@@ -74,13 +76,17 @@ class TieredLookupSource : public LookupSource {
   static Value iface_value(const std::string &kind, const schema::BlockchainInterfaceV2 &iface);
 
  private:
-  // Tier-1 resolve from account_interfaces_. nullopt means no map entry; an
-  // engaged null Value means the entry has no matching kind.
+  // nullopt routes to tier 2. An engaged null Value is a definitive miss
+  // for a status-stable account present in the interface map.
   std::optional<Value> tier1(const std::string &kind, const std::string &addr) const;
 
   const InterfaceMap *account_interfaces_;
   Tier2Hook tier2_;
   const StableAddressSet *status_stable_accounts_;
+  // One source per trace. Cache only the tier-1 decision; the hook owns its
+  // own memoization and still sees every lookup routed to it.
+  using AddressMemo = std::unordered_map<std::string, std::optional<Value>>;
+  mutable std::map<std::string, AddressMemo> tier1_memo_;
   mutable LookupStats stats_;  // fetch() is const; counters are telemetry
 };
 

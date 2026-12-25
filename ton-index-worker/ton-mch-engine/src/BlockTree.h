@@ -167,6 +167,9 @@ struct Block {
 // Owns every Block; blocks reference each other by raw pointer.
 struct BlockArena {
   std::vector<std::unique_ptr<Block>> blocks;
+  // Leaf side effects can be buried under merges, outside the spine inventory.
+  bool has_contract_deploy{false};
+  bool has_gasless_request{false};
 
   Block *make(std::string btype) {
     blocks.push_back(std::make_unique<Block>());

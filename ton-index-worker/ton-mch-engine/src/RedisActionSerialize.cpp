@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mch {
@@ -28,7 +29,7 @@ void pack_text(Packer &pk, const std::string &s) {
   pk.pack_str_body(s.data(), n);
 }
 
-void pack_binary(Packer &pk, const std::string &s) {
+void pack_binary(Packer &pk, std::string_view s) {
   const auto n = static_cast<std::uint32_t>(s.size());
   pk.pack_bin(n);
   pk.pack_bin_body(s.data(), n);

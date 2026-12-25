@@ -4,13 +4,12 @@
 #include "WalletRequest.h"
 #include "btypes_gen.h"
 
-#include "td/utils/base64.h"
-#include "vm/boc.h"
 #include "vm/cellslice.h"
 
 #include <algorithm>
 #include <deque>
 #include <limits>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -38,11 +37,7 @@ LeafCommentInfo leaf_comment_info(const EventNode *node) {
   if (msg == nullptr || !msg->content) {
     return info;
   }
-  auto r_raw = td::base64_decode(td::Slice(msg->content->body));
-  if (r_raw.is_error()) {
-    return info;
-  }
-  auto r_cell = vm::std_boc_deserialize(r_raw.move_as_ok());
+  auto r_cell = msg->content->load_cell();
   if (r_cell.is_error()) {
     return info;
   }
@@ -65,19 +60,16 @@ LeafCommentInfo leaf_comment_info(const EventNode *node) {
 
 EventTree to_tree(const Trace &trace) {
   EventTree tree;
-  if (trace.transactions.empty()) {
+  const auto &txs = trace.transactions;
+  if (txs.empty()) {
     return tree;
   }
 
-  std::vector<const Transaction *> sorted;
-  for (const auto &tx : trace.transactions) {
-    sorted.push_back(tx.get());
-  }
-  std::stable_sort(sorted.begin(), sorted.end(),
-                   [](const Transaction *a, const Transaction *b) { return a->lt > b->lt; });
-
-  std::unordered_map<std::string, std::string> msg_tx;   // in-msg hash -> owning tx hash
-  std::unordered_map<std::string, EventNode *> tx_nodes;  // tx hash -> node
+  // Both hash keys are owned by the immutable trace.
+  std::unordered_map<std::string_view, EventNode *> msg_nodes, tx_nodes;
+  msg_nodes.reserve(txs.size());
+  tx_nodes.reserve(txs.size());
+  tree.nodes.reserve(txs.size());
 
   auto make_node = [&tree](const Message *msg, const Transaction *tx, bool tick_tock) {
     tree.nodes.push_back(std::make_unique<EventNode>());
@@ -88,10 +80,9 @@ EventTree to_tree(const Trace &trace) {
     return n;
   };
 
-  for (const auto *tx : sorted) {
-    if (tx_nodes.count(tx->hash) != 0) {
-      continue;
-    }
+  auto visit = [&](const Transaction *tx) {
+    auto [slot, inserted] = tx_nodes.try_emplace(tx->hash, nullptr);
+    if (!inserted) return slot->second;
     const Message *in_msg = nullptr;
     for (const auto &m : tx->messages) {
       if (m->direction == "in") {
@@ -99,11 +90,9 @@ EventTree to_tree(const Trace &trace) {
         break;
       }
     }
-    if (in_msg != nullptr) {
-      msg_tx[in_msg->msg_hash] = tx->hash;
-    }
     EventNode *node = make_node(in_msg, tx, tx->descr == "tick_tock");
-    tx_nodes[tx->hash] = node;
+    slot->second = node;
+    if (in_msg != nullptr) msg_nodes[in_msg->msg_hash] = node;
 
     for (const auto &m : tx->messages) {
       if (m->direction != "out") {
@@ -115,9 +104,9 @@ EventTree to_tree(const Trace &trace) {
         leaf->parent = node;
         node->children.push_back(leaf);
       } else {
-        auto it = msg_tx.find(m->msg_hash);
-        if (it != msg_tx.end()) {
-          EventNode *child = tx_nodes[it->second];
+        auto it = msg_nodes.find(m->msg_hash);
+        if (it != msg_nodes.end()) {
+          EventNode *child = it->second;
           child->parent = node;
           node->children.push_back(child);
         }
@@ -125,9 +114,29 @@ EventTree to_tree(const Trace &trace) {
         // (partial traces are legal input); counted via `unlinked` below.
       }
     }
-  }
+    return node;
+  };
 
-  EventNode *root = tx_nodes[sorted.back()->hash];
+  // The payload buffer supplies ascending LT. Visit groups from the end,
+  // retaining input order within each tie, including the minimum-LT group
+  // whose last transaction determines the root candidate.
+  EventNode *root = nullptr;
+  if (std::is_sorted(txs.begin(), txs.end(),
+                     [](const auto &a, const auto &b) { return a->lt < b->lt; })) {
+    for (std::size_t end = txs.size(); end > 0;) {
+      std::size_t begin = end - 1;
+      while (begin > 0 && txs[begin - 1]->lt == txs[begin]->lt) --begin;
+      for (std::size_t i = begin; i < end; ++i) root = visit(txs[i].get());
+      end = begin;
+    }
+  } else {
+    std::vector<const Transaction *> sorted;
+    sorted.reserve(txs.size());
+    for (const auto &tx : txs) sorted.push_back(tx.get());
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const Transaction *a, const Transaction *b) { return a->lt > b->lt; });
+    for (const auto *tx : sorted) root = visit(tx);
+  }
   while (root->parent != nullptr) {
     root = root->parent;
   }
@@ -469,6 +478,7 @@ Block *make_leaf_block(BlockArena &arena, const EventNode *node) {
     // Marker on the relayed request; the wallet's own sends stay separate.
     if (msg != nullptr && msg->source && op && is_gasless_request_opcode(*op)) {
       Block *gasless = arena.make(mch::btype::kGaslessRequest);
+      arena.has_gasless_request = true;
       gasless->failed = node_failed(node);
       gasless->data = leaf_data(mch::btype::kGaslessRequest, node, std::nullopt);
       init_leaf(gasless, node);
@@ -482,6 +492,7 @@ Block *make_leaf_block(BlockArena &arena, const EventNode *node) {
   if (!node->is_tick_tock && tx != nullptr && tx->end_status == "active" &&
       tx->orig_status != "active" && tx->orig_status != "frozen") {
     Block *deploy = arena.make(mch::btype::kContractDeploy);
+    arena.has_contract_deploy = true;
     deploy->opcode = node->opcode();  // stored opcode, not the recovered one
     deploy->failed = node_failed(node);
     deploy->data = leaf_data(mch::btype::kContractDeploy, node, node->opcode());

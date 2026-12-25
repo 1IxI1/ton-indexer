@@ -25,6 +25,13 @@
 
 namespace mch {
 
+td::Result<td::Ref<vm::Cell>> MsgContent::load_cell() const {
+  if (cell.not_null()) return cell;
+  if (body.empty()) return td::Status::Error("empty message BOC");
+  TRY_RESULT(raw, td::base64_decode(td::Slice(body)));
+  return vm::std_boc_deserialize(raw);
+}
+
 // Merge handwritten and ABI-generated parsers by key. Duplicate keys map to a
 // null parser so dispatch fails closed; startup validation reports their names.
 namespace {

@@ -1,9 +1,12 @@
 // Classify-core gate: topology guards, fallback and owned schema outcomes.
 #include "ClassifyCoreTest.h"
 
+#include "ActionJson.h"
+#include "ActionPayload.h"
 #include "BlockTree.h"
 #include "BuildDriver.h"
 #include "CelldbTier2Lookup.h"
+#include "Classify.h"
 #include "ClassifyCore.h"
 #include "ExprRuntime.h"
 #include "EnginePrep.h"
@@ -16,7 +19,9 @@
 #include "TieredLookupSource.h"
 #include "IrTables.h"
 #include "TraceModel.h"
+#include "WalletRequest.h"
 #include "fixtures/FixtureLookupSource.h"
+#include "host/HostCommon.h"
 
 #include "td/utils/base64.h"
 #include "td/utils/misc.h"
@@ -32,6 +37,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -241,6 +247,10 @@ void test_payload_encode_failure_skips_one_action() {
     }
   }
   check("payload_failure/unknown_on_wire", unknown_wire);
+  const auto rescue_payload = action_payload_bytes(bad.rescue);
+  check("payload_failure/rescue_empty_map",
+        std::string_view(rescue_payload) == std::string_view("\x01\x80", 2) &&
+            action_data_json(bad.rescue) == "{}");
 
   schema::Transaction child = tx;
   child.hash.data()[31] = 3;
@@ -525,6 +535,128 @@ bool field_num(const Block *block, const char *name, std::int64_t want) {
   const Value *value = block != nullptr ? block->data.field(name) : nullptr;
   return value != nullptr && value->num.not_null() &&
          value->num->to_dec_string() == std::to_string(want);
+}
+
+void test_referenced_comments() {
+  for (const std::string text : {"approve", "d", "w"}) {
+    auto tail = vm::CellBuilder().store_bytes(text).finalize();
+    auto ref = vm::CellBuilder().store_zeroes(32).store_ref(tail).finalize();
+    check("comment/ref/" + text, ton_transfer_comment(ref) == text &&
+                                     ton_transfer_comment(comment_body(text)) == text);
+  }
+  auto tail = vm::CellBuilder().store_bytes("ove").finalize();
+  auto head = vm::CellBuilder().store_bytes("appr").store_ref(tail).finalize();
+  auto split = vm::CellBuilder().store_zeroes(32).store_ref(head).finalize();
+  check("comment/split", ton_transfer_comment(split) == "approve");
+  auto encrypted = vm::CellBuilder().store_long(0x2167da4b, 32).store_ref(head).finalize();
+  check("comment/encrypted_ref", ton_transfer_comment(encrypted) == td::base64_encode("approve"));
+  auto fork = vm::CellBuilder().store_zeroes(32).store_ref(head).store_ref(tail).finalize();
+  check("comment/empty_and_fork", !ton_transfer_comment(comment_body("")) && !ton_transfer_comment(fork));
+}
+
+void test_dns_text_chunks() {
+  auto body = [](const std::vector<std::string> &chunks, bool missing = false) {
+    td::Ref<vm::Cell> next;
+    for (std::size_t i = chunks.size(); i-- > 0;) {
+      vm::CellBuilder chunk;
+      if (i == 0) chunk.store_long(0x1eda, 16).store_long(chunks.size() + missing, 8);
+      chunk.store_long(chunks[i].size(), 8).store_bytes(chunks[i]);
+      if (next.not_null()) chunk.store_ref(next);
+      next = chunk.finalize();
+    }
+    return vm::CellBuilder().store_long(0x4eb1f0f9, 32).store_zeroes(64 + 256)
+        .store_ones(1).store_ref(next).finalize();
+  };
+  const std::string text = "a\xe2\x82\xac.ton";
+  for (const auto &chunks : std::vector<std::vector<std::string>>{
+           {text}, {"a\xe2", "\x82\xac.ton"}, {"a\xe2", "\x82", "\xac.ton"}}) {
+    TraceContext ctx;
+    add_transaction(ctx, "dns", 100, kNft, kOwner, kNft, 0x4eb1f0f9, 10, false, body(chunks));
+    add_nft_item(ctx, kNft, false, true);
+    finish_trace(ctx, "dns-text");
+    const auto classified = classify_production(ctx);
+    Action action;
+    bool ok = !classified.failure && classified.action_rows.size() == 1 &&
+              build_action(classified.action_rows.front(), action) && action.type == "change_dns";
+    const Value *record = action.data.field("record_value");
+    check("dns/text/chunks_" + std::to_string(chunks.size()), ok && record && record->str == text);
+  }
+  check("dns/text/missing_ref", parse_message_body("ChangeDnsRecordMessage", body({"a"}, true)).is_error());
+  check("dns/text/invalid_utf8",
+        parse_message_body("ChangeDnsRecordMessage", body({"a\xe2", "\x82"})).is_error());
+}
+
+void test_schema_transfer_cells() {
+  const auto &matchers = gen_matchers_ir();
+  const MchEnginePrep prep{&matchers, prepare_classify(matchers)};
+  auto send = schema_tx(10), recv = schema_tx(11);
+  recv.lt = 200;
+  recv.in_msg->source = send.in_msg->destination;
+  recv.in_msg->opcode = 0x178d4519;
+  recv.in_msg->body = vm::CellBuilder().store_long(0x178d4519, 32).store_zeroes(64)
+      .store_long(1, 4).store_long(42, 8).store_zeroes(2 + 2 + 4 + 1).finalize();
+  recv.in_msg->body_boc = td_boc_serialize_crc(recv.in_msg->body).move_as_ok();
+  send.out_msgs.push_back(*recv.in_msg);
+  schema::JettonWalletDataV2 wallet{};
+  wallet.address = recv.account;
+  wallet.owner = schema_tx(12).account;
+  wallet.jetton = schema_tx(13).account;
+  TieredLookupSource::InterfaceMap interfaces;
+  interfaces[wallet.address].push_back(wallet);
+
+  for (bool with_payload : {false, true}) {
+    vm::CellBuilder transfer;
+    transfer.store_long(0x0f8a7ea5, 32).store_zeroes(64).store_long(1, 4).store_long(42, 8)
+        .store_long(4, 3).store_zeroes(8).store_bytes(wallet.owner.addr.as_slice())
+        .store_zeroes(2 + 1 + 4);  // no response address, custom payload or forward TON
+    if (with_payload) {
+      transfer.store_ones(1).store_ref(comment_body("paid"));
+      auto data = vm::CellBuilder().store_long(42, 8).finalize();
+      send.in_msg->init_state = vm::CellBuilder().store_long(2, 5).store_ref(data).finalize();
+      send.in_msg->init_state_boc = td_boc_serialize_crc(send.in_msg->init_state).move_as_ok();
+    } else {
+      transfer.store_zeroes(1);
+    }
+    send.in_msg->opcode = 0x0f8a7ea5;
+    send.in_msg->body = transfer.finalize();
+    send.in_msg->body_boc = td_boc_serialize_crc(send.in_msg->body).move_as_ok();
+    const std::string name = with_payload ? "transfer/with_payload" : "transfer/bare";
+    auto trace = schema_to_trace(name, {send, recv}).move_as_ok();
+    auto tree = to_tree(trace);
+    BlockArena arena;
+    auto *root = init_block(arena, tree.root);
+    auto cell = block_body(root);
+    const auto &out = trace.transactions.front()->messages.back()->content;
+    check(name + "/original_cells", cell.is_ok() && &*cell.ok() == &*send.in_msg->body &&
+          out && out->body.empty() && out->cell.not_null() && &*out->cell == &*recv.in_msg->body);
+    auto state = rt_builtin_state_init(Value::make_block(root));
+    check(name + "/state_init", !state.faulted &&
+          (with_payload ? state.value.t == VType::Cell : state.value.is_null()));
+    TieredLookupSource src(&interfaces);
+    auto full = classify_schema_trace(prep, name, {send, recv}, src);
+    auto compact = classify(prep, name, {send, recv}, interfaces, nullptr, nullptr).classified;
+    auto raw = std::vector<schema::Transaction>{send, recv};
+    raw[0].in_msg->body = td::Ref<vm::Cell>{};
+    raw[0].in_msg->init_state = td::Ref<vm::Cell>{};
+    raw[0].out_msgs.front().body = td::Ref<vm::Cell>{};
+    raw[1].in_msg->body = td::Ref<vm::Cell>{};
+    TieredLookupSource raw_src(&interfaces);
+    auto decoded = classify_schema_trace(prep, name, raw, raw_src);
+    bool ok = full.rows.size() == 1 && compact.rows.size() == 1 && decoded.rows.size() == 1 &&
+              full.rows[0].type == "jetton_transfer" && full.rows[0].data.fields &&
+              compact.rows[0].data.is_null() && !compact.rows[0].data.fields;
+    if (ok) {
+      const auto &row = compact.rows[0];
+      const auto bytes = action_payload_bytes(row);
+      const auto *comment = full.rows[0].data.field("comment");
+      ok = (with_payload ? comment && comment->str == "paid" : !comment) &&
+           std::string_view(bytes).data() == row.encoded_payload.data() && !row.encoded_payload.empty() &&
+           row.encoded_payload == encode_action_payload(full.rows[0]) &&
+           row.encoded_payload == decoded.rows[0].encoded_payload &&
+           action_data_json(full.rows[0]) == action_data_json(decoded.rows[0]);
+    }
+    check(name + "/writer_and_diagnostic_parity", ok);
+  }
 }
 
 void test_auction_bid_raw_attempts() {
@@ -1444,6 +1576,9 @@ int run_classify_core_test() {
   test_host_fn_exception_is_clean_rejection();
   test_host_fn_error_rejects_attempt_and_next_matcher_runs();
   test_host_fn_serious_exception_stays_trace_failure();
+  test_referenced_comments();
+  test_dns_text_chunks();
+  test_schema_transfer_cells();
   test_auction_bid_raw_attempts();
   test_auction_bid_item_families_and_negatives();
   test_auction_outbid_attempts();

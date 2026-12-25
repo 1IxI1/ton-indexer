@@ -3,6 +3,7 @@
 #include "convert-utils.h"
 
 #include "td/utils/base64.h"
+#include "vm/boc.h"
 
 #include <algorithm>
 #include <set>
@@ -78,6 +79,14 @@ DescrInfo descr_info(const schema::TransactionDescr &d) {
   return r;
 }
 
+// The scanner already unpacked both cells. For raw-only inputs, decode once
+// here; an invalid BOC remains a soft parse miss for the individual message.
+td::Ref<vm::Cell> schema_cell(const td::Ref<vm::Cell> &cell, td::Slice boc) {
+  if (cell.not_null() || boc.empty()) return cell;
+  auto decoded = vm::std_boc_deserialize(boc);
+  return decoded.is_ok() ? decoded.move_as_ok() : td::Ref<vm::Cell>{};
+}
+
 void map_message(Message *m, const schema::Message &s, const std::string &owner_tx_hash,
                  std::int64_t owner_tx_lt, const char *direction) {
   m->msg_hash = b256(s.hash);
@@ -103,16 +112,10 @@ void map_message(Message *m, const schema::Message &s, const std::string &owner_
                                : std::nullopt;
   m->bounce = s.bounce;
   m->bounced = s.bounced.value_or(false);
-  // The parser retains raw BOC bytes. The classifier expects Base64.
-  MsgContent c;
-  c.hash = s.body.not_null() ? b256(s.body->get_hash().bits()) : std::string{};
-  c.body = td::base64_encode(s.body_boc);
-  m->content = std::move(c);
-  if (s.init_state_boc && s.init_state.not_null()) {
-    MsgContent init;
-    init.hash = b256(s.init_state->get_hash().bits());
-    init.body = td::base64_encode(*s.init_state_boc);
-    m->init_state = std::move(init);
+  m->content.emplace().cell = schema_cell(s.body, s.body_boc);
+  if (s.init_state.not_null() || s.init_state_boc) {
+    m->init_state.emplace().cell =
+        schema_cell(s.init_state, s.init_state_boc ? td::Slice(*s.init_state_boc) : td::Slice{});
   }
 }
 
@@ -155,6 +158,7 @@ td::Result<Trace> schema_to_trace(const std::string &trace_id,
                                   std::optional<std::int32_t> network_global_id) {
   Trace trace;
   trace.trace_id = trace_id;
+  trace.transactions.reserve(txs.size());
   for (const auto &st : txs) {
     auto tx = std::make_unique<Transaction>();
     fill_transaction_fields(*tx, st);
@@ -170,6 +174,7 @@ td::Result<Trace> schema_to_trace(const std::string &trace_id,
     tx->compute_exit_code = di.exit_code;
     tx->skipped_reason = std::move(di.skipped_reason);
 
+    tx->messages.reserve(st.out_msgs.size() + st.in_msg.has_value());
     Transaction *tx_raw = tx.get();
     if (st.in_msg) {
       auto m = std::make_unique<Message>();

@@ -187,11 +187,7 @@ Value TieredLookupSource::iface_value(const std::string &kind,
 }
 
 std::optional<Value> TieredLookupSource::tier1(const std::string &kind,
-                                                    const std::string &addr) const {
-  if (kInterfaceHandlers.find(kind) == kInterfaceHandlers.end()) return std::nullopt;
-  if (account_interfaces_ == nullptr) {
-    return std::nullopt;
-  }
+                                               const std::string &addr) const {
   auto r_addr = block::StdAddress::parse(td::Slice(addr));
   if (r_addr.is_error()) {
     return std::nullopt;  // malformed key: clean miss
@@ -206,7 +202,10 @@ std::optional<Value> TieredLookupSource::tier1(const std::string &kind,
       return v;
     }
   }
-  return Value::null();  // account present, no matching variant
+  if (status_stable_accounts_ != nullptr && status_stable_accounts_->contains(it->first)) {
+    return Value::null();
+  }
+  return std::nullopt;
 }
 
 Value TieredLookupSource::fetch(const std::string &kind, const std::vector<Value> &args) const {
@@ -216,20 +215,22 @@ Value TieredLookupSource::fetch(const std::string &kind, const std::vector<Value
         (args[0].t == VType::Account && !args[0].addr_none))) {
     return Value::null();
   }
-  std::optional<Value> v = tier1(kind, args[0].str);
-  if (v && !v->is_null()) {
-    stats_.tier1_hits++;
-    return std::move(*v);
-  }
-  if (v && status_stable_accounts_ != nullptr && kInterfaceHandlers.find(kind) != kInterfaceHandlers.end()) {
-    auto r_addr = block::StdAddress::parse(td::Slice(args[0].str));
-    if (r_addr.is_ok() && status_stable_accounts_->count(r_addr.ok()) != 0) {
-      stats_.misses++;
-      stats_.misses_by_kind[kind]++;
-      return Value::null();
+  if (account_interfaces_ != nullptr && !account_interfaces_->empty() && kInterfaceHandlers.contains(kind)) {
+    auto &memo = tier1_memo_[kind];
+    auto [slot, inserted] = memo.try_emplace(args[0].str);
+    if (inserted) slot->second = tier1(kind, slot->first);
+    if (const auto &v = slot->second) {
+      if (v->is_null()) {
+        stats_.misses++;
+        stats_.misses_by_kind[kind]++;
+      } else {
+        stats_.tier1_hits++;
+        if (!inserted) stats_.tier1_memo_hits++;
+      }
+      return *v;
     }
   }
-  // Tier-2-only kinds and misses for accounts absent from tier 1 fall through.
+  // Tier-2-only kinds, absent accounts and unstable misses fall through.
   Value r = tier2_ ? tier2_(kind, args) : Value::null();
   if (!r.is_null()) {
     stats_.tier2_hits++;

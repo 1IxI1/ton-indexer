@@ -26,8 +26,7 @@ td::Result<td::Ref<vm::Cell>> block_body(const Block *b) {
       !b->event_nodes.front()->msg->content) {
     return td::Status::Error("no body");
   }
-  TRY_RESULT(raw, td::base64_decode(td::Slice(b->event_nodes.front()->msg->content->body)));
-  return vm::std_boc_deserialize(raw);
+  return b->event_nodes.front()->msg->content->load_cell();
 }
 
 bool fragment_uri(const Value *uri) {
@@ -158,7 +157,7 @@ td::Result<td::Ref<vm::Cell>> deploy_data(const Message *msg, td::Bits256 &addre
     return td::Status::Error("no StateInit");
   }
   TRY_RESULT(dest, block::StdAddress::parse(td::Slice(*msg->destination)));
-  TRY_RESULT(root, cell_from_pystr(msg->init_state->body));
+  TRY_RESULT(root, msg->init_state->load_cell());
   if (td::Bits256(root->get_hash().bits()) != dest.addr) {
     return td::Status::Error("StateInit hash is not the destination");
   }

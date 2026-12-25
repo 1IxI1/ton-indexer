@@ -24,8 +24,13 @@ namespace mch {
 struct Transaction;
 
 struct MsgContent {
+  // Fixtures supply Base64 strings. Schema and synthetic messages keep the
+  // original cell alive for the lifetime of the trace instead.
   std::string hash;
-  std::string body;  // base64 BOC
+  std::string body;
+  td::Ref<vm::Cell> cell{};
+
+  td::Result<td::Ref<vm::Cell>> load_cell() const;
 };
 
 struct Message {
@@ -44,9 +49,7 @@ struct Message {
   bool has_extra_currencies{false};  // value_extra_currencies map is non-empty
   std::map<std::uint32_t, std::string> extra_currencies;
   std::optional<MsgContent> content;
-  // The StateInit BOC of a deploying message. Separate from `content`,
-  // which is the body: TL-B unpacks the two independently. Read only by
-  // the GetGems sale/auction state-init parsers.
+  // StateInit and the message body are independent TL-B fields.
   std::optional<MsgContent> init_state;
 
   // Owning transaction, wired after decode.
