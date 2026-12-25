@@ -12,221 +12,277 @@ import (
 	"github.com/toncenter/ton-indexer/ton-webhooks/internal/source"
 )
 
-type routed struct {
-	indices []int
-	matched map[domain.Cursor][]models.AccountAddress
-}
 type readResult struct {
+	item      *item
+	page      source.Page
+	head      int32
+	err       error
+	events    delivery.Events
+	txMatches int // across pages, including the first match beyond max_events
+}
+
+type scanMembers map[string]*readResult
+
+// Each position has one transaction payload or up to three jetton variants
+// (source, destination, both). Only their recipients visit the payload.
+type route struct {
+	matched    []models.AccountAddress
+	recipients []*readResult
+}
+type pageRoutes map[domain.Cursor][]route
+
+type groupPage struct {
 	page   source.Page
 	head   int32
 	err    error
-	events *delivery.Events // payloads of every ready page so far
+	routes pageRoutes
 }
 
-// Accumulate validated pages before saving a pending batch. Each page has its
-// own snapshot; failed later pages cannot invalidate or advance a ready prefix.
-// A bounded pass avoids holding sparse subscriptions indefinitely behind head.
-func (w *Worker) readGroup(ctx context.Context, group []item, index *addressIndex, limits source.Limits) map[string]readResult {
+type pageReader func(context.Context, domain.Cursor, scanMembers) groupPage
+
+// All active members start each page at the same exclusive cursor. Keep this
+// speculative position separate from item.progress until applyPage has either
+// saved a batch or verified empty progress. A failed page leaves the last
+// successful prefix intact.
+func readGroup(ctx context.Context, group []item, read pageReader, emit func([]*readResult, bool)) {
 	ctx, cancel := context.WithTimeout(ctx, source.MaxSnapshotDuration)
 	defer cancel()
-	out := make(map[string]readResult, len(group))
-	active := slices.Clone(group)
-	for pageNo := 0; pageNo < 64 && len(active) > 0 && ctx.Err() == nil; pageNo++ {
-		pages := w.readPageGroup(ctx, active, index, limits)
-		next := make([]item, 0, len(active))
-		for _, i := range active {
-			id := i.guard.SubscriptionID
-			r := pages[id]
-			previous, hadPrefix := out[id]
-			if r.err != nil || r.page.Status != source.Ready {
-				if !hadPrefix {
-					out[id] = r
+	start := group[0].progress.Cursor()
+	members := make(scanMembers, len(group))
+	active := make([]*readResult, len(group))
+	for n := range group {
+		r := &readResult{item: &group[n]}
+		members[r.item.guard.SubscriptionID] = r
+		active[n] = r
+	}
+	for pageNo := 1; len(active) > 0; pageNo++ {
+		p := groupPage{head: -1, err: ctx.Err()}
+		if p.err == nil {
+			p = read(ctx, start, members)
+		}
+		if p.err != nil {
+			p.page.Status = source.NotReady
+		}
+		ready := p.page.Status == source.Ready
+		if ready {
+			p.routes.dispatch(p.page.Candidates)
+		}
+		p.page.Candidates = nil
+		if !ready || after(start, p.page.ScannedThrough) {
+			p.page.ScannedThrough = start
+		}
+		through := p.page.ScannedThrough
+		stop := !ready || pageNo == 64 || !after(through, start) || through.BlockComplete && through.MCSeqno >= p.head
+		var done []*readResult
+		next := active[:0]
+		for _, r := range active {
+			config := r.item.snapshot.Config
+			// Only a successful page can change the end of a ready prefix.
+			if ready && r.txMatches > config.MaxEvents {
+				r.events.OmitTail()
+			}
+			if ready || r.page.Status != source.Ready {
+				r.page, r.head = p.page, p.head
+				if !ready {
+					r.err = p.err
 				}
-				continue
 			}
-			r.events = previous.events
-			if r.events == nil {
-				r.events = &delivery.Events{}
+			if stop || r.err != nil || r.events.Full(config) {
+				delete(members, r.item.guard.SubscriptionID)
+				done = append(done, r)
+			} else {
+				next = append(next, r)
 			}
-			if err := r.events.Add(r.page.Candidates); err != nil {
-				out[id] = readResult{page: r.page, head: r.head, err: err}
-				continue
-			}
-			out[id] = r
-			through := r.page.ScannedThrough
-			if r.events.Full(i.snapshot.Config) || through.BlockComplete && through.MCSeqno >= r.head ||
-				!after(through, i.progress.Cursor()) || i.progress.Advance(i.guard, through) != nil {
-				continue
-			}
-			next = append(next, i)
 		}
+		clear(active[len(next):])
 		active = next
-	}
-	for _, i := range group {
-		if _, ok := out[i.guard.SubscriptionID]; !ok {
-			out[i.guard.SubscriptionID] = readResult{page: source.Page{Status: source.NotReady, ScannedThrough: i.progress.Cursor()}, head: -1, err: ctx.Err()}
+		if len(done) > 0 {
+			emit(done, len(active) > 0)
 		}
+		start = through
 	}
-	return out
 }
 
-// One discovery per common cursor/MC range. Heavy payloads are materialized once for
-// the union. Any failure closes this snapshot; the scheduler retries members
-// individually with fresh snapshots instead of reusing an exhausted session.
-func (w *Worker) readPageGroup(ctx context.Context, group []item, index *addressIndex, limits source.Limits) (out map[string]readResult) {
-	out = make(map[string]readResult, len(group))
-	// The scheduler groups only identical cursors.
-	start := group[0].progress.Cursor()
-	members := map[string]item{}
-	for _, i := range group {
-		members[i.guard.SubscriptionID] = i
-	}
-	head := int32(-1)
-	fail := func(err error) {
-		for id, i := range members {
-			out[id] = readResult{page: source.Page{Status: source.NotReady, ScannedThrough: i.progress.Cursor()}, head: head, err: err}
-		}
-	}
+// One discovery and one materialization per common cursor. Close the snapshot
+// before dispatching any events: a failed close invalidates the entire page.
+func (w *Worker) readPageGroup(ctx context.Context, start domain.Cursor, members scanMembers, index *addressIndex, limits source.Limits) (p groupPage) {
+	p.head = -1
 	var closeSession func(context.Context) error
 	defer func() {
 		if closeSession != nil {
 			job, cancel := context.WithTimeout(context.Background(), time.Second)
-			err := closeSession(job)
-			cancel()
-			if err != nil {
-				fail(err)
+			defer cancel()
+			if err := closeSession(job); err != nil {
+				p.err = err
 			}
 		}
 	}()
-	routes := map[string]*routed{}
-	for id := range members {
-		routes[id] = &routed{matched: map[domain.Cursor][]models.AccountAddress{}}
-	}
-	var materialize func([]int) (source.Page, error)
 	if start.EventType == domain.Transactions {
 		s, err := w.Reader.Open(ctx, w.Network, start.EventType, limits)
 		if err != nil {
-			fail(err)
+			p.err = err
 			return
 		}
-		head, closeSession = s.Bounds().HeadMCSeqno, s.Close
+		p.head, closeSession = s.Bounds().HeadMCSeqno, s.Close
 		d, err := s.Discover(ctx, start)
 		if err != nil {
-			fail(err)
+			p.err = err
 			return
 		}
 		candidates := d.Candidates()
-		index.RLock()
-		for n, c := range candidates {
-			for _, entry := range index.addresses[string(c.Account)] {
-				id, f := entry.id, entry.filter
-				i, ok := members[id]
-				if !ok || f.version != i.guard.ConfigVersion || !after(c.Position, i.progress.Cursor()) {
-					continue
-				}
-				if len(f.opcodes) > 0 && (c.Opcode == nil || !f.opcodes[*c.Opcode]) {
-					continue
-				}
-				routes[id].indices = append(routes[id].indices, n)
-				routes[id].matched[c.Position] = []models.AccountAddress{c.Account}
+		indices, routes := members.transactions(index, start, candidates)
+		p.routes = routes
+		accounts := make([]models.AccountAddress, 0, len(indices))
+		for _, n := range indices {
+			accounts = append(accounts, candidates[n].Account)
+		}
+		p.page, p.err = s.Materialize(ctx, d.Select(indices), source.TransactionFilter{Accounts: accounts})
+		return
+	}
+	if w.Jettons == nil {
+		p.err = errors.New("jetton reader unavailable")
+		return
+	}
+	s, err := w.Jettons.Open(ctx, w.Network, start.EventType, limits)
+	if err != nil {
+		p.err = err
+		return
+	}
+	p.head, closeSession = s.Bounds().HeadMCSeqno, s.Close
+	d, err := s.Discover(ctx, start)
+	if err != nil {
+		p.err = err
+		return
+	}
+	indices, routes := members.jettons(index, start, d.Candidates())
+	p.routes = routes
+	p.page, p.err = s.Materialize(ctx, d.Select(indices))
+	return
+}
+
+func (members scanMembers) transactions(index *addressIndex, start domain.Cursor, candidates []source.TransactionCandidate) ([]int, pageRoutes) {
+	var indices []int
+	routes := pageRoutes{}
+	truncated := 0
+	index.RLock()
+	defer index.RUnlock()
+	for n, c := range candidates {
+		if !after(c.Position, start) {
+			continue
+		}
+		var recipients []*readResult
+		for _, entry := range index.addresses[string(c.Account)] {
+			r, f := members[entry.id], entry.filter
+			if r == nil || f.version != r.item.guard.ConfigVersion {
+				continue
 			}
-		}
-		index.RUnlock()
-		materialize = func(indices []int) (source.Page, error) {
-			accounts := make([]models.AccountAddress, 0, len(indices))
-			for _, n := range indices {
-				accounts = append(accounts, candidates[n].Account)
+			if len(f.opcodes) > 0 && (c.Opcode == nil || !f.opcodes[*c.Opcode]) {
+				continue
 			}
-			return s.Materialize(ctx, d.Select(indices), source.TransactionFilter{Accounts: accounts})
-		}
-	} else {
-		if w.Jettons == nil {
-			fail(errors.New("jetton reader unavailable"))
-			return
-		}
-		s, err := w.Jettons.Open(ctx, w.Network, start.EventType, limits)
-		if err != nil {
-			fail(err)
-			return
-		}
-		head, closeSession = s.Bounds().HeadMCSeqno, s.Close
-		d, err := s.Discover(ctx, start)
-		if err != nil {
-			fail(err)
-			return
-		}
-		candidates := d.Candidates()
-		index.RLock()
-		for n, c := range candidates {
-			if !c.RoutingComplete {
-				for id, i := range members {
-					if len(i.snapshot.Addresses) > 0 && after(c.Position, i.progress.Cursor()) {
-						routes[id].indices = append(routes[id].indices, n)
-					}
+			// A matched transaction always produces one event. Keep only a
+			// lookahead for the cursor; jettons can still be excluded later.
+			limit := r.item.snapshot.Config.MaxEvents
+			if r.txMatches > limit {
+				continue
+			}
+			r.txMatches++
+			if r.txMatches > limit {
+				truncated++
+				if truncated == len(members) {
+					return indices, routes
 				}
 				continue
 			}
-			for _, a := range [...]models.AccountAddress{c.Source, c.Destination} {
-				for _, entry := range index.addresses[string(a)] {
-					id, f := entry.id, entry.filter
-					i, ok := members[id]
-					if !ok || f.version != i.guard.ConfigVersion || !after(c.Position, i.progress.Cursor()) {
-						continue
-					}
-					if !f.jettons.MatchesAddress(c, a) {
-						continue
-					}
-					r := routes[id]
-					if _, ok := r.matched[c.Position]; !ok {
-						r.indices = append(r.indices, n)
-					}
-					if !slices.Contains(r.matched[c.Position], a) {
-						r.matched[c.Position] = append(r.matched[c.Position], a)
-					}
+			recipients = append(recipients, r)
+		}
+		if len(recipients) > 0 {
+			indices = append(indices, n)
+			routes[c.Position] = []route{{recipients: recipients}}
+		}
+	}
+	return indices, routes
+}
+
+func (members scanMembers) jettons(index *addressIndex, start domain.Cursor, candidates []source.JettonCandidate) ([]int, pageRoutes) {
+	checkUnknown := false
+	for _, r := range members {
+		if len(r.item.snapshot.Addresses) > 0 {
+			checkUnknown = true
+			break
+		}
+	}
+	var indices []int
+	routes := pageRoutes{}
+	matches := make(map[*readResult]int)
+	index.RLock()
+	defer index.RUnlock()
+	for n, c := range candidates {
+		if !after(c.Position, start) {
+			continue
+		}
+		if !c.RoutingComplete {
+			// Materialize must resolve this position for any nonempty filter.
+			// A validated exclusion has no payload to distribute.
+			if checkUnknown {
+				indices = append(indices, n)
+			}
+			continue
+		}
+		clear(matches)
+		addresses := [...]models.AccountAddress{c.Source, c.Destination}
+		for side, a := range addresses {
+			if side == 1 && a == c.Source {
+				continue // MatchesAddress already checks both directions
+			}
+			for _, entry := range index.addresses[string(a)] {
+				r, f := members[entry.id], entry.filter
+				if r != nil && f.version == r.item.guard.ConfigVersion && f.jettons.MatchesAddress(c, a) {
+					matches[r] |= 1 << side
 				}
 			}
 		}
-		index.RUnlock()
-		materialize = func(indices []int) (source.Page, error) {
-			return s.Materialize(ctx, d.Select(indices))
+		if len(matches) == 0 {
+			continue
+		}
+		indices = append(indices, n)
+		var variants [4][]*readResult
+		for r, mask := range matches {
+			variants[mask] = append(variants[mask], r)
+		}
+		for mask, recipients := range variants {
+			if len(recipients) == 0 {
+				continue
+			}
+			var matched []models.AccountAddress
+			for side, a := range addresses {
+				if mask&(1<<side) != 0 {
+					matched = append(matched, a)
+				}
+			}
+			slices.Sort(matched)
+			routes[c.Position] = append(routes[c.Position], route{matched: matched, recipients: recipients})
 		}
 	}
-	union := []int{}
-	for _, r := range routes {
-		union = append(union, r.indices...)
-	}
-	slices.Sort(union)
-	union = slices.Compact(union)
-	page, err := materialize(union)
-	for _, i := range group {
-		id := i.guard.SubscriptionID
-		r := routes[id]
-		p, e := page, err
-		if p.Status == source.Ready && e == nil {
-			selected := make([]source.Candidate, 0, len(r.indices))
-			for _, c := range p.Candidates {
-				matched, ok := r.matched[c.Position]
-				// Exclusions with incomplete routing have no matched owner. They
-				// carry no payload; the validated page still proves advancement.
-				if !ok {
-					continue
-				}
-				if c.JettonEvent != nil {
-					event := *c.JettonEvent
-					event.MatchedAddresses = slices.Clone(matched)
-					slices.Sort(event.MatchedAddresses)
-					c.JettonEvent = &event
-				}
-				selected = append(selected, c)
-			}
-			p.Candidates = selected
-			if after(i.progress.Cursor(), p.ScannedThrough) {
-				p.ScannedThrough = i.progress.Cursor()
-			}
-		} else {
-			p.ScannedThrough = i.progress.Cursor()
+	return indices, routes
+}
+
+func (routes pageRoutes) dispatch(candidates []source.Candidate) {
+	for _, c := range candidates {
+		if c.Event == nil && c.JettonEvent == nil {
+			continue
 		}
-		out[id] = readResult{page: p, head: head, err: e}
+		for _, route := range routes[c.Position] {
+			event := delivery.Event{Position: c.Position, Payload: c.Event}
+			if c.JettonEvent != nil {
+				jetton := *c.JettonEvent
+				jetton.MatchedAddresses = route.matched
+				event.Payload = &jetton
+			}
+			for _, r := range route.recipients {
+				if r.err == nil {
+					r.err = r.events.Add(r.item.snapshot.Config, &event)
+				}
+			}
+		}
 	}
-	return
 }

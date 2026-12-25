@@ -56,6 +56,7 @@ type outcome struct {
 }
 type jobResult struct {
 	class    int
+	more     bool // other members still occupy this scan slot
 	outcomes []outcome
 	head     int32
 	endpoint string
@@ -87,6 +88,13 @@ func (w *Worker) Run(ctx context.Context) error {
 	b := w.Budgets
 	if err := b.Validate(); err != nil {
 		return err
+	}
+	sender := w.Sender
+	if h, ok := sender.(*delivery.HTTP); ok {
+		// Keep one wave of CONNECT tunnels across live and backfill jobs.
+		pooled := h.WithIdleLimits(min(b.MaxSubscriptions, b.LiveHTTP+b.BackfillHTTP), b.EndpointHTTP)
+		defer pooled.Close()
+		sender = pooled
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -127,7 +135,9 @@ func (w *Worker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case result := <-results:
-			running[result.class]--
+			if !result.more {
+				running[result.class]--
+			}
 			if result.endpoint != "" {
 				endpoints[result.endpoint]--
 				if endpoints[result.endpoint] == 0 {
@@ -396,48 +406,59 @@ func (w *Worker) Run(ctx context.Context) error {
 			wg.Add(1)
 			go func(class int, group []item, limits source.Limits) {
 				defer wg.Done()
-				result := jobResult{class: class, head: -1}
+				publish := func(result jobResult) {
+					select {
+					case results <- result:
+					case <-ctx.Done():
+					}
+				}
 				if class >= 2 {
-					result.endpoint, result.owner = group[0].endpoint, group[0].owner
-					result.outcomes = []outcome{w.send(ctx, group[0])}
-				} else {
-					started := time.Now()
-					reads := w.readGroup(ctx, group, index, limits)
-					scanResult := "ready"
-					for _, r := range reads {
-						if r.err != nil {
-							scanResult = "error"
-							break
-						}
-						if r.page.Status != source.Ready {
-							scanResult = string(r.page.Status)
-						}
-					}
-					w.Metrics.Scan(string(group[0].guard.ExpectedCursor.EventType), len(group) > 1, scanResult, time.Since(started))
-					for _, i := range group {
-						r := reads[i.guard.SubscriptionID]
-						result.head = r.head
-						if len(group) > 1 && (r.err != nil || r.page.Status != source.Ready) {
-							// The union does not identify the affected subscription.
-							// Confirm its state in a fresh, individual read first.
-							i.solo = true
-							i.wake = time.Time{}
-							result.outcomes = append(result.outcomes, outcome{item: i})
-							continue
-						}
-						result.outcomes = append(result.outcomes, w.applyPage(ctx, i, r))
-					}
+					i := group[0]
+					publish(jobResult{class: class, head: -1, endpoint: i.endpoint, owner: i.owner, outcomes: []outcome{w.send(ctx, sender, i)}})
+					return
 				}
-				select {
-				case results <- result:
-				case <-ctx.Done():
+				read := func(ctx context.Context, start domain.Cursor, members scanMembers) groupPage {
+					return w.readPageGroup(ctx, start, members, index, limits)
 				}
+				w.scan(ctx, class, group, read, publish)
 			}(class, group, limits)
 		}
 	}
 }
 
-func (w *Worker) send(ctx context.Context, i item) outcome {
+// Publish finished subscriptions together after each page. The scheduler can
+// start their HTTP jobs while the same scan continues for sparse filters.
+func (w *Worker) scan(ctx context.Context, class int, group []item, read pageReader, publish func(jobResult)) {
+	started := time.Now()
+	var elapsed time.Duration
+	scanResult := "ready"
+	readGroup(ctx, group, read, func(done []*readResult, more bool) {
+		elapsed += time.Since(started)
+		result := jobResult{class: class, more: more, head: done[0].head, outcomes: make([]outcome, 0, len(done))}
+		for _, r := range done {
+			if r.err != nil {
+				scanResult = "error"
+			} else if r.page.Status != source.Ready && scanResult != "error" {
+				scanResult = string(r.page.Status)
+			}
+			if len(group) > 1 && (r.err != nil || r.page.Status != source.Ready) {
+				// The union does not identify the affected subscription.
+				// Confirm its state in a fresh, individual read first.
+				i := *r.item
+				i.solo = true
+				i.wake = time.Time{}
+				result.outcomes = append(result.outcomes, outcome{item: i})
+				continue
+			}
+			result.outcomes = append(result.outcomes, w.applyPage(ctx, r))
+		}
+		publish(result)
+		started = time.Now()
+	})
+	w.Metrics.Scan(string(group[0].guard.ExpectedCursor.EventType), len(group) > 1, scanResult, elapsed)
+}
+
+func (w *Worker) send(ctx context.Context, sender delivery.Sender, i item) outcome {
 	out := outcome{item: i}
 	out.item.wake = time.Now().Add(time.Second)
 	call, done := w.bounded(ctx)
@@ -455,7 +476,7 @@ func (w *Worker) send(ctx context.Context, i item) outcome {
 	// exchange finish. Its result gets a separate bounded persistence window.
 	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), delivery.AttemptTimeout)
 	started := time.Now()
-	result, err := w.Sender.Send(sendCtx, a)
+	result, err := sender.Send(sendCtx, a)
 	w.Metrics.Delivery(string(i.guard.ExpectedCursor.EventType), result.StatusCode, result.ErrorCode, err, time.Since(started))
 	cancel()
 	if errors.Is(err, context.Canceled) {
@@ -490,7 +511,8 @@ func (w *Worker) applyResult(ctx context.Context, g store.Guard, attempt string,
 	}
 }
 
-func (w *Worker) applyPage(ctx context.Context, i item, r readResult) outcome {
+func (w *Worker) applyPage(ctx context.Context, r *readResult) outcome {
+	i := *r.item
 	out := outcome{item: i}
 	out.item.wake = time.Now().Add(time.Second)
 	if ctx.Err() != nil || !w.enabled() {
@@ -523,7 +545,7 @@ func (w *Worker) applyPage(ctx context.Context, i item, r readResult) outcome {
 		out.err = errors.New("unexpected source disposition")
 		return out
 	}
-	pending, err := delivery.Build(g, out.item.snapshot.Config, r.events, page.ScannedThrough, head, time.Now())
+	pending, err := delivery.Build(g, out.item.snapshot.Config, &r.events, page.ScannedThrough, head, time.Now())
 	if err != nil {
 		out.err = err
 		return out

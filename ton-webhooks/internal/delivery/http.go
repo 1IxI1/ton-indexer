@@ -60,8 +60,22 @@ func NewHTTP(proxyURL string) (*HTTP, error) {
 			return nil
 		},
 	}
-	return &HTTP{transport: transport, client: &http.Client{Transport: transport, Timeout: AttemptTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return newHTTP(transport), nil
 }
+
+// WithIdleLimits gives a worker its own connection pool without mutating a
+// transport that the caller may already be using.
+func (h *HTTP) WithIdleLimits(total, perHost int) *HTTP {
+	transport := h.transport.Clone()
+	transport.MaxIdleConns = max(1, total)
+	transport.MaxIdleConnsPerHost = max(1, min(total, perHost))
+	return newHTTP(transport)
+}
+
+func newHTTP(transport *http.Transport) *HTTP {
+	return &HTTP{transport: transport, client: &http.Client{Transport: transport, Timeout: AttemptTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
 func (h *HTTP) Close() { h.transport.CloseIdleConnections() }
 func Sign(id, timestamp string, body, secret []byte) string {
 	mac := hmac.New(sha256.New, secret)

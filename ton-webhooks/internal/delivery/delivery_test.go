@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,24 +92,26 @@ func TestBatchExactBytesAndOversizedEvent(t *testing.T) {
 
 func build(g store.Guard, config store.SubscriptionConfig, page source.Page, head int32, now time.Time) (store.Pending, error) {
 	var events Events
-	if err := events.Add(page.Candidates); err != nil {
-		return store.Pending{}, err
+	for _, c := range page.Candidates {
+		if err := events.Add(config, &Event{Position: c.Position, Payload: c.Event}); err != nil {
+			return store.Pending{}, err
+		}
 	}
 	return Build(g, config, &events, page.ScannedThrough, head, now)
 }
 
 func TestEventsFullAcrossPages(t *testing.T) {
-	page := func(lt uint64, id string) []source.Candidate {
+	event := func(lt uint64, id string) *Event {
 		p := domain.Cursor{Network: domain.Mainnet, EventType: domain.Transactions, MCSeqno: 101, LT: lt}
-		return []source.Candidate{{Position: p, Disposition: source.Excluded}, {Position: p, Disposition: source.Ready, Event: &source.TransactionEvent{ID: id, Transaction: &models.Transaction{}}}}
+		return &Event{Position: p, Payload: &source.TransactionEvent{ID: id, Transaction: &models.Transaction{}}}
 	}
 	var events Events
 	config := store.SubscriptionConfig{MaxEvents: 2, MaxBytes: 1 << 20}
-	if err := events.Add(page(1, "a")); err != nil || events.Full(config) {
+	if err := events.Add(config, event(1, "a")); err != nil || events.Full(config) {
 		t.Fatal("one event filled a two-event batch", err)
 	}
-	if err := events.Add(page(2, "b")); err != nil || !events.Full(config) || len(events.raw) != 2 {
-		t.Fatal("exclusions counted or second page lost", err, len(events.raw))
+	if err := events.Add(config, event(2, "b")); err != nil || !events.Full(config) || len(events.raw) != 2 {
+		t.Fatal("second page lost", err, len(events.raw))
 	}
 	config = store.SubscriptionConfig{MaxEvents: 500, MaxBytes: events.size}
 	if !events.Full(config) {
@@ -237,27 +240,18 @@ func TestHTTPFailuresRetryAfterAndBoundedExcerpt(t *testing.T) {
 	}
 }
 
-func TestHTTPSConnectWithVerifiedCertificate(t *testing.T) {
-	received := make(chan []byte, 1)
-	endpoint := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor != 2 {
-			t.Error("HTTP/2 was not negotiated through CONNECT")
-		}
-		b, _ := io.ReadAll(r.Body)
-		received <- b
-		w.WriteHeader(204)
-	}))
-	endpoint.EnableHTTP2 = true
-	endpoint.StartTLS()
-	defer endpoint.Close()
-	var connects atomic.Int32
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func connectProxy(t *testing.T, connects *atomic.Int32, target string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			t.Error("HTTPS request did not use CONNECT")
 			w.WriteHeader(400)
 			return
 		}
-		upstream, err := net.Dial("tcp", r.Host)
+		address := r.Host
+		if target != "" {
+			address = target
+		}
+		upstream, err := net.Dial("tcp", address)
 		if err != nil {
 			w.WriteHeader(502)
 			return
@@ -274,6 +268,23 @@ func TestHTTPSConnectWithVerifiedCertificate(t *testing.T) {
 		_, _ = io.Copy(client, upstream)
 		_ = client.Close()
 	}))
+}
+
+func TestHTTPSConnectWithVerifiedCertificate(t *testing.T) {
+	received := make(chan []byte, 1)
+	endpoint := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Error("HTTP/2 was not negotiated through CONNECT")
+		}
+		b, _ := io.ReadAll(r.Body)
+		received <- b
+		w.WriteHeader(204)
+	}))
+	endpoint.EnableHTTP2 = true
+	endpoint.StartTLS()
+	defer endpoint.Close()
+	var connects atomic.Int32
+	proxy := connectProxy(t, &connects, "")
 	defer proxy.Close()
 	sender, err := NewHTTP(proxy.URL)
 	if err != nil {
@@ -287,6 +298,49 @@ func TestHTTPSConnectWithVerifiedCertificate(t *testing.T) {
 	result, err := sender.Send(context.Background(), a)
 	if err != nil || result.StatusCode != 204 || connects.Load() != 1 || !bytes.Equal(<-received, a.Body) {
 		t.Fatal(result, err)
+	}
+}
+
+func TestWorkerHTTPReusesCONNECTAcrossWaves(t *testing.T) {
+	const origins = 32 + 8 // live and backfill
+	endpoint := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			t.Error("expected HTTP/1.1")
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(204)
+	}))
+	defer endpoint.Close()
+	// Route distinct CONNECT authorities to the same TLS fixture.
+	var connects atomic.Int32
+	proxy := connectProxy(t, &connects, endpoint.Listener.Addr().String())
+	defer proxy.Close()
+	base, err := NewHTTP(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(endpoint.Certificate())
+	base.transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	sender := base.WithIdleLimits(origins, 2)
+	defer sender.Close()
+	for wave := range 2 {
+		var wg sync.WaitGroup
+		for n := range origins {
+			wg.Go(func() {
+				url := "https://127.0.0.1:" + strconv.Itoa(10000+n) + "/hook"
+				a := store.Attempt{DeliveryID: "wave", TargetURL: url, Body: []byte(`{}`), SigningSecret: make([]byte, 32)}
+				result, err := sender.Send(t.Context(), a)
+				if err != nil || result.StatusCode != 204 {
+					t.Errorf("send to %s: %+v, %v", url, result, err)
+				}
+			})
+		}
+		wg.Wait()
+		if got := connects.Load(); got != origins {
+			t.Fatalf("wave %d: %d CONNECTs, want %d total", wave, got, origins)
+		}
 	}
 }
 
