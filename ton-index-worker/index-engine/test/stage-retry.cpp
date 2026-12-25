@@ -2,7 +2,9 @@
 #include "EnginePrep.h"
 #include "BlockInterfacesDetector.h"
 #include "smc-fixture.h"
+#include "td/utils/Time.h"
 #include "td/utils/port/path.h"
+#include "ton/ton-tl.hpp"
 #include "vm/db/DynamicBagOfCellsDb.h"
 
 namespace {
@@ -252,7 +254,61 @@ void test_trace_snapshot() {
   CHECK(restored.trace_id == tx.hash && restored.root_account == tx.account);
 }
 
+class IndexSchedulerEventTest final : public IndexScheduler {
+  // Keep the scanner offline. Inject the successful catch-up in the same actor turn.
+  struct Scanner final : DbScanner {
+    Scanner() : DbScanner("", dbs_readonly) {}
+    void start_up() override {}
+  };
+  Results& results_;
+
+  void applied(ton::WorkchainId workchain, ton::BlockSeqno seqno) {
+    ton::BlockIdExt id{ton::BlockId{workchain, ton::shardIdAll, seqno}, ton::RootHash::zero(), ton::FileHash::zero()};
+    got_db_event(ton::create_tl_object<ton::ton_api::db_event_blockApplied>(ton::create_tl_block_id(id)));
+  }
+
+ public:
+  explicit IndexSchedulerEventTest(Results& results) : IndexScheduler({}, {}, {}, ""), results_(results) {}
+
+  void start_up() override {
+    auto scanner = td::actor::create_actor<Scanner>("scanner");
+    db_scanner_ = scanner.get();
+    auto insert = td::actor::create_actor<FlakyInsert>("insert", actor_id(this), std::ref(results_));
+    insert_manager_ = insert.get();
+    max_active_tasks_ = 0;  // Observe the fetch queue without starting a real read.
+    last_known_seqno_ = 100;
+    contiguous_indexed_seqno_ = 99;
+    applied(0, 105);
+    CHECK(!mc_applied_events_fresh() && !pending_event_seqno_);
+    applied(ton::masterchainId, 101);
+    CHECK(mc_applied_events_fresh() && pending_event_seqno_ == 101 && !event_catch_up_active_);
+
+    // Acknowledging 100 must request 101 without an alarm or another notification.
+    seqno_inserted(100, static_cast<std::int32_t>(td::Clocks::system()));
+    CHECK(is_in_sync_ && event_catch_up_active_ && !pending_event_seqno_);
+    event_catch_up_finished(101, td::Unit{});
+    CHECK(last_known_seqno_ == 101 && queued_seqnos_.size() == 1 && queued_seqnos_.front() == 101);
+
+    // While the snapshot caps the head, retain the highest notification for later.
+    warmup_until_ = 101;
+    applied(ton::masterchainId, 104);
+    applied(ton::masterchainId, 103);
+    CHECK(!event_catch_up_active_ && pending_event_seqno_ == 104);
+    stop();
+  }
+
+  void tear_down() override { td::actor::SchedulerContext::get().stop(); }
+};
+
+static void test_fifo_transition() {
+  Results results;
+  td::actor::Scheduler scheduler({td::actor::Scheduler::NodeInfo{1}});
+  scheduler.run_in_context([&] { td::actor::create_actor<IndexSchedulerEventTest>("events", std::ref(results)).release(); });
+  scheduler.run();
+}
+
 int main() {
+  test_fifo_transition();
   test_trace_snapshot();
   auto dir = td::mkdtemp(td::get_temporary_dir(), "index-stage-retry").move_as_ok();
   Results results;

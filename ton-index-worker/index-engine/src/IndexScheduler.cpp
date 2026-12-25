@@ -483,6 +483,7 @@ void IndexScheduler::update_sync_state() {
     if (!is_in_sync_ && lag <= IN_SYNC_MAX_TIME_LAG) {
         is_in_sync_ = true;
         LOG(INFO) << "Indexer is in sync with TON node: block lag is " << td::StringBuilder::FixedDouble(lag, 1) << "s";
+        try_event_catch_up();
     } else if (is_in_sync_ && lag > OUT_OF_SYNC_TIME_LAG) {
         is_in_sync_ = false;
         LOG(WARNING) << "Indexing is out of sync with TON node: block lag is " << td::StringBuilder::FixedDouble(lag, 1) << "s";
@@ -499,7 +500,7 @@ void IndexScheduler::got_db_event(ton::tl_object_ptr<ton::ton_api::db_Event> eve
             // Only masterchain-applied events may suppress polling fallback.
             last_mc_applied_event_at_ = td::Timestamp::now();
             g_statistics.record_count(DB_EVENT_MC_BLOCK_APPLIED);
-            if (!is_in_sync_ || static_cast<std::int32_t>(block_id.seqno()) <= last_known_seqno_) {
+            if (static_cast<std::int32_t>(block_id.seqno()) <= last_known_seqno_) {
                 return;
             }
             if (!pending_event_seqno_ || *pending_event_seqno_ < block_id.seqno()) {
@@ -514,8 +515,13 @@ void IndexScheduler::try_event_catch_up() {
     if (event_catch_up_active_ || !pending_event_seqno_ || !is_in_sync_) {
         return;
     }
-    const auto seqno = *pending_event_seqno_;
-    pending_event_seqno_.reset();
+    auto seqno = *pending_event_seqno_;
+    if (warmup_until_ && seqno > warmup_until_) {
+        // got_newest_mc_seqno cannot advance past the snapshot until warmup finishes.
+        seqno = warmup_until_;
+    } else {
+        pending_event_seqno_.reset();
+    }
     if (static_cast<std::int32_t>(seqno) <= last_known_seqno_) {
         return;
     }
@@ -1014,6 +1020,7 @@ void IndexScheduler::maybe_finish_warmup() {
     warmup_seeds_.shrink_to_fit();
     warmup_pending_ids_.clear();
     warmup_pending_ids_.shrink_to_fit();
+    try_event_catch_up();
 }
 
 void IndexScheduler::maybe_finish_run() {

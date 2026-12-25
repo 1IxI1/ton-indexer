@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <string>
 #include <queue>
 #include "InsertManager.h"
@@ -31,15 +32,20 @@ public:
     virtual void create_insert_actor(std::vector<InsertTaskStruct> insert_tasks,
                                      td::Promise<InsertManagerInterface::InsertResult> promise) = 0;
 private:
-    std::queue<InsertTaskStruct> insert_queue_;
+    struct QueuedInsert {
+        InsertTaskStruct task;
+        QueueState size;
+    };
+    std::queue<QueuedInsert> insert_queue_;
     QueueState queue_state_{0, 0, 0, 0};
+    // FIFO prefix through the last forced insert or timer tick, even while all writers are busy.
+    std::size_t flush_remaining_{0};
 
     td::int32 max_parallel_insert_actors_{32};
     td::int32 parallel_insert_actors_{0};
 
     QueueState batch_size_{10000, 10000, 100000, 100000};
 
-    bool check_batch_size(QueueState& batch_state);
-    void schedule_next_insert_batches(bool full_batch);
+    void schedule_next_insert_batches(bool full_batches_only);
     void insert_batch_finished();
 };

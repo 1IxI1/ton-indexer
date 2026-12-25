@@ -29,6 +29,7 @@ using Detector = InterfacesDetector<JettonWalletDetectorR, JettonMasterDetectorR
 
 class IndexScheduler: public td::actor::Actor {
   friend class IndexSchedulerRetryTest;
+  friend class IndexSchedulerEventTest;
 private:
   std::deque<std::uint32_t> queued_seqnos_;
   std::set<std::uint32_t> processing_seqnos_;
