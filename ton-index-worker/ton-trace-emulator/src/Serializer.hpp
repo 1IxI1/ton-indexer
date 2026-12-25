@@ -679,8 +679,9 @@ struct AddressInterfaces {
 template <class... T>
 constexpr bool always_false = false;
 
-inline AddressInterfaces parse_interfaces(std::vector<typename Trace::Detector::DetectedInterface> interfaces) {
+inline AddressInterfaces parse_interfaces(const std::vector<typename Trace::Detector::DetectedInterface>& interfaces) {
   AddressInterfaces result;
+  result.interfaces.reserve(interfaces.size());
   for (const auto& interface : interfaces) {
     std::visit([&](auto&& arg) {
       using T = std::decay_t<decltype(arg)>;

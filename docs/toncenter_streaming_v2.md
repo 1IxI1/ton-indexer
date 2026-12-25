@@ -364,7 +364,7 @@ Triggered by subscriptions including `"trace"`. Unlike address-based subscriptio
 
 ### AccountStateNotification
 
-Triggered by `"account_state_change"` — on each transaction executed on a subscribed address.
+Triggered by `"account_state_change"` when a block updates a subscribed account. The event reports the account state at the end of the block.
 This event is sent for finality levels `confirmed` and `finalized` but not for `pending`.
 
 #### Example
@@ -395,7 +395,7 @@ This event is sent for finality levels `confirmed` and `finalized` but not for `
 
 ### JettonsNotification
 
-Triggered by `"jettons_change"` — on every transaction executed on jetton wallet contract where subscribed address is it's own address or is it's owner.
+Triggered by `"jettons_change"` when a block updates a jetton wallet and the subscription matches the wallet or its owner. The balance includes all transfers in the block.
 This event is sent for finality levels `confirmed` and `finalized` but not for `pending`.
 
 #### Example
@@ -480,8 +480,8 @@ Finality and delivery semantics for each event type:
 | `transactions`         | `pending`, `confirmed`, `finalized`             | Emitted per trace as it progresses. Clients may receive multiple snapshots per trace with increasing finality. |
 | `actions`              | `pending`, `confirmed`, `finalized`             | Emitted per trace as actions are inferred and the trace finalizes. Some stages may be collapsed/omitted.       |
 | `trace`                | `pending`, `confirmed`, `finalized`             | Emitted per trace; includes full trace tree and all transactions/actions for the trace.                        |
-| `account_state_change` | `confirmed`, `finalized`                        | Emitted on every **confirmed**/**finalized** transaction executed on a subscribed address.                                   |
-| `jettons_change`       | `confirmed`, `finalized`                        | Emitted on every **confirmed**/**finalized** transaction on a jetton wallet where the subscribed address is wallet/owner.    |
+| `account_state_change` | `confirmed`, `finalized`                        | End-of-block snapshot for a subscribed account. |
+| `jettons_change`       | `confirmed`, `finalized`                        | End-of-block snapshot for a jetton wallet matching the subscribed wallet or owner address. |
 | `trace_invalidated`    | n/a                                             | Emitted when a previously-emitted `pending`/`confirmed` trace is deemed invalid; never after `finalized`.      |
 
 ### `min_finality` and delivery
@@ -503,6 +503,7 @@ For trace-based events (`transactions`, `actions`, `trace`):
 For non-trace events:
 
 * `account_state_change` and `jettons_change` are emitted with `finality = "confirmed"` and `finality = "finalized"` (no `pending` finality for these events).
+* Multiple transactions on the same account in one block share an end-of-block state and last transaction LT, even across traces. For example, two credits to one jetton wallet can produce one live balance update per finality. A newer snapshot can supersede an earlier one before delivery. Replay returns only retained snapshots; intermediate balances are unavailable. Use `transactions` to see the individual transfers.
 
 ---
 

@@ -25,7 +25,7 @@ class RedisConnectionActor final : public td::actor::Actor, private td::Observer
   void execute_with_reply(RedisPipeline data, RedisPipeline publications, td::Promise<std::int64_t> promise);
 
  private:
-  enum class Phase { Setup, Data, Publications };
+  enum class Phase { Setup, LoadScript, Data, Publications };
   struct ReaderDeleter {
     void operator()(redisReader* reader) const;
   };
@@ -33,6 +33,7 @@ class RedisConnectionActor final : public td::actor::Actor, private td::Observer
     RedisPipeline data;
     RedisPipeline publications;
     td::Promise<std::int64_t> promise;
+    bool retry_script{false};
   };
 
   RedisConnectionOptions options_;
@@ -41,6 +42,8 @@ class RedisConnectionActor final : public td::actor::Actor, private td::Observer
   std::unique_ptr<redisReader, ReaderDeleter> reader_;
   std::optional<Request> request_;
   RedisPipeline setup_;
+  RedisScript loaded_script_;
+  std::string script_sha_;
   Phase phase_ = Phase::Setup;
   std::size_t written_ = 0;
   std::size_t remaining_replies_ = 0;
@@ -56,6 +59,7 @@ class RedisConnectionActor final : public td::actor::Actor, private td::Observer
   void alarm() override;
   void tear_down() override;
   td::Status connect();
+  td::Status begin_data();
   td::Status drive();
   const RedisPipeline& pipeline() const;
   void start_phase(Phase phase);

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <hiredis/hiredis.h>
 #include <hiredis/read.h>
+#include <string_view>
 
 #include "RedisConnectionActor.h"
 
@@ -42,14 +43,10 @@ void RedisConnectionActor::execute_with_reply(RedisPipeline data, RedisPipeline 
   last_integer_reply_ = 0;
   deadline_ = td::Timestamp::in(options_.batch_timeout);
   alarm_timestamp() = deadline_;
-  if (socket_.empty()) {
-    auto status = connect();
-    if (status.is_error()) {
-      finish(std::move(status));
-      return;
-    }
-  } else {
-    start_phase(Phase::Data);
+  auto status = socket_.empty() ? connect() : begin_data();
+  if (status.is_error()) {
+    finish(std::move(status));
+    return;
   }
   yield();
 }
@@ -90,11 +87,30 @@ void RedisConnectionActor::start_up() {
 }
 
 const RedisPipeline& RedisConnectionActor::pipeline() const {
-  if (phase_ == Phase::Setup)
+  if (phase_ == Phase::Setup || phase_ == Phase::LoadScript)
     return setup_;
   if (phase_ == Phase::Data)
     return request_->data;
   return request_->publications;
+}
+
+td::Status RedisConnectionActor::begin_data() {
+  auto& data = request_->data;
+  if (data.script() && data.script() != loaded_script_) {
+    setup_ = RedisPipeline{};
+    TRY_STATUS(setup_.append({"SCRIPT", "LOAD", *data.script()}, options_.max_batch_bytes));
+    start_phase(Phase::LoadScript);
+    return td::Status::OK();
+  }
+  if (data.script()) {
+    data.set_script_sha(script_sha_);
+  }
+  start_phase(Phase::Data);
+  if (request_->retry_script) {
+    written_ = data.script_offset();
+    remaining_replies_ = 1;
+  }
+  return td::Status::OK();
 }
 
 void RedisConnectionActor::start_phase(Phase phase) {
@@ -157,12 +173,26 @@ td::Status RedisConnectionActor::drive() {
       if (reply->len > kMaxReplyBytes)
         return td::Status::Error("Redis reply exceeds the size limit");
       if (reply->type == REDIS_REPLY_ERROR) {
-        if (!first_error_) {
+        const auto error = std::string_view(reply->str, reply->len);
+        if (!first_error_ && phase_ == Phase::Data && remaining_replies_ == 1 && request_->data.script() &&
+            !request_->retry_script && (error == "NOSCRIPT" || error.starts_with("NOSCRIPT "))) {
+          // Redis rejected this command before executing any Lua. Keep the
+          // original deadline and retry just the trailing EVALSHA once.
+          loaded_script_.reset();
+          request_->retry_script = true;
+        } else if (!first_error_) {
           // Setup errors deliberately omit server text, which might echo AUTH arguments.
           first_error_ = phase_ == Phase::Setup
                              ? td::Status::Error("Redis authentication or database selection failed")
                              : td::Status::Error("Redis command failed: " + std::string(reply->str, reply->len));
         }
+      } else if (phase_ == Phase::LoadScript) {
+        if (reply->type != REDIS_REPLY_STRING || reply->len != 40 ||
+            std::string_view(reply->str, reply->len).find_first_not_of("0123456789abcdef") != std::string_view::npos) {
+          return td::Status::Error("Invalid SCRIPT LOAD reply");
+        }
+        loaded_script_ = request_->data.script();
+        script_sha_.assign(reply->str, reply->len);
       } else if ((phase_ == Phase::Setup && reply->type != REDIS_REPLY_STATUS) ||
                  (reply->type != REDIS_REPLY_INTEGER &&
                   !(reply->type == REDIS_REPLY_STATUS && td::Slice(reply->str, reply->len) == "OK"))) {
@@ -207,9 +237,14 @@ void RedisConnectionActor::phase_finished() {
     finish(std::move(*first_error_));
     return;
   }
-  if (phase_ == Phase::Setup) {
+  if (phase_ == Phase::Setup || phase_ == Phase::LoadScript ||
+      (phase_ == Phase::Data && request_->retry_script && !loaded_script_)) {
     setup_ = RedisPipeline{};
-    start_phase(Phase::Data);
+    auto status = begin_data();
+    if (status.is_error()) {
+      finish(std::move(status));
+      return;
+    }
   } else if (phase_ == Phase::Data) {
     // Preserve the existing visibility barrier: publish trace notifications
     // only after every data command has successfully replied.
@@ -258,6 +293,8 @@ void RedisConnectionActor::close_connection() {
   socket_.close();
   reader_.reset();
   setup_ = RedisPipeline{};
+  loaded_script_.reset();
+  script_sha_.clear();
   connecting_ = false;
 }
 

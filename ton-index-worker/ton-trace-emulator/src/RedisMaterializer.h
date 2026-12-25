@@ -52,8 +52,17 @@ struct AccountStateWrite {
   FinalityState finality{FinalityState::Confirmed};
   std::string state;
   std::string interfaces;
+  std::string jetton_owner;
 
   std::string redis_key() const;
+};
+
+// Only finalized nodes from earlier masterchain blocks can be reused. Keep
+// the original plan intact for a full replacement if Redis lost this base.
+struct FinalizedTraceBase {
+  std::uint32_t seqno{0};
+  std::string node_digest;
+  std::vector<std::size_t> retained_fields;
 };
 
 struct RedisWritePlan {
@@ -68,6 +77,7 @@ struct RedisWritePlan {
   std::vector<AccountStateWrite> account_states;
   std::string raw_external_message_hash;
   std::vector<std::pair<std::string, std::string>> publications;
+  std::optional<FinalizedTraceBase> finalized_base;
 };
 
 struct RedisWriteBatch {
@@ -102,11 +112,16 @@ class RedisMaterializer final : public td::actor::Actor {
     Completion completion;
     td::Timer timer;
   };
+  struct FinalizedWrite {
+    td::Promise<std::int64_t> promise;
+    td::Timer timer;
+    ton::BlockSeqno seqno;
+    std::optional<RedisWritePlan> fallback;
+  };
   struct Slot {
     td::actor::ActorOwn<RedisConnectionActor> connection;
     std::optional<Pending> pending;
-    std::optional<td::Promise<std::int64_t>> finalized;
-    td::Timer finalized_timer;
+    std::optional<FinalizedWrite> finalized;
   };
 
   RedisConnectionOptions options_;
@@ -117,6 +132,7 @@ class RedisMaterializer final : public td::actor::Actor {
   void execute_control(RedisPipeline pipeline, td::Promise<std::int64_t> promise);
   std::optional<std::size_t> free_slot() const;
   void ensure_slot(std::size_t index);
+  void send_finalized(std::size_t index, RedisWritePlan plan);
   void finalized_finished(std::size_t index, td::Result<std::int64_t> result);
 
   void finished(std::size_t index, td::Result<td::Unit> result);

@@ -18,6 +18,8 @@
 
 #include "RedisMaterializer.h"
 #include "StreamingHints.h"
+#include "TraceMaterialization.h"
+#include "TraceTestUtils.h"
 #include "ChannelListener.h"
 #include "FinalizedTraceScheduler.h"
 #include "ton/ton-tl.hpp"
@@ -227,13 +229,95 @@ RedisWriteBatch batch(std::string key = "trace", std::string value = "value") {
   return RedisWriteBatch{{std::move(plan)}};
 }
 
-void read_data(Peer& peer, const std::string& key = "trace") {
+const std::string kScriptSha(40, 'a');
+using ScriptCommands = std::vector<std::vector<std::string>>;
+
+struct LegacyAccountHint {
+  std::string account;
+  std::uint64_t lt;
+  std::uint8_t finality;
+  MSGPACK_DEFINE_MAP(account, lt, finality);
+};
+
+AccountStateWrite wallet_snapshot(FinalityState finality) {
+  using namespace trace_test;
+  auto external = message(705, true);
+  auto fragment = trace(node(external, {}, finality), external);
+  const auto address = fragment.root->address;
+  block::Account account(address.workchain, address.addr.cbits());
+  ASSERT_TRUE(account.init_new(1000));
+  account.last_trans_lt_ = 110;
+  fragment.committed_accounts.emplace(address, std::move(account));
+  JettonWalletDetectorR::Result wallet;
+  wallet.address = address;
+  wallet.owner = block::StdAddress{0, hash('b')};
+  wallet.jetton = block::StdAddress{0, hash('c')};
+  wallet.balance = td::make_refint(30);
+  fragment.committed_interfaces[address].emplace_back(wallet);
+  RedisWritePlan plan;
+  trace_materialization::append_account_state_writes(plan, fragment).ensure();
+  ASSERT_EQ(1u, plan.account_states.size());
+  ASSERT_EQ(trace_materialization::account_key(wallet.owner), plan.account_states[0].jetton_owner);
+  return std::move(plan.account_states[0]);
+}
+
+std::vector<RedisWritePlan> finalized_steps(const std::string& key, std::uint32_t count) {
+  ActiveTrace state;
+  state.metadata["root_node"] = "node-0";
+  state.finality = FinalityState::Finalized;
+  std::vector<RedisWritePlan> plans;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto before = trace_materialization::collect_trace_index_refs(state);
+    auto field = "node-" + std::to_string(i);
+    state.update_seq = 100 + i;
+    state.nodes.apply_update(TraceStateUpdate{field, {TraceStateNode{
+        .key = field,
+        .finality = TraceStateFinality::Finalized,
+        .fingerprint = "tx-" + std::to_string(i),
+        .serialized = std::make_shared<const std::string>(std::string("value\0", 6) + field),
+        .mc_seqno = 100 + i,
+        .internal_child_keys = {"node-" + std::to_string(i + 1)},
+        .index_refs = {{key + ":index", key + ":" + field, 100 + i}},
+    }}});
+    auto plan = trace_materialization::build_finalized_snapshot(key, state, 900);
+    plan.indexes_to_remove = std::move(before);
+    plan.raw_external_message_hash = key + ":raw";
+    plan.publications = {{key, std::to_string(state.update_seq)}};
+    plans.push_back(std::move(plan));
+  }
+  return plans;
+}
+
+std::string load_script(Peer& peer) {
+  auto load = peer.command();
+  ASSERT_EQ(3u, load.size());
+  ASSERT_EQ("SCRIPT", load[0]);
+  ASSERT_EQ("LOAD", load[1]);
+  peer.reply("$40\r\n" + kScriptSha + "\r\n");
+  return load[2];
+}
+
+ScriptCommands unpack_commands(const std::string& packed) {
+  return msgpack::unpack(packed.data(), packed.size()).get().as<ScriptCommands>();
+}
+
+ScriptCommands read_account_script(Peer& peer) {
+  auto call = peer.command();
+  ASSERT_EQ(4u, call.size());
+  ASSERT_EQ("EVALSHA", call[0]);
+  ASSERT_EQ(kScriptSha, call[1]);
+  ASSERT_EQ("0", call[2]);
+  return unpack_commands(call[3]);
+}
+
+void read_data(Peer& peer, const std::string& key = "trace", bool cold = true) {
+  if (cold) load_script(peer);
   ASSERT_EQ(std::vector<std::string>({"HSET", key, "node", "value"}), peer.command());
-  ASSERT_EQ(std::vector<std::string>({"SETEX", "tr_in_msg:external-hash", "600", key}), peer.command());
+  ASSERT_EQ(ScriptCommands({{"LINK_TRACE", key, "external-hash", "0"}}), read_account_script(peer));
 }
 
 void finish_data(Peer& peer) {
-  peer.reply(":1\r\n+OK\r\n");
+  peer.reply(":1\r\n:1\r\n");
   ASSERT_EQ(std::vector<std::string>({"PUBLISH", "streaming_transactions", "notice"}), peer.command());
   peer.reply(":1\r\n");
 }
@@ -581,6 +665,78 @@ TEST(RedisTransport, binary_safe_encoding_and_limit) {
   ASSERT_EQ(1u, pipeline.replies());
 }
 
+TEST(RedisTransport, script_commands_pack_binary_arguments_directly_and_reject_oversized_input) {
+  RedisScriptCommands packed;
+  const std::string value("a\0b\r\n", 5);
+  packed.append({"HSET", "trace", "node", value}, kEncodeLimit).ensure();
+  packed.append({"PUBLISH", "channel", ""}, kEncodeLimit).ensure();
+  const auto size = packed.bytes().size();
+  ASSERT_TRUE(packed.append({}, kEncodeLimit).is_error());
+  ASSERT_TRUE(packed.append(std::vector<td::Slice>(7501, "x"), kEncodeLimit).is_error());
+  ASSERT_TRUE(packed.append({"SET", "field", value}, size + 3).is_error());
+  ASSERT_EQ(size, packed.bytes().size());
+  ASSERT_EQ(ScriptCommands({{"HSET", "trace", "node", value}, {"PUBLISH", "channel", ""}}),
+            unpack_commands(packed.bytes().str()));
+}
+
+TEST(RedisTransport, account_script_reload_retries_only_the_missed_call_before_trace_notifications) {
+  FakeRedis server;
+  auto next = batch("next");
+  auto& accounts = next.plans[0].account_states;
+  accounts.push_back(wallet_snapshot(FinalityState::Confirmed));
+  for (std::uint64_t i = 1; i < 10; ++i) {
+    accounts.push_back({"account-" + std::to_string(i), i, FinalityState::Confirmed, "state", ""});
+  }
+  const auto legacy = pack_streaming_hint(LegacyAccountHint{"old", 10, 1});
+  StreamingAccountStateHint old;
+  msgpack::unpack(legacy.data(), legacy.size()).get().convert(old);
+  ASSERT_TRUE(!old.is_jetton_wallet.has_value() && old.jetton_owner.empty());
+  server.run([&] {
+    auto peer = server.accept();
+    auto script = load_script(peer);
+    read_data(peer, "trace", false);
+    finish_data(peer);
+    ASSERT_EQ(std::vector<std::string>({"HSET", "next", "node", "value"}), peer.command());
+    auto call = peer.command();
+    ASSERT_EQ("EVALSHA", call[0]);
+    ASSERT_EQ(kScriptSha, call[1]);
+    ASSERT_TRUE(call[3].size() + call[1].size() < 10 * 589);  // Former script text alone.
+    auto commands = unpack_commands(call[3]);
+    ASSERT_EQ(accounts.size() + 1, commands.size());
+    for (std::size_t i = 0; i < accounts.size(); ++i) {
+      const auto& cmd = commands[i];
+      ASSERT_EQ("ACCOUNT_STATE", cmd[0]);
+      ASSERT_EQ(accounts[i].redis_key(), cmd[1]);
+      auto packed = msgpack::unpack(cmd[5].data(), cmd[5].size());
+      auto hint = packed.get().as<StreamingAccountStateHint>();
+      ASSERT_EQ(i == 0, hint.is_jetton_wallet.value());
+      ASSERT_EQ(accounts[i].jetton_owner, hint.jetton_owner);
+      auto compatible = packed.get().as<LegacyAccountHint>();
+      ASSERT_EQ(accounts[i].account, compatible.account);
+      ASSERT_EQ(accounts[i].lt, compatible.lt);
+      ASSERT_EQ(1u, compatible.finality);
+    }
+    ASSERT_EQ("LINK_TRACE", commands.back()[0]);
+    peer.reply(":1\r\n-NOSCRIPT No matching script. Please use EVAL.\r\n");
+    ASSERT_EQ(script, load_script(peer));
+    ASSERT_EQ(call, peer.command());  // Neither HSET nor the earlier PUBLISH was repeated.
+    peer.expect_no_command();
+    peer.reply(":1\r\n");
+    ASSERT_EQ(std::vector<std::string>({"PUBLISH", "streaming_transactions", "notice"}), peer.command());
+    peer.reply(":1\r\n");
+  });
+  with_materializer(server.options(), 1, [&](auto& writer) {
+    td::actor::send_closure(writer, &RedisMaterializer::write, batch(),
+        [&](td::Status status, RedisWriteBatch) {
+          status.ensure();
+          td::actor::send_closure(writer, &RedisMaterializer::write, next,
+              [](td::Status done, RedisWriteBatch) { done.ensure(); stop_scheduler(); }, td::Timer());
+        }, td::Timer());
+  });
+  server.join();
+  ASSERT_EQ(1, server.accepted_.load());
+}
+
 TEST(RedisTransport, partial_replies_auth_select_publish_barrier_and_reuse) {
   FakeRedis server;
   server.run([&] {
@@ -591,12 +747,12 @@ TEST(RedisTransport, partial_replies_auth_select_publish_barrier_and_reuse) {
     peer.expect_no_command();
     peer.reply("K\r\n");
     read_data(peer);
-    peer.reply(":1\r\n+O");
+    peer.reply(":1\r\n:1");
     peer.expect_no_command();
-    peer.reply("K\r\n");
+    peer.reply("\r\n");
     ASSERT_EQ(std::vector<std::string>({"PUBLISH", "streaming_transactions", "notice"}), peer.command());
     peer.reply(":0\r\n");
-    read_data(peer, "second");
+    read_data(peer, "second", false);
     finish_data(peer);
   });
   int completions = 0;
@@ -629,7 +785,7 @@ TEST(RedisTransport, command_error_suppresses_publications_and_next_batch_reconn
     {
       auto peer = server.accept();
       read_data(peer);
-      peer.reply("-WRONGTYPE test\r\n+OK\r\n");
+      peer.reply("-WRONGTYPE test\r\n:1\r\n");
       peer.expect_closed();  // No PUBLISH after a failed data command.
     }
     auto peer = server.accept();
@@ -664,12 +820,13 @@ TEST(RedisTransport, new_root_and_version_are_written_before_obsolete_fields_are
   FakeRedis server;
   server.run([&] {
     auto peer = server.accept();
+    load_script(peer);
     ASSERT_EQ(std::vector<std::string>({"HSET", "trace", "root_node", "new-root", "new-root", "payload",
                                        "update_seq", "2"}), peer.command());
     ASSERT_EQ(std::vector<std::string>({"HDEL", "trace", "old-root"}), peer.command());
-    ASSERT_EQ(std::vector<std::string>({"SETEX", "tr_in_msg:external-hash", "600", "trace"}), peer.command());
+    ASSERT_EQ(ScriptCommands({{"LINK_TRACE", "trace", "external-hash", "0"}}), read_account_script(peer));
     peer.expect_no_command();
-    peer.reply(":3\r\n:1\r\n+OK\r\n");
+    peer.reply(":3\r\n:1\r\n:1\r\n");
     ASSERT_EQ(std::vector<std::string>({"PUBLISH", "streaming_transactions", "notice"}), peer.command());
     peer.reply(":0\r\n");
   });
@@ -692,7 +849,7 @@ TEST(RedisTransport, disconnect_after_partial_reply_does_not_replay_batch) {
     {
       auto peer = server.accept();
       read_data(peer);
-      peer.reply(":1\r\n+O");
+      peer.reply(":1\r\n:1");
     }
     auto peer = server.accept();
     read_data(peer, "second");
@@ -845,13 +1002,14 @@ TEST(RedisTransport, large_request_handles_partial_writes_and_keeps_poll_worker_
   value[777] = '\0';
   server.run([&] {
     auto peer = server.accept();
+    load_script(peer);
     auto until = std::chrono::steady_clock::now() + 1s;
     while (!heartbeat && std::chrono::steady_clock::now() < until) {
       std::this_thread::sleep_for(1ms);
     }
     CHECK(heartbeat);
     ASSERT_EQ(std::vector<std::string>({"HSET", "trace", "node", value}), peer.command());
-    ASSERT_EQ("SETEX", peer.command().front());
+    ASSERT_EQ(1u, read_account_script(peer).size());
     finish_data(peer);
   });
   with_materializer(server.options(), 1, [&](auto& materializer) {
@@ -873,12 +1031,17 @@ TEST(RedisTransport, many_replies_yield_without_losing_pipeline_order) {
   constexpr int count = 350;
   server.run([&] {
     auto peer = server.accept();
+    load_script(peer);
+    ScriptCommands links;
     for (int i = 0; i < count; ++i) {
-      read_data(peer, "trace-" + std::to_string(i));
+      const auto key = "trace-" + std::to_string(i);
+      ASSERT_EQ(std::vector<std::string>({"HSET", key, "node", "value"}), peer.command());
+      links.push_back({"LINK_TRACE", key, "external-hash", "0"});
     }
+    ASSERT_EQ(links, read_account_script(peer));
     std::string replies;
-    for (int i = 0; i < count; ++i) {
-      replies += ":1\r\n+OK\r\n";
+    for (int i = 0; i <= count; ++i) {
+      replies += ":1\r\n";
     }
     peer.reply(replies);
     for (int i = 0; i < count; ++i) {
@@ -914,8 +1077,9 @@ TEST(RedisTransport, sixteen_connections_progress_without_sixteen_worker_threads
     std::vector<Peer> peers;
     for (int i = 0; i < 16; ++i) {
       peers.push_back(server.accept());
+      load_script(peers.back());
       ASSERT_EQ("HSET", peers.back().command().front());
-      ASSERT_EQ("SETEX", peers.back().command().front());
+      ASSERT_EQ(1u, read_account_script(peers.back()).size());
     }
     auto until = std::chrono::steady_clock::now() + 1s;
     while (!heartbeat && std::chrono::steady_clock::now() < until) {
@@ -963,6 +1127,60 @@ TEST(RedisTransport, oversized_batch_fails_before_opening_a_connection) {
   ASSERT_EQ(0, server.accepted_.load());
 }
 
+TEST(RedisTransport, two_credits_share_the_block_balance_for_live_and_replay) {
+  const auto* uri = std::getenv("TON_REDIS_TRANSPORT_TEST_URI");
+  if (!uri) {
+    LOG(INFO) << "Skipping real Redis block snapshot integration";
+    return;
+  }
+  auto options = parse_redis_connection_options(uri).move_as_ok();
+  auto client = sw::redis::Uri(uri).connection_options();
+  client.socket_timeout = 2s;
+  sw::redis::Redis redis(client);
+  const auto channel = "wallet-snapshot-test:" + std::to_string(getpid());
+  for (auto finality : {FinalityState::Confirmed, FinalityState::Finalized}) {
+    auto wallet = wallet_snapshot(finality);
+    const auto key = wallet.redis_key();
+    ASSERT_EQ(0, redis.exists(key));
+    std::vector<StreamingAccountStateHint> live;
+    bool drained = false;
+    auto subscriber = redis.subscriber();
+    subscriber.on_message([&](std::string source, std::string data) {
+      if (source == channel) {
+        drained = true;
+      } else {
+        auto hint = msgpack::unpack(data.data(), data.size()).get().as<StreamingAccountStateHint>();
+        if (hint.account == wallet.account) live.push_back(std::move(hint));
+      }
+    });
+    subscriber.subscribe("streaming_account_states");
+    subscriber.subscribe(channel);
+    subscriber.consume();
+    subscriber.consume();
+    // Both traces observe the same shard state after credits at LT 100 and 110.
+    RedisWritePlan first, second;
+    first.trace_key = channel + ":first";
+    second.trace_key = channel + ":second";
+    first.account_states = second.account_states = {wallet};
+    second.publications = {{channel, "done"}};
+    with_materializer(options, 1, [&](auto& writer) {
+      td::actor::send_closure(writer, &RedisMaterializer::write, RedisWriteBatch{{first, second}},
+          [](td::Status result, RedisWriteBatch) { result.ensure(); stop_scheduler(); }, td::Timer());
+    });
+    while (!drained) subscriber.consume();
+    ASSERT_EQ(1u, live.size());
+    ASSERT_EQ(110u, live.front().lt);
+    ASSERT_TRUE(live.front().is_jetton_wallet.value());
+    ASSERT_EQ(wallet.jetton_owner, live.front().jetton_owner);
+    ASSERT_EQ("110", redis.hget(key, "lt").value());
+    ASSERT_EQ(wallet.state, redis.hget(key, "state").value());
+    ASSERT_EQ(wallet.interfaces, redis.hget(key, "interfaces").value());
+    ASSERT_EQ(0, redis.exists(first.trace_key));
+    ASSERT_EQ(0, redis.exists(second.trace_key));
+    redis.del(key);
+  }
+}
+
 TEST(RedisTransport, real_redis_data_indexes_lua_publications_and_cleanup) {
   // Opt in with an isolated Redis URI. The normal suite uses only FakeRedis.
   const auto* uri = std::getenv("TON_REDIS_TRANSPORT_TEST_URI");
@@ -1005,6 +1223,7 @@ TEST(RedisTransport, real_redis_data_indexes_lua_publications_and_cleanup) {
   first.account_states = {{account, 100, FinalityState::Finalized, binary, "interfaces"}};
   first.publications = {{channel, "first"}};
   auto second = first;
+  second.raw_external_message_hash = prefix + "other-raw-hash";
   second.fields_to_set = {{"marker", "second"}};
   second.account_states.front().lt = 99;  // The Lua guard must keep the newer state.
   second.account_states.front().state = "stale";
@@ -1025,6 +1244,10 @@ TEST(RedisTransport, real_redis_data_indexes_lua_publications_and_cleanup) {
   ASSERT_TRUE(!redis.zscore(index_key, stale_member));
   ASSERT_EQ(static_cast<double>(12345678901234567ULL), *redis.zscore(index_key, member));
   ASSERT_EQ(trace_key, *redis.get("tr_in_msg:" + external_hash));
+  ASSERT_EQ(trace_key, *redis.get("tr_in_msg:" + second.raw_external_message_hash));
+  // An ordinary open trace with a 900s lifecycle remains searchable at 601s.
+  ASSERT_EQ(-1, redis.ttl(trace_key));
+  ASSERT_EQ(-1, redis.ttl("tr_in_msg:" + external_hash));
   ASSERT_EQ(binary, *redis.hget("account_finalized:" + account, "state"));
   ASSERT_EQ("100", *redis.hget("account_finalized:" + account, "lt"));
   while (notices.size() < 3) {
@@ -1037,7 +1260,7 @@ TEST(RedisTransport, real_redis_data_indexes_lua_publications_and_cleanup) {
   RedisWritePlan cleanup;
   cleanup.trace_key = trace_key;
   cleanup.erase_trace = true;
-  cleanup.raw_external_message_hash = external_hash;
+  cleanup.raw_external_message_hash = second.raw_external_message_hash;
   cleanup.indexes_to_remove = {{index_key, member, 0}};
   cleanup.publications = {{channel, "deleted"}};
   with_materializer(options, 1, [&](auto& materializer) {
@@ -1051,9 +1274,142 @@ TEST(RedisTransport, real_redis_data_indexes_lua_publications_and_cleanup) {
   });
   ASSERT_EQ(0, redis.exists(trace_key));
   ASSERT_EQ(0, redis.exists("tr_in_msg:" + external_hash));
+  ASSERT_EQ(0, redis.exists("tr_in_msg:" + second.raw_external_message_hash));
+  ASSERT_EQ(0, redis.exists("tr_in_msgs:" + trace_key));
   ASSERT_TRUE(!redis.zscore(index_key, member));
   subscriber.consume();
   ASSERT_EQ(std::make_pair(channel, std::string("deleted")), notices.back());
+}
+
+TEST(RedisTransport, finalized_continuations_send_only_new_nodes_and_retry_missing_base_once) {
+  FakeRedis server;
+  auto steps = finalized_steps("trace", 10);
+  server.run([&] {
+    auto peer = server.accept();
+    load_script(peer);
+    std::size_t node_values = 0;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      auto call = peer.command();
+      ASSERT_EQ(11u, call.size());
+      ASSERT_EQ("EVALSHA", call[0]);
+      ASSERT_EQ(kScriptSha, call[1]);
+      ASSERT_EQ("finalized:version:trace", call[3]);
+      ASSERT_EQ("trace", call[4]);
+      ASSERT_EQ(std::to_string(100 + i), call[5]);
+      ASSERT_EQ(i ? std::to_string(99 + i) : std::string{}, call[8]);
+      ASSERT_EQ(std::to_string(i), call[10]);
+      const auto commands = unpack_commands(call[7]);
+      ASSERT_EQ(i ? "HSET" : "DEL", commands.front()[0]);
+      const auto& set = commands[i ? 0 : 1];
+      ASSERT_EQ("HSET", set[0]);
+      for (std::size_t j = 2; j < set.size(); j += 2) {
+        if (set[j].starts_with("node-")) {
+          ++node_values;
+          ASSERT_EQ("node-" + std::to_string(i), set[j]);
+          ASSERT_EQ(std::string("value\0", 6) + set[j], set[j + 1]);
+        }
+      }
+      ASSERT_EQ(std::vector<std::string>({"ZADD", "trace:index", std::to_string(100 + i),
+                                         "trace:node-" + std::to_string(i)}), commands[i ? 1 : 2]);
+      ASSERT_EQ("PUBLISH", commands.back()[0]);
+      if (i == 5 || i == 8) {
+        peer.reply(":-1\r\n");
+        auto full = peer.command();
+        ASSERT_EQ(call[5], full[5]);
+        ASSERT_TRUE(full[8].empty());
+        auto fallback = unpack_commands(full[7]);
+        ASSERT_EQ("DEL", fallback[0][0]);
+        ASSERT_EQ("HSET", fallback[1][0]);
+        ASSERT_EQ(2 + 2 * steps[i].fields_to_set.size(), fallback[1].size());
+        std::size_t pos = 2;
+        for (const auto& [field, value] : steps[i].fields_to_set) {
+          ASSERT_EQ(field, fallback[1][pos]);
+          ASSERT_EQ(value, fallback[1][pos + 1]);
+          pos += 2;
+        }
+      }
+      // Another producer may win the race between comparison and replacement.
+      peer.reply(i == 8 ? ":0\r\n" : ":1\r\n");
+    }
+    ASSERT_EQ(10u, node_values);
+  });
+  with_materializer(server.options(), 1, [&](auto& writer) {
+    auto id = writer.get();
+    auto run = std::make_shared<std::function<void(std::size_t)>>();
+    std::weak_ptr<std::function<void(std::size_t)>> weak = run;
+    *run = [&, id, weak](std::size_t i) {
+      if (i == steps.size()) {
+        stop_scheduler();
+        return;
+      }
+      auto done = td::PromiseCreator::lambda([i, next = weak.lock()](td::Result<std::int64_t> r) {
+        ASSERT_TRUE(r.is_ok());
+        ASSERT_EQ(i == 8 ? 0 : 1, r.move_as_ok());
+        (*next)(i + 1);
+      });
+      td::actor::send_closure(id, &RedisMaterializer::write_finalized_trace,
+                              static_cast<ton::BlockSeqno>(100 + i), steps[i], std::move(done));
+    };
+    (*run)(0);
+  });
+  server.join();
+}
+
+TEST(RedisTransport, finalized_delta_restores_expired_and_divergent_snapshots_without_duplicate_publications) {
+  const auto* uri = std::getenv("TON_FINALIZED_TEST_REDIS_URI");
+  if (!uri) {
+    LOG(INFO) << "Skipping real Redis finalized delta integration";
+    return;
+  }
+  auto options = parse_redis_connection_options(uri).move_as_ok();
+  auto client = sw::redis::Uri(uri).connection_options();
+  client.socket_timeout = 2s;
+  sw::redis::Redis redis(client);
+  const auto key = "delta-test:" + std::to_string(getpid());
+  const auto plans = finalized_steps(key, 7);
+  std::vector<std::string> notices;
+  auto subscriber = redis.subscriber();
+  subscriber.on_message([&](std::string, std::string payload) { notices.push_back(std::move(payload)); });
+  subscriber.subscribe(key);
+  subscriber.consume();
+  auto write = [&](std::uint32_t seqno, const RedisWritePlan& plan, int expected) {
+    with_materializer(options, 1, [&](auto& writer) {
+      td::actor::send_closure(writer, &RedisMaterializer::write_finalized_trace, seqno, plan,
+          td::PromiseCreator::lambda([expected](td::Result<std::int64_t> r) {
+            ASSERT_TRUE(r.is_ok());
+            ASSERT_EQ(expected, r.move_as_ok());
+            stop_scheduler();
+          }));
+    });
+  };
+  write(100, plans[0], 1);
+  write(101, plans[1], 1);
+  redis.del(key);  // Snapshot TTL elapsed; the version marker survived.
+  write(102, plans[2], 1);
+  ASSERT_TRUE(redis.hget(key, "node-0").has_value());
+  write(104, plans[4], 1);  // Another producer built on block 103, not 102.
+  ASSERT_TRUE(redis.hget(key, "node-3").has_value());
+  write(103, plans[3], 0);
+  redis.hdel(key, "_finalized_nodes");  // Legacy snapshot without the node identity.
+  write(105, plans[5], 1);
+  redis.hdel(key, "node-2");
+  write(106, plans[6], 1);
+  for (const auto& [field, value] : plans.back().fields_to_set) {
+    ASSERT_EQ(value, redis.hget(key, field).value());
+  }
+  ASSERT_EQ(7, redis.zcard(key + ":index"));
+  ASSERT_TRUE(redis.ttl("tr_in_msg:" + key + ":raw") > 601);
+  redis.publish(key, "done");
+  while (notices.empty() || notices.back() != "done") subscriber.consume();
+  ASSERT_EQ(std::vector<std::string>({"100", "101", "102", "104", "105", "106", "done"}), notices);
+  RedisWritePlan cleanup;
+  cleanup.trace_key = key;
+  cleanup.erase_trace = true;
+  cleanup.indexes_to_remove = plans.back().indexes_to_add;
+  write(107, cleanup, 1);
+  ASSERT_EQ(0, redis.exists(key + ":index"));
+  ASSERT_EQ(0, redis.exists("tr_in_msg:" + key + ":raw"));
+  redis.del("finalized:version:" + key);
 }
 
 TEST(RedisTransport, finalized_trace_versions_deduplicate_and_retry_type_errors) {
@@ -1143,8 +1499,8 @@ TEST(RedisTransport, finalized_trace_versions_deduplicate_and_retry_type_errors)
   ASSERT_TRUE(redis.ttl(trace) > 0);
   ASSERT_EQ("101", redis.get("finalized:version:" + trace).value());
   ASSERT_TRUE(redis.ttl("finalized:version:" + trace) > redis.ttl(trace));
-  for (const auto& key : {trace, trace + ":wrong-index", "tr_in_msg:" + trace, "finalized:version:" + trace,
-                          std::string("health:ton-trace-emulator")}) {
+  for (const auto& key : {trace, trace + ":wrong-index", "tr_in_msg:" + trace, "tr_in_msgs:" + trace,
+                          "finalized:version:" + trace, std::string("health:ton-trace-emulator")}) {
     redis.del(key);
   }
 }
@@ -1160,8 +1516,10 @@ TEST(RedisTransport, finalized_trace_jobs_use_bounded_parallel_connections_and_r
     }
     std::set<std::string> received;
     for (auto& peer : peers) {
+      load_script(peer);
       const auto command = peer.command();
-      ASSERT_EQ("EVAL", command[0]);
+      ASSERT_EQ("EVALSHA", command[0]);
+      ASSERT_EQ(kScriptSha, command[1]);
       received.insert(command[3]);
     }
     ASSERT_EQ(std::set<std::string>({"finalized:version:trace-0", "finalized:version:trace-1", "finalized:version:trace-2"}), received);
@@ -1344,6 +1702,7 @@ TEST(RedisTransport, finalized_account_states_keep_latest_lt_and_deduplicate_aft
   for (const auto& p : {a, b, stale, equal, newest}) {
     redis.del(p.trace_key);
     redis.del("tr_in_msg:" + p.raw_external_message_hash);
+    redis.del("tr_in_msgs:" + p.trace_key);
     redis.del("finalized:version:" + p.trace_key);
   }
   redis.del("health:ton-trace-emulator");
@@ -1448,6 +1807,7 @@ TEST(RedisTransport, producer_can_write_known_traces_after_another_producer_fini
   for (const auto& key : {a.trace_key, b.trace_key}) {
     redis.del(key);
     redis.del("tr_in_msg:" + key);
+    redis.del("tr_in_msgs:" + key);
     redis.del("finalized:version:" + key);
   }
   redis.del("health:ton-trace-emulator");
@@ -1458,10 +1818,12 @@ TEST(RedisTransport, finalized_scheduler_retries_all_redis_errors_without_advanc
   server.run([&] {
     auto a = server.accept();
     auto b = server.accept();
+    load_script(a);
+    load_script(b);
     const auto first = a.command();
     const auto failed = b.command();
-    ASSERT_EQ("1", first[2]);
-    ASSERT_EQ("1", failed[2]);
+    ASSERT_EQ("2", first[2]);
+    ASSERT_EQ("2", failed[2]);
     b.reply("-ERR WRONGTYPE\r\n");
     b.expect_closed();
 
@@ -1469,20 +1831,23 @@ TEST(RedisTransport, finalized_scheduler_retries_all_redis_errors_without_advanc
     // No finish request is allowed while either job is still unacknowledged.
     for (const auto* error : {"NOPERM", "WRONGTYPE"}) {
       auto retry = server.accept();
+      load_script(retry);
       ASSERT_EQ(failed, retry.command());
       retry.reply(std::string("-ERR ") + error + "\r\n");
       retry.expect_closed();
     }
     auto retry = server.accept();
+    load_script(retry);
     const auto repeated = retry.command();
-    ASSERT_EQ("1", repeated[2]);
-    ASSERT_EQ(failed[6], repeated[6]);
+    ASSERT_EQ(failed, repeated);
     retry.reply(":0\r\n"); // Another producer may already have written it.
     a.reply(":1\r\n");
 
     for (const std::string error : {"NOPERM", "READONLY", "WRONGTYPE", ""}) {
       auto control = server.accept();
+      load_script(control);
       const auto finish = control.command();
+      ASSERT_EQ("EVALSHA", finish[0]);
       ASSERT_EQ("1", finish[2]);
       ASSERT_EQ("health:ton-trace-emulator", finish[3]);
       ASSERT_EQ("100", finish[4]);

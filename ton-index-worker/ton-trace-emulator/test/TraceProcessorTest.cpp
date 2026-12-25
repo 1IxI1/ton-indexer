@@ -365,7 +365,18 @@ TEST(TraceProcessor, real_redis_declined_promotion_uses_regular_finalized_update
   auto options = sw::redis::Uri(uri).connection_options();
   options.socket_timeout = std::chrono::seconds(2);
   sw::redis::Redis redis(options);
-  const auto trace_key = "root-replacement-test:" + std::to_string(td::Time::now());
+  // Two encodings of one external message, with and without a referenced StateInit.
+  const auto marker = static_cast<std::uint32_t>(td::Time::now());
+  vm::CellBuilder builder;
+  builder.store_long(2, 2).store_long(0, 2);
+  address(builder);
+  auto a = builder.store_long(0, 4).store_long(3, 2).store_ref(vm::CellBuilder().store_long(0, 5).finalize())
+               .store_long(0, 1).store_long(marker, 32).finalize();
+  auto b = message(marker, true);
+  auto normalized = ext_in_msg_get_normalized_hash(a).move_as_ok();
+  const auto trace_key = td::base64_encode(normalized.as_slice());
+  ASSERT_TRUE(normalized == ext_in_msg_get_normalized_hash(b).move_as_ok());
+  ASSERT_TRUE(key(a) != trace_key && key(a) != key(b));
   const auto action_account = trace_key + ":account";
   std::vector<StreamingTransactionHint> notices;
   auto subscriber = redis.subscriber();
@@ -379,6 +390,7 @@ TEST(TraceProcessor, real_redis_declined_promotion_uses_regular_finalized_update
 
   ActiveTrace state;
   auto write = [&](Trace fragment, const std::string& suffix) {
+    fragment.ext_in_msg_hash_norm = normalized;
     TraceUpdate update;
     update.fragments.push_back(std::move(fragment));
     auto transition = TraceAssembler().apply_update(state, update, trace_key).move_as_ok();
@@ -401,7 +413,7 @@ TEST(TraceProcessor, real_redis_declined_promotion_uses_regular_finalized_update
     ASSERT_EQ(trace_finality(state), notices.back().trace_finality);
     ASSERT_EQ(std::to_string(state.update_seq), *redis.hget(trace_key, "update_seq"));
   };
-  auto a = message(1, true), b = message(2, true), old = message(3), other = message(4), tail = message(5);
+  auto old = message(3), other = message(4), tail = message(5);
   auto root_a = node(a, {old}, FinalityState::Confirmed);
   root_a->children.push_back(node(old, {tail}, FinalityState::Emulated));
   write(trace(std::move(root_a), a), "A");
@@ -416,6 +428,7 @@ TEST(TraceProcessor, real_redis_declined_promotion_uses_regular_finalized_update
   ASSERT_TRUE(redis.zscore("_aai:" + action_account, trace_key + ":firstB").has_value());
   ASSERT_EQ(trace_key, *redis.get("tr_in_msg:" + key(a)));
   ASSERT_EQ(trace_key, *redis.get("tr_in_msg:" + key(b)));
+  ASSERT_EQ(-1, redis.ttl("tr_in_msg:" + key(a)));
 
   auto declined = prepare_confirmed_promotion(state, snapshot->confirmed, trace_key, 200, *snapshot);
   ASSERT_TRUE(declined.is_error());
@@ -441,6 +454,9 @@ TEST(TraceProcessor, real_redis_declined_promotion_uses_regular_finalized_update
   auto actions = msgpack::unpack(blob.data(), blob.size());
   ASSERT_EQ("firstA", map_field(actions.get().via.array.ptr[0], "action_id").as<std::string>());
   ASSERT_EQ(0u, map_field(actions.get().via.array.ptr[0], "finality").as<std::uint64_t>());
+  commit_to_redis(uri, build_trace_cleanup(trace_key, state));
+  ASSERT_EQ(0, redis.exists("tr_in_msg:" + key(a)));
+  ASSERT_EQ(0, redis.exists("tr_in_msg:" + key(b)));
 }
 
 namespace {
@@ -570,6 +586,51 @@ TEST(TraceProcessor, update_requires_one_trace_id_finality_and_block_update) {
   ASSERT_TRUE(validate_trace_update(mixed_blocks).is_error());
 }
 
+TEST(TraceProcessor, continuation_is_invisible_to_replay_until_the_first_root_snapshot) {
+  using namespace trace_test;
+  auto external = message(701, true), child = message(702), tail = message(703);
+  auto root = node(external, {child}, FinalityState::Confirmed);
+  auto continuation = node(child, {tail}, FinalityState::Confirmed, 200);
+  continuation->children.push_back(node(tail, {}, FinalityState::Emulated, 300));
+  auto fragment = trace(std::move(continuation), external, root->transaction_root->get_hash().bits());
+  const auto account = fragment.root->address;
+  block::Account state(account.workchain, account.addr.cbits());
+  ASSERT_TRUE(state.init_new(1000));
+  state.last_trans_lt_ = 200;
+  fragment.committed_accounts.emplace(account, std::move(state));
+  fragment.interfaces[account] = {};
+  auto prepare = [](const ActiveTrace& current, Trace fragment) {
+    auto update = make_trace_update(std::move(fragment), {});
+    auto change = TraceAssembler().apply_update(current, update, "trace").move_as_ok();
+    mch::EmuActionPayload payload;
+    payload.state = "ok";
+    payload.actions_blob = actions_blob(0);
+    payload.aai = {{"account", "trace:first"}};
+    return prepare_trace_materialization(current, std::move(change), update, payload, "trace",
+                                         std::make_shared<Measurement>()).move_as_ok();
+  };
+  auto early = prepare({}, std::move(fragment));
+  ASSERT_TRUE(early.needs_redis_write);
+  ASSERT_TRUE(!early.next_trace.root() && early.next_trace.nodes.find(key(child)));
+  ASSERT_EQ(1u, early.redis.account_states.size());
+  ASSERT_EQ(200u, early.redis.account_states.front().lt);
+  ASSERT_TRUE(early.redis.fields_to_set.empty() && early.redis.raw_external_message_hash.empty());
+  ASSERT_TRUE(early.redis.indexes_to_add.empty() && early.redis.publications.empty());
+  ASSERT_TRUE(!early.next_trace.actions.blob);
+  auto confirmed = collect_confirmed_data(early.next_trace, early).move_as_ok();
+  ASSERT_EQ(1u, confirmed.nodes.count(key(child)));
+
+  auto visible = prepare(early.next_trace, trace(std::move(root), external));
+  const auto& plan = visible.redis;
+  ASSERT_EQ(key(external), *redis_field(plan, "root_node"));
+  ASSERT_TRUE(redis_field(plan, key(external)) && redis_field(plan, key(child)) && redis_field(plan, key(tail)));
+  ASSERT_TRUE(redis_field(plan, account_key(account)));
+  ASSERT_EQ("2", *redis_field(plan, "update_seq"));
+  ASSERT_EQ(4u, plan.indexes_to_add.size());  // Three nodes and one action.
+  ASSERT_EQ(3u, plan.publications.size());   // Confirmed, pending tail and actions.
+  ASSERT_EQ(1u, visible.accepted_nodes.size());  // Promotion still belongs to the current block.
+}
+
 TEST(TraceProcessor, update_materialization_publishes_one_logical_update) {
   ActiveTrace current;
   TraceTransition transition;
@@ -577,7 +638,7 @@ TEST(TraceProcessor, update_materialization_publishes_one_logical_update) {
   transition.raw_external_message_hash = "raw-message";
   transition.next_trace.update_seq = 9;
   transition.next_trace.finality = FinalityState::Finalized;
-  transition.next_trace.metadata.emplace("root_node", "root");
+  transition.next_trace.metadata.emplace("root_node", "left");
 
   std::vector<TraceStateNode> nodes;
   for (const auto& key : {std::string("left"), std::string("right")}) {

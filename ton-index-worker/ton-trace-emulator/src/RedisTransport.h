@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <msgpack/sbuffer.hpp>
 #include <string>
 #include <vector>
 
@@ -24,24 +27,45 @@ struct RedisConnectionOptions {
 // reuse this endpoint and never perform synchronous DNS inside an actor.
 td::Result<RedisConnectionOptions> parse_redis_connection_options(const std::string& uri);
 
+// Pack the argument arrays directly for cmsgpack.unpack, without building
+// either a RESP pipeline or an owning copy of the arguments.
+class RedisScriptCommands {
+ public:
+  RedisScriptCommands();
+  td::Status append(const std::vector<td::Slice>& arguments, std::size_t max_bytes);
+  td::Slice bytes();
+  bool empty() const { return count_ == 0; }
+
+ private:
+  msgpack::sbuffer buffer_;
+  std::uint32_t count_{0};
+};
+
+using RedisScript = std::shared_ptr<const std::string>;
+
 // Binary-safe RESP encoding only: hiredis performs no socket I/O here.
 class RedisPipeline {
  public:
-  explicit RedisPipeline(bool capture_commands = false) : capture_commands_(capture_commands) {}
   td::Status append(const std::vector<td::Slice>& arguments, std::size_t max_bytes);
+  // One optional trailing EVALSHA. A NOSCRIPT reply can then be retried
+  // without resubmitting any preceding command or reordering notifications.
+  td::Status append_script(RedisScript script, const std::vector<td::Slice>& arguments, std::size_t max_bytes);
+  const RedisScript& script() const { return script_; }
+  std::size_t script_offset() const { return script_offset_; }
+  void set_script_sha(const std::string& sha);
   const std::string& bytes() const {
     return bytes_;
   }
   std::size_t replies() const {
     return replies_;
   }
-  const std::vector<std::vector<std::string>>& commands() const { return commands_; }
 
  private:
   std::string bytes_;
   std::size_t replies_ = 0;
-  bool capture_commands_{false};
-  std::vector<std::vector<std::string>> commands_;
+  RedisScript script_;
+  std::size_t script_offset_{0};
+  std::size_t sha_offset_{0};
 };
 
 // Opens a nonblocking socket using the already resolved endpoint.

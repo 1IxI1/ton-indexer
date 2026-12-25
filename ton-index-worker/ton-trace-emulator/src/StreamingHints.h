@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <msgpack.hpp>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -26,8 +27,11 @@ struct StreamingAccountStateHint {
   std::string account;
   std::uint64_t lt{0};
   std::uint8_t finality{0};
+  // Absent on legacy hints: consumers must look up the interfaces in that case.
+  std::optional<bool> is_jetton_wallet;
+  std::string jetton_owner;
 
-  MSGPACK_DEFINE_MAP(account, lt, finality);
+  MSGPACK_DEFINE_MAP(account, lt, finality, is_jetton_wallet, jetton_owner);
 };
 
 struct StreamingActionRoute {

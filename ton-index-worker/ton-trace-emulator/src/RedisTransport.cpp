@@ -4,6 +4,7 @@
 #include <hiredis/hiredis.h>
 #include <limits>
 #include <memory>
+#include <msgpack.hpp>
 #include <sw/redis++/redis_uri.h>
 
 #include "RedisTransport.h"
@@ -72,7 +73,50 @@ td::Result<RedisConnectionOptions> parse_redis_connection_options(const std::str
   }
 }
 
+RedisScriptCommands::RedisScriptCommands() {
+  // Reserve an array32 header; the number of commands is known only at the end.
+  buffer_.write("\xdd\0\0\0\0", 5);
+}
+
+td::Status RedisScriptCommands::append(const std::vector<td::Slice>& arguments, std::size_t max_bytes) {
+  // Leave room below Lua's 8000-slot C stack limit when calling unpack().
+  if (arguments.empty() || arguments.size() > 7500) {
+    return td::Status::Error("Redis command exceeds the Lua argument limit");
+  }
+  if (count_ == std::numeric_limits<std::uint32_t>::max() || buffer_.size() > max_bytes ||
+      max_bytes - buffer_.size() < 3) {
+    return td::Status::Error("Redis script exceeds the encoded size limit");
+  }
+  // An array16 needs up to three bytes, a str32 prefix up to five.
+  auto available = max_bytes - buffer_.size() - 3;
+  for (auto arg : arguments) {
+    if (arg.size() > std::numeric_limits<std::uint32_t>::max() || available < 5 || arg.size() > available - 5) {
+      return td::Status::Error("Redis script exceeds the encoded size limit");
+    }
+    available -= 5 + arg.size();
+  }
+  msgpack::packer<msgpack::sbuffer> packer(&buffer_);
+  packer.pack_array(static_cast<std::uint32_t>(arguments.size()));
+  for (auto arg : arguments) {
+    const auto size = static_cast<std::uint32_t>(arg.size());
+    packer.pack_str(size);
+    packer.pack_str_body(arg.empty() ? "" : arg.data(), size);
+  }
+  ++count_;
+  return td::Status::OK();
+}
+
+td::Slice RedisScriptCommands::bytes() {
+  for (int i = 0; i < 4; ++i) {
+    buffer_.data()[4 - i] = static_cast<char>(count_ >> (8 * i));
+  }
+  return td::Slice(buffer_.data(), buffer_.size());
+}
+
 td::Status RedisPipeline::append(const std::vector<td::Slice>& arguments, std::size_t max_bytes) {
+  if (script_) {
+    return td::Status::Error("EVALSHA must be the last command of a Redis pipeline");
+  }
   if (arguments.empty() || arguments.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
     return td::Status::Error("Invalid Redis command argument count");
   }
@@ -103,12 +147,30 @@ td::Status RedisPipeline::append(const std::vector<td::Slice>& arguments, std::s
     return td::Status::Error("Cannot encode Redis command");
   }
   bytes_.append(command.get(), static_cast<std::size_t>(size));
-  if (capture_commands_) {
-    std::vector<std::string> args;
-    args.reserve(arguments.size());
-    for (auto argument : arguments) args.push_back(argument.str());
-    commands_.push_back(std::move(args));
-  }
   ++replies_;
   return td::Status::OK();
+}
+
+td::Status RedisPipeline::append_script(RedisScript script, const std::vector<td::Slice>& arguments,
+                                        std::size_t max_bytes) {
+  if (!script || script->empty()) {
+    return td::Status::Error("Missing Redis script");
+  }
+  // SCRIPT LOAD returns a fixed-width identifier. Fill it on the connection
+  // that owns the script cache, keeping the large RESP encoding on the CPU actor.
+  static const std::string placeholder(40, '0');
+  std::vector<td::Slice> command{"EVALSHA", placeholder};
+  command.insert(command.end(), arguments.begin(), arguments.end());
+  const auto start = bytes_.size();
+  TRY_STATUS(append(command, max_bytes));
+  script_ = std::move(script);
+  script_offset_ = start;
+  sha_offset_ = bytes_.find(placeholder, start);
+  CHECK(sha_offset_ != std::string::npos);
+  return td::Status::OK();
+}
+
+void RedisPipeline::set_script_sha(const std::string& sha) {
+  CHECK(script_ && sha.size() == 40);
+  bytes_.replace(sha_offset_, sha.size(), sha);
 }

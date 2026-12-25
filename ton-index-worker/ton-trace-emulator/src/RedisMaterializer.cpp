@@ -14,8 +14,9 @@
 
 namespace {
 
-// Shared by standalone account writes and the finalized trace script (Redis forbids nested EVAL).
-constexpr const char* kUpdateAccountStateFunction = R"(
+// Each plan contains committed end-of-block states. Different transactions
+// (even in separate traces) can therefore carry the same positive LT.
+const std::string kWriteFunctions = R"(
 local function update_account(key, lt, state, interfaces, hint)
   local cur = redis.call('HGET', key, 'lt')
   -- A nonexist account has LT=0 and must replace the previous state.
@@ -25,31 +26,82 @@ local function update_account(key, lt, state, interfaces, hint)
     redis.call('PUBLISH', 'streaming_account_states', hint)
   end
   redis.call('EXPIRE', key, 60)
-  return 1
+end
+
+-- Ordinary traces have an explicit lifecycle cleanup, including extensions
+-- that do not write another snapshot. Finalized snapshots expire in Redis.
+-- Remember all raw hashes that have pointed at this normalized trace.
+local function link_trace(key, raw, ttl)
+  local aliases = 'tr_in_msgs:' .. key
+  redis.call('SADD', aliases, raw)
+  if ttl == '0' then
+    redis.call('SET', 'tr_in_msg:' .. raw, key)
+  else
+    redis.call('EXPIRE', aliases, ttl)
+    for _, hash in ipairs(redis.call('SMEMBERS', aliases)) do
+      redis.call('SETEX', 'tr_in_msg:' .. hash, ttl, key)
+    end
+  end
+end
+
+local function unlink_trace(key, raw)
+  local aliases = 'tr_in_msgs:' .. key
+  local hashes = redis.call('SMEMBERS', aliases)
+  if raw ~= '' then table.insert(hashes, raw) end -- pre-alias-set records
+  for _, hash in ipairs(hashes) do
+    local link = 'tr_in_msg:' .. hash
+    if redis.call('GET', link) == key then redis.call('DEL', link) end
+  end
+  redis.call('DEL', aliases)
+end
+
+local function apply(commands)
+  for _, cmd in ipairs(commands) do
+    if cmd[1] == 'ACCOUNT_STATE' then update_account(unpack(cmd, 2))
+    elseif cmd[1] == 'LINK_TRACE' then link_trace(unpack(cmd, 2))
+    elseif cmd[1] == 'UNLINK_TRACE' then unlink_trace(unpack(cmd, 2))
+    else redis.call(unpack(cmd)) end
+  end
 end
 )";
 
-const std::string kUpdateAccountStateScript = std::string(kUpdateAccountStateFunction) + R"(
-return update_account(KEYS[1], ARGV[1], ARGV[2], ARGV[3], ARGV[4])
-)";
+// Keep all account notifications in one ordered call after the data commands.
+const RedisScript kWriteAccountsAndAliases = std::make_shared<const std::string>(kWriteFunctions + R"(
+apply(cmsgpack.unpack(ARGV[1]))
+return 1
+)");
 
 constexpr std::uint32_t kFinalizedVersionTtl = 600;
+constexpr std::int64_t kMissingFinalizedBase = -1;
 
 // Producers starting at different heads know different traces. Deduplicate per trace, not per block.
 // Mark success last, after data and publications, and retain it beyond the ordinary replay TTL.
-const std::string kWriteFinalizedTrace = std::string(kUpdateAccountStateFunction) + R"(
+const RedisScript kWriteFinalizedTrace = std::make_shared<const std::string>(kWriteFunctions + R"(
 local last = redis.call('GET', KEYS[1])
 if last and tonumber(ARGV[1]) <= tonumber(last) then return 0 end
-for _, cmd in ipairs(cmsgpack.unpack(ARGV[3])) do
-  if cmd[1] == 'ACCOUNT_STATE' then update_account(unpack(cmd, 2))
-  else redis.call(unpack(cmd)) end
+local commands = cmsgpack.unpack(ARGV[3])
+if ARGV[4] ~= '' then
+  -- The deduplication marker outlives the hash. Check both versions and
+  -- the exact retained graph before writing data or publishing anything.
+  local key = KEYS[2]
+  if last ~= ARGV[4] or redis.call('HGET', key, 'update_seq') ~= last
+      or redis.call('HGET', key, '_finalized_nodes') ~= ARGV[5] then return -1 end
+  local root = redis.call('HGET', key, 'root_node')
+  if not root or redis.call('HEXISTS', key, root) == 0 then return -1 end
+  -- A delta starts with HSET of all metadata and new nodes. Fall back if
+  -- replacing those fields would leave stale fields or lose retained nodes.
+  local set = commands[1]
+  local fields = tonumber(ARGV[6])
+  for i = 3, #set, 2 do fields = fields + redis.call('HEXISTS', key, set[i]) end
+  if fields ~= redis.call('HLEN', key) then return -1 end
 end
+apply(commands)
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
 return 1
-)";
+)");
 
 // Health reports the furthest completed block; it does not authorize or reject trace writes.
-constexpr const char* kFinishFinalized = R"(
+const RedisScript kFinishFinalized = std::make_shared<const std::string>(R"(
 local last = tonumber(redis.call('HGET', KEYS[1], 'mc_seqno'))
 local n = tonumber(ARGV[1])
 if last and n <= last then return 0 end
@@ -57,7 +109,7 @@ redis.call('HSET', KEYS[1], 'mode', 'finalized', 'finalized_mc_block_time', ARGV
   'mc_seqno', ARGV[1], 'updated_at', redis.call('TIME')[1])
 redis.call('EXPIRE', KEYS[1], '20')
 return 1
-)";
+)");
 
 // Used only by the explicit pre-scheduler startup FLUSHDB.
 sw::redis::Redis create_startup_redis(const std::string& redis_dsn, std::size_t connection_pool_size) {
@@ -78,28 +130,52 @@ sw::redis::Redis create_startup_redis(const std::string& redis_dsn, std::size_t 
   return sw::redis::Redis(connection_options, pool_options);
 }
 
-td::Status append_redis_account_commands(RedisPipeline& pipeline, const RedisWritePlan& plan, std::size_t max_bytes,
-                                        bool inside_script) {
+td::Status append_redis_account_commands(RedisScriptCommands& commands, const RedisWritePlan& plan,
+                                         std::size_t max_bytes) {
   for (const auto& account : plan.account_states) {
     auto hint = pack_streaming_hint(StreamingAccountStateHint{
         .account = account.account,
         .lt = account.lt,
         .finality = static_cast<std::uint8_t>(account.finality),
+        .is_jetton_wallet = !account.jetton_owner.empty(),
+        .jetton_owner = account.jetton_owner,
     });
     const auto key = account.redis_key(), lt = std::to_string(account.lt);
-    std::vector<td::Slice> args = inside_script ? std::vector<td::Slice>{"ACCOUNT_STATE"}
-        : std::vector<td::Slice>{"EVAL", td::Slice(kUpdateAccountStateScript), "1"};
-    args.insert(args.end(), {key, lt, account.state, account.interfaces, hint});
-    TRY_STATUS(pipeline.append(args, max_bytes));
+    TRY_STATUS(commands.append({"ACCOUNT_STATE", key, lt, account.state, account.interfaces, hint}, max_bytes));
   }
   return td::Status::OK();
 }
 
-td::Status append_redis_data_commands(RedisPipeline& pipeline, const RedisWritePlan& plan, std::size_t max_bytes,
-                                     bool inside_script = false) {
+std::vector<RedisIndexWrite> index_writes_for(const RedisWritePlan& plan) {
+  if (!plan.finalized_base) {
+    return group_redis_index_writes(plan.indexes_to_remove, plan.indexes_to_add);
+  }
+  // The graph check covers transaction refs. Classification can differ
+  // between producers, so keep refreshing all action refs as in a full write.
+  auto before = plan.indexes_to_remove;
+  auto after = plan.indexes_to_add;
+  std::sort(before.begin(), before.end());
+  std::sort(after.begin(), after.end());
+  std::vector<TraceStateIndexRef> removed, added;
+  for (const auto& ref : before) {
+    if (ref.index_key.starts_with("_aai:") || !std::binary_search(after.begin(), after.end(), ref)) {
+      removed.push_back(ref);
+    }
+  }
+  for (const auto& ref : after) {
+    if (ref.index_key.starts_with("_aai:") || !std::binary_search(before.begin(), before.end(), ref)) {
+      added.push_back(ref);
+    }
+  }
+  return group_redis_index_writes(removed, added);
+}
+
+template <class Commands>
+td::Status append_redis_data_commands(Commands& pipeline, RedisScriptCommands& script, const RedisWritePlan& plan,
+                                      std::size_t max_bytes) {
   // Keep chronological plans separate: a carried delete followed by a later
   // reinsert of the same member must retain that order.
-  auto index_writes = group_redis_index_writes(plan.indexes_to_remove, plan.indexes_to_add);
+  auto index_writes = index_writes_for(plan);
 
   if (plan.erase_trace) {
     for (const auto& index : index_writes) {
@@ -112,13 +188,11 @@ td::Status append_redis_data_commands(RedisPipeline& pipeline, const RedisWriteP
       }
     }
     TRY_STATUS(pipeline.append({"UNLINK", plan.trace_key}, max_bytes));
-    if (!plan.raw_external_message_hash.empty()) {
-      TRY_STATUS(pipeline.append({"DEL", "tr_in_msg:" + plan.raw_external_message_hash}, max_bytes));
-    }
-    return append_redis_account_commands(pipeline, plan, max_bytes, inside_script);
+    TRY_STATUS(script.append({"UNLINK_TRACE", plan.trace_key, plan.raw_external_message_hash}, max_bytes));
+    return append_redis_account_commands(script, plan, max_bytes);
   }
 
-  if (plan.replace_trace) {
+  if (plan.replace_trace && !plan.finalized_base) {
     TRY_STATUS(pipeline.append({"DEL", plan.trace_key}, max_bytes));
   }
   // Switch the payload, root pointer and update_seq in one HSET before removing
@@ -126,9 +200,19 @@ td::Status append_redis_data_commands(RedisPipeline& pipeline, const RedisWriteP
   // graph or the new version, never a pointer to a root we have just deleted.
   if (!plan.fields_to_set.empty()) {
     std::vector<td::Slice> args{"HSET", plan.trace_key};
-    for (const auto& [field, value] : plan.fields_to_set) {
+    std::size_t retained = 0;
+    for (std::size_t i = 0; i < plan.fields_to_set.size(); ++i) {
+      if (plan.finalized_base && retained < plan.finalized_base->retained_fields.size() &&
+          plan.finalized_base->retained_fields[retained] == i) {
+        ++retained;
+        continue;
+      }
+      const auto& [field, value] = plan.fields_to_set[i];
       args.emplace_back(field);
       args.emplace_back(value);
+    }
+    if (args.size() == 2 || (plan.finalized_base && retained != plan.finalized_base->retained_fields.size())) {
+      return td::Status::Error("Invalid finalized trace delta");
     }
     TRY_STATUS(pipeline.append(args, max_bytes));
   }
@@ -165,12 +249,16 @@ td::Status append_redis_data_commands(RedisPipeline& pipeline, const RedisWriteP
       TRY_STATUS(pipeline.append(args, max_bytes));
     }
   }
-  TRY_STATUS(append_redis_account_commands(pipeline, plan, max_bytes, inside_script));
+  TRY_STATUS(append_redis_account_commands(script, plan, max_bytes));
 
   if (plan.expire_seconds) {
     TRY_STATUS(pipeline.append({"EXPIRE", plan.trace_key, std::to_string(plan.expire_seconds)}, max_bytes));
   }
-  return pipeline.append({"SETEX", "tr_in_msg:" + plan.raw_external_message_hash, "600", plan.trace_key}, max_bytes);
+  if (!plan.raw_external_message_hash.empty()) {
+    TRY_STATUS(script.append({"LINK_TRACE", plan.trace_key, plan.raw_external_message_hash,
+                              std::to_string(plan.expire_seconds)}, max_bytes));
+  }
+  return td::Status::OK();
 }
 
 td::Status append_redis_publications(RedisPipeline& pipeline, const RedisWriteBatch& batch, std::size_t max_bytes) {
@@ -180,6 +268,23 @@ td::Status append_redis_publications(RedisPipeline& pipeline, const RedisWriteBa
     }
   }
   return td::Status::OK();
+}
+
+td::Status encode_finalized(RedisPipeline& pipeline, ton::BlockSeqno seqno, const RedisWritePlan& plan,
+                            std::size_t max_bytes) {
+  RedisScriptCommands commands;
+  TRY_STATUS(append_redis_data_commands(commands, commands, plan, max_bytes));
+  for (const auto& [channel, message] : plan.publications) {
+    TRY_STATUS(commands.append({"PUBLISH", channel, message}, max_bytes));
+  }
+  const auto& base = plan.finalized_base;
+  return pipeline.append_script(
+      kWriteFinalizedTrace,
+      {"2", "finalized:version:" + plan.trace_key, plan.trace_key, std::to_string(seqno),
+       std::to_string(std::max(kFinalizedVersionTtl, plan.expire_seconds)), commands.bytes(),
+       base ? std::to_string(base->seqno) : std::string{}, base ? td::Slice(base->node_digest) : td::Slice{},
+       std::to_string(base ? base->retained_fields.size() : 0)},
+      max_bytes);
 }
 
 }  // namespace
@@ -208,7 +313,7 @@ RedisMaterializer::RedisMaterializer(RedisConnectionOptions options, std::size_t
 
 void RedisMaterializer::write(RedisWriteBatch batch, Completion completion, td::Timer timer) {
   for (const auto& plan : batch.plans) {
-    if (plan.replace_trace) {
+    if (plan.replace_trace || plan.finalized_base) {
       complete(std::move(completion), td::Status::Error("Full replacement requires a finalized block commit"),
                std::move(batch), timer);
       return;
@@ -225,11 +330,15 @@ void RedisMaterializer::write(RedisWriteBatch batch, Completion completion, td::
   RedisPipeline publications;
   auto status = td::Status::OK();
   try {
+    RedisScriptCommands script;
     for (const auto& plan : batch.plans) {
-      status = append_redis_data_commands(data, plan, options_.max_batch_bytes);
+      status = append_redis_data_commands(data, script, plan, options_.max_batch_bytes);
       if (status.is_error()) {
         break;
       }
+    }
+    if (status.is_ok() && !script.empty()) {
+      status = data.append_script(kWriteAccountsAndAliases, {"0", script.bytes()}, options_.max_batch_bytes);
     }
     if (status.is_ok()) {
       status = append_redis_publications(publications, batch, options_.max_batch_bytes - data.bytes().size());
@@ -237,7 +346,7 @@ void RedisMaterializer::write(RedisWriteBatch batch, Completion completion, td::
   } catch (...) {
     status = td::Status::Error("Failed to encode Redis batch");
   }
-  if (status.is_error()) {
+  if (status.is_error() || (!data.replies() && !publications.replies())) {
     complete(std::move(completion), std::move(status), std::move(batch), timer);
     return;
   }
@@ -265,15 +374,25 @@ std::optional<std::size_t> RedisMaterializer::free_slot() const {
 void RedisMaterializer::ensure_slot(std::size_t index) {
   if (index == slots_.size()) {
     slots_.push_back(Slot{td::actor::create_actor<RedisConnectionActor>(
-        td::actor::ActorOptions().with_name("RedisConnection").with_poll(), options_), {}, {}, td::Timer{}});
+        td::actor::ActorOptions().with_name("RedisConnection").with_poll(), options_), {}, {}});
   }
 }
 
 void RedisMaterializer::finalized_finished(std::size_t index, td::Result<std::int64_t> result) {
   CHECK(index < slots_.size() && slots_[index].finalized);
-  auto promise = std::move(*slots_[index].finalized);
+  auto& write = *slots_[index].finalized;
+  if (result.is_ok() && result.ok() == kMissingFinalizedBase && write.fallback) {
+    auto plan = std::move(*write.fallback);
+    write.fallback.reset();
+    plan.finalized_base.reset();
+    // The failed comparison made no writes. The full script checks the
+    // version again in case a competing producer committed in the meantime.
+    send_finalized(index, std::move(plan));
+    return;
+  }
+  auto promise = std::move(write.promise);
+  g_statistics.record_time(INSERT_TRACE, write.timer.elapsed() * 1e3);
   slots_[index].finalized.reset();
-  g_statistics.record_time(INSERT_TRACE, slots_[index].finalized_timer.elapsed() * 1e3);
   promise.set_result(std::move(result));
 }
 
@@ -293,7 +412,7 @@ void RedisMaterializer::complete(Completion completion, td::Status status, Redis
 void RedisMaterializer::tear_down() {
   for (auto& slot : slots_) {
     if (slot.finalized) {
-      auto promise = std::move(*slot.finalized);
+      auto promise = std::move(slot.finalized->promise);
       slot.finalized.reset();
       promise.set_error(td::Status::Error("Redis materializer stopped"));
     }
@@ -325,45 +444,33 @@ void RedisMaterializer::write_finalized_trace(ton::BlockSeqno seqno, RedisWriteP
     promise.set_error(td::Status::Error("Redis materializer capacity exhausted"));
     return;
   }
-  if (plan.trace_key.empty() || (!plan.replace_trace && !plan.erase_trace)) {
+  if (plan.trace_key.empty() || plan.replace_trace == plan.erase_trace ||
+      (plan.finalized_base && (plan.erase_trace || plan.fields_to_set.empty() || plan.finalized_base->seqno >= seqno))) {
     promise.set_error(td::Status::Error("Finalized trace job requires one full snapshot or cleanup"));
-    return;
-  }
-  RedisPipeline commands(true);
-  auto status = append_redis_data_commands(commands, plan, options_.max_batch_bytes, true);
-  if (status.is_error()) {
-    promise.set_error(std::move(status));
-    return;
-  }
-  for (const auto& [channel, message] : plan.publications) {
-    status = commands.append({"PUBLISH", channel, message}, options_.max_batch_bytes);
-    if (status.is_error()) {
-      promise.set_error(std::move(status));
-      return;
-    }
-  }
-  // Leave room below Lua's 8000-slot C stack limit when calling unpack().
-  for (const auto& command : commands.commands()) {
-    if (command.size() > 7500) {
-      promise.set_error(td::Status::Error("Redis command exceeds the Lua argument limit"));
-      return;
-    }
-  }
-  msgpack::sbuffer buffer;
-  msgpack::pack(buffer, commands.commands());
-  RedisPipeline pipeline;
-  status = pipeline.append({"EVAL", td::Slice(kWriteFinalizedTrace), "1", "finalized:version:" + plan.trace_key,
-                            std::to_string(seqno), std::to_string(std::max(kFinalizedVersionTtl, plan.expire_seconds)),
-                            td::Slice(buffer.data(), buffer.size())},
-                            options_.max_batch_bytes);
-  if (status.is_error()) {
-    promise.set_error(std::move(status));
     return;
   }
   const auto index = *available;
   ensure_slot(index);
-  slots_[index].finalized.emplace(std::move(promise));
-  slots_[index].finalized_timer = td::Timer{};
+  slots_[index].finalized.emplace(FinalizedWrite{std::move(promise), td::Timer{}, seqno, {}});
+  send_finalized(index, std::move(plan));
+}
+
+void RedisMaterializer::send_finalized(std::size_t index, RedisWritePlan plan) {
+  auto& write = *slots_[index].finalized;
+  RedisPipeline pipeline;
+  td::Status status;
+  try {
+    status = encode_finalized(pipeline, write.seqno, plan, options_.max_batch_bytes);
+  } catch (...) {
+    status = td::Status::Error("Failed to encode finalized Redis trace");
+  }
+  if (status.is_error()) {
+    finalized_finished(index, std::move(status));
+    return;
+  }
+  if (plan.finalized_base) {
+    write.fallback.emplace(std::move(plan));
+  }
   auto done = td::PromiseCreator::lambda([self = actor_id(this), index](td::Result<std::int64_t> result) mutable {
     td::actor::send_closure(self, &RedisMaterializer::finalized_finished, index, std::move(result));
   });
@@ -374,9 +481,8 @@ void RedisMaterializer::write_finalized_trace(ton::BlockSeqno seqno, RedisWriteP
 void RedisMaterializer::finish_finalized(ton::BlockSeqno seqno, std::uint32_t unix_time,
                                         td::Promise<std::int64_t> promise) {
   RedisPipeline pipeline;
-  auto status = pipeline.append({"EVAL", td::Slice(kFinishFinalized), "1", "health:ton-trace-emulator", std::to_string(seqno),
-      std::to_string(unix_time)},
-      options_.max_batch_bytes);
+  auto status = pipeline.append_script(kFinishFinalized,
+      {"1", "health:ton-trace-emulator", std::to_string(seqno), std::to_string(unix_time)}, options_.max_batch_bytes);
   if (status.is_error()) {
     promise.set_error(std::move(status));
     return;

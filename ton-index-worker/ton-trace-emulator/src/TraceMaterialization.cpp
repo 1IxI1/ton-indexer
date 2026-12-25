@@ -6,6 +6,7 @@
 
 #include "Serializer.hpp"
 #include "TraceInterfaceDetector.h"
+#include "td/utils/crypto.h"
 
 namespace trace_materialization {
 const char* classification_outcome_name(mch::EmuClassifyOutcome outcome) {
@@ -154,8 +155,16 @@ td::Status append_account(RedisWritePlan& plan, const block::StdAddress& address
   msgpack::pack(state_buffer, redis_account_result.move_as_ok());
 
   std::stringstream interfaces_buffer;
+  std::string jetton_owner;
   if (interfaces) {
-    msgpack::pack(interfaces_buffer, parse_interfaces(*interfaces));
+    auto parsed = parse_interfaces(*interfaces);
+    // Match the wallet selected by the streaming reader from this exact snapshot.
+    for (const auto& interface : parsed.interfaces) {
+      if (auto* wallet = std::get_if<JettonWalletSchema>(&interface)) {
+        jetton_owner = account_key(wallet->owner);
+      }
+    }
+    msgpack::pack(interfaces_buffer, parsed);
   }
 
   switch (finality) {
@@ -173,6 +182,7 @@ td::Status append_account(RedisWritePlan& plan, const block::StdAddress& address
       .finality = finality,
       .state = state_buffer.str(),
       .interfaces = interfaces_buffer.str(),
+      .jetton_owner = std::move(jetton_owner),
   });
   return td::Status::OK();
 }
@@ -214,6 +224,11 @@ void append_publications(RedisWritePlan& plan, const TraceTransition& transition
     }
     has_committed_transactions = true;
   }
+  // The first visible snapshot may include a pending tail from an earlier fragment.
+  for (const auto& node : transition.node_delta.upserted_nodes) {
+    has_pending_transactions |= node.finality == TraceStateFinality::Emulated;
+    has_committed_transactions |= node.finality != TraceStateFinality::Emulated;
+  }
 
   if (has_committed_transactions) {
     const auto finalized = update_finality == FinalityState::Finalized;
@@ -232,6 +247,10 @@ td::Result<RedisWritePlan> build_redis_plan(const TraceTransition& transition,
                                             const std::string& trace_key) {
   RedisWritePlan plan;
   plan.trace_key = trace_key;
+  TRY_STATUS(append_account_state_writes(plan, update));
+  if (!transition.next_trace.root()) {
+    return plan;
+  }
   plan.node_fields_to_delete = transition.node_delta.removed_node_keys;
   plan.indexes_to_remove = transition.node_delta.removed_index_refs;
   plan.indexes_to_add = transition.node_delta.added_index_refs;
@@ -258,10 +277,6 @@ td::Result<RedisWritePlan> build_redis_plan(const TraceTransition& transition,
   plan.fields_to_set.insert(plan.fields_to_set.end(), action_update.fields_to_set.begin(),
                             action_update.fields_to_set.end());
 
-  auto account_states_status = append_account_state_writes(plan, update);
-  if (account_states_status.is_error()) {
-    return account_states_status;
-  }
   append_publications(plan, transition, update.fragments.front().root->finality_state, trace_key,
                       action_update.actions_updated);
   return plan;
@@ -304,14 +319,26 @@ td::Result<PreparedTraceUpdate> prepare_trace_materialization(const ActiveTrace&
     return PreparedTraceUpdate{};
   }
 
-  auto action_update = prepare_action_update(current.actions, payload);
-  transition.next_trace.actions = action_update.state;
+  // A continuation can finish before its root. Keep its graph for assembly and
+  // confirmed promotion, but expose only committed account states until the
+  // graph can be read through root_node. Never retain a rootless classification.
+  PreparedActionUpdate action_update;
+  if (transition.next_trace.root()) {
+    if (!current.root() && !current.nodes.nodes().empty()) {
+      transition.node_delta = TraceState{}.delta_to(transition.next_trace.nodes);
+      transition.metadata_patch = transition.next_trace.metadata;
+    }
+    action_update = prepare_action_update(current.actions, payload);
+    transition.next_trace.actions = std::move(action_update.state);
+  }
   auto redis_result = build_redis_plan(transition, action_update, update, trace_key);
   if (redis_result.is_error()) {
     return redis_result.move_as_error();
   }
   auto redis = redis_result.move_as_ok();
-  append_otel_propagation(measurement, redis);
+  if (transition.next_trace.root()) {
+    append_otel_propagation(measurement, redis);
+  }
 
   PreparedTraceUpdate prepared;
   prepared.needs_redis_write = true;
@@ -347,10 +374,27 @@ RedisWritePlan build_finalized_snapshot(const std::string& trace_key, const Acti
   plan.fields_to_set.emplace_back("update_seq", std::to_string(trace.update_seq));
   // Only ton-finalized-streamer: finalized subscriptions must wait for all internal continuations.
   plan.fields_to_set.emplace_back("trace_complete", finalized_trace_is_open(trace) ? "0" : "1");
+  // The last block represented by the unchanged nodes is a candidate base,
+  // even when the trace skipped blocks. Producers may have seen different
+  // subsets at the same height, so also identify the exact immutable nodes.
+  FinalizedTraceBase base;
+  std::string all_nodes, retained_nodes;
   for (const auto& [key, node] : trace.nodes.nodes()) {
     CHECK(node.serialized);
+    const auto start = all_nodes.size();
+    all_nodes.append(key).append(":").append(node.fingerprint).append("\n");
+    if (node.mc_seqno && node.mc_seqno < trace.update_seq) {
+      base.seqno = std::max(base.seqno, node.mc_seqno);
+      base.retained_fields.push_back(plan.fields_to_set.size());
+      retained_nodes.append(all_nodes, start);
+    }
     plan.fields_to_set.emplace_back(key, *node.serialized);
     plan.indexes_to_add.insert(plan.indexes_to_add.end(), node.index_refs.begin(), node.index_refs.end());
+  }
+  plan.fields_to_set.emplace_back("_finalized_nodes", td::sha256(td::Slice(all_nodes)));
+  if (base.seqno) {
+    base.node_digest = td::sha256(td::Slice(retained_nodes));
+    plan.finalized_base = std::move(base);
   }
   if (trace.actions.blob) {
     plan.fields_to_set.emplace_back(kActionsField, *trace.actions.blob);
